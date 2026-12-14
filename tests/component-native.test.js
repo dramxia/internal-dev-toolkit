@@ -9,7 +9,7 @@ const { createHost, cleanSource, resolveProjectFile, rootFromCommand, EDITOR_PIC
 const run = promisify(execFile);
 
 (async () => {
-  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'idt-component-native-'));
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'idt-component-native-中文-'));
   const root = await fs.realpath(temp);
   let server;
   try {
@@ -25,6 +25,8 @@ const run = promisify(execFile);
     assert.equal(rootFromCommand('node /tool/vite.js "apps/my web" --host', root), path.join(root, 'apps/my web'));
     assert.equal(rootFromCommand('next dev apps/web -p 3000', root), path.join(root, 'apps/web'));
     if (process.platform !== 'darwin') { console.log('native path tests passed; macOS process checks skipped'); return; }
+    // 模拟 Chrome 启动辅助程序时缺少 UTF-8 环境的情况，验证能从端口识别中文工作目录。
+    process.env.LC_ALL = 'C';
     await run('/usr/bin/osacompile', ['-o', path.join(root, 'editor-picker.scpt'), '-e', EDITOR_PICKER_SCRIPT]);
     server = spawn(process.execPath, ['-e', "require('node:http').createServer((q,s)=>s.end('ok')).listen(0,'127.0.0.1',function(){console.log(this.address().port)})"], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] });
     const port = await new Promise((resolve) => server.stdout.once('data', (data) => resolve(Number(data.toString().trim()))));

@@ -326,7 +326,12 @@ function createHost({ installation = installationPaths(), dataDir = installation
     await fs.writeFile(temp, JSON.stringify(config, null, 2), { mode: 0o600 });
     await fs.rename(temp, configPath);
   }
-  const execute = async (file, args, timeout = 8000) => (await run(file, args, { encoding: 'utf8', timeout, maxBuffer: 1024 * 1024 })).stdout.trim();
+  const execute = async (file, args, timeout = 8000) => {
+    const options = { encoding: 'utf8', timeout, maxBuffer: 1024 * 1024 };
+    // Chrome 启动辅助程序时可能未指定字符编码，macOS 的 lsof 会将中文目录名转成十六进制转义串。
+    if (file === '/usr/sbin/lsof') options.env = { ...process.env, LC_ALL: 'en_US.UTF-8' };
+    return (await run(file, args, options)).stdout.trim();
+  };
 
   async function editorAvailable(editor) {
     return !!editor?.path && editor.path.endsWith('.app') && !!(await fs.stat(editor.path).catch(() => null))?.isDirectory();
