@@ -260,7 +260,11 @@ function htmlRevision(stats) {
 const htmlChanged = () => Object.assign(new Error('HTML 文件已修改，请刷新页面后重新选择元素'), { code: 'COMPONENT_HTML_CHANGED' });
 
 async function resolveSourceFile(project, source) {
-  if (!source?.htmlUrl) return resolveProjectFile(project.root, source?.file);
+  if (!source?.htmlUrl) {
+    const file = await resolveProjectFile(project.root, source?.file);
+    if (source.vueRevision && htmlRevision(await fs.stat(file, { bigint: true })) !== source.vueRevision) throw new Error('Vue 文件已修改，请重新选择页面元素');
+    return file;
+  }
   const file = await resolveHtmlFile(project.root, project.origin, source.htmlUrl);
   if (source.revision && htmlRevision(await fs.stat(file, { bigint: true })) !== source.revision) throw htmlChanged();
   return file;
@@ -505,17 +509,29 @@ function createHost({ installation = installationPaths(), dataDir = installation
     const { project } = await validateProject(origin, projectId);
     if (!project.html) throw htmlNotFound();
     const file = await resolveHtmlFile(project.root, project.origin, htmlUrl);
+    return readSourceChunk(file, offset, revision, htmlChanged);
+  }
+
+  async function readVueSource({ origin, projectId, file, offset = 0, revision }) {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Vue 读取位置无效');
+    const { project } = await validateProject(origin, projectId);
+    const resolved = await resolveProjectFile(project.root, file);
+    if (!resolved.endsWith('.vue')) throw new Error('请选择 Vue 组件文件');
+    return readSourceChunk(resolved, offset, revision, () => new Error('Vue 文件已修改，请重新选择页面元素'));
+  }
+
+  async function readSourceChunk(file, offset, revision, changed) {
     const handle = await fs.open(file, 'r');
     try {
       const stats = await handle.stat({ bigint: true });
       const current = htmlRevision(stats);
       const size = Number(stats.size);
-      if (offset > size || (offset > 0 && revision !== current)) throw htmlChanged();
+      if (offset > size || (offset > 0 && revision !== current)) throw changed();
       if (size > 8 * 1024 * 1024 || (!offset && revision === current)) return { file, revision: current, size };
       // Base64 编码后仍留在单条 Chrome 原生消息的大小限制内。
       const chunk = Buffer.alloc(Math.min(512 * 1024, size - offset));
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
-      if (bytesRead !== chunk.length || htmlRevision(await handle.stat({ bigint: true })) !== current) throw htmlChanged();
+      if (bytesRead !== chunk.length || htmlRevision(await handle.stat({ bigint: true })) !== current) throw changed();
       return { file, revision: current, size, chunk: chunk.toString('base64') };
     } finally { await handle.close(); }
   }
@@ -656,6 +672,7 @@ function createHost({ installation = installationPaths(), dataDir = installation
       case 'identifyProject': return identifyProject(message);
       case 'checkProject': return checkProject(message);
       case 'readHtmlSource': return readHtmlSource(message);
+      case 'readVueSource': return readVueSource(message);
       case 'openSource': return openSource(message);
       case 'sourceLocation': {
         const { project, ...result } = await sourceLocation(message);

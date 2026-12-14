@@ -10,7 +10,7 @@
 | `src/common/current-project.js` | 读取和切换后台项目，迁移旧存储键 |
 | `src/common/credentials.js`、`src/common/token.js` | 按项目保存后台账号和 Token（登录凭证） |
 | `src/common/admin-login-history.js` | 保存后台登录历史、更新当前登录信息 |
-| `src/background/quick-login.js` | 执行快捷登录、按项目保存最近使用记录 |
+| `src/background/quick-login.js` | 执行快捷登录、按项目和后台账号及 API 地址保存最近使用记录 |
 | `src/background/api.js`、`tenant-api.js`、`cookies.js`（同目录） | 按当前后台项目选择登录地址、查询接口和 Cookie |
 | `src/background/admin-token-injection.js` | 向同源网站的 `localStorage.token`、`userInfo` 写入登录信息 |
 | `src/background/index.js` | 后台 Service Worker 入口，启动时加载项目并迁移数据 |
@@ -51,7 +51,7 @@ chrome.storage.local.get([
 ], console.log);
 ```
 
-预期：存在的旧值被写入默认项目对应的新键，随后删除三个无项目后缀的旧键。这里检查的是扩展的 `chrome.storage.local`。网站的 `localStorage` 用于网站登录信息，迁移结果应在扩展存储中查看。
+预期：项目对应的新键缺失时，补充旧值；新键已有值时保留现有数据，包括最近使用已迁移后的 `null` 标记。写入成功后删除三个无项目后缀的旧键。残留的旧版空数组应保留新版记录。这里检查的是扩展的 `chrome.storage.local`。网站的 `localStorage` 用于网站登录信息，迁移结果应在扩展存储中查看。
 
 ## 3. 检查任务和数据保存
 
@@ -59,7 +59,7 @@ chrome.storage.local.get([
 2. Token 记录包含 `token`、`updatedAt`，新登录记录还带有 `origin`、`siteToken`、`userInfo`，供网站注入使用。
 3. 进入「关系」完成一次查询，再关闭并打开侧栏，检查搜索条件、选择和结果恢复情况。
 4. 进入「高校」或「APP」，检查顶部项目名称随任务变化，底部仍保留全部已注册入口，`currentProjectId` 保留之前的后台项目编号。
-5. 登录成功或应用后台登录历史后，当前项目的关系查询和最近使用记录会清空；同一账号重新登录也执行这一处理。
+5. 登录成功或应用后台登录历史后，当前项目的关系查询会清空；最近使用记录按后台账号和 API 地址分别保存，切回原账号和地址时恢复，同账号重新登录后继续保留。升级前的现存记录应自动迁移到原账号和地址。
 
 后台账号、Token、登录历史和最近使用记录使用带项目编号的键。高校使用固定的 `otherLogin*` 键，APP 使用固定的 `appLogin*` 键；注册多个同类高校或 APP 项目时，会共用对应模块的数据。
 
@@ -123,5 +123,7 @@ chrome.storage.local.get([
 - [ ] 后台任务切换更新项目上下文，高校和 APP 保留原后台项目上下文。
 - [ ] 后台数据按项目保存，高校和 APP 按模块保存。
 - [ ] 已记录账号表单跨任务保留输入的当前行为。
-- [ ] 成功登录或应用历史清空当前项目的关系查询和最近使用记录。
+- [ ] 成功登录或应用历史清空当前项目的关系查询，最近使用记录按账号和 API 地址分别保留。
+- [ ] 往返切换环境、同账号重新登录和升级旧版后，对应最近使用记录、角色及本地端口均保留。
+- [ ] 覆盖原扩展目录后重新加载、更新版本后重启浏览器，最近使用仍保留；展开列表可查看最多 30 条。
 - [ ] 关闭侧栏后重新打开，关系查询按当前后台登录信息恢复。

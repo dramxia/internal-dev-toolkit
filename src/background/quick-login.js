@@ -6,7 +6,7 @@
   const commonNs = globalThis.InternalDevToolkit;
 
   const RECENT_KEY_PREFIX = 'quickLoginRecent';
-  const MAX_RECENT = 10;
+  const MAX_RECENT = 30;
 
   function normalizeEnv(env) {
     return env === 'local' || env === 'dev' ? 'local' : 'online';
@@ -86,9 +86,14 @@
     return compacted.slice(0, MAX_RECENT);
   }
 
-  async function getStorageKey() {
-    const projectId = await commonNs.currentProject.getCurrentProjectId();
-    return `${RECENT_KEY_PREFIX}:${projectId}`;
+  async function getStorageContext(projectId) {
+    await ns.ready;
+    projectId = projectId || await commonNs.currentProject.getCurrentProjectId();
+    const history = commonNs.adminLoginHistory;
+    const context = history?.getRecentContext
+      ? await history.getRecentContext(projectId)
+      : { key: `${RECENT_KEY_PREFIX}:${projectId}`, sessionId: (await history?.getSession(projectId))?.id || '' };
+    return { ...context, projectId };
   }
 
   function extractVirtualLoginUrl(response) {
@@ -118,7 +123,8 @@
     if (!tenantId) throw new Error('缺少 tenantId');
     if (!ns.tenantApi) throw new Error('tenantApi 模块未加载');
 
-    const adminContextId = (await commonNs.adminLoginHistory?.getSession())?.id || '';
+    const projectId = await commonNs.currentProject.getCurrentProjectId();
+    const adminContextId = (await commonNs.adminLoginHistory?.getSession(projectId))?.id || '';
     const res = await ns.tenantApi.quickLogin({ tenantId, id, industry });
     const url = extractVirtualLoginUrl(res);
     if (!url || typeof url !== 'string') {
@@ -127,7 +133,6 @@
 
     const normalizedEnv = normalizeEnv(env);
     const normalizedPort = normalizePort(normalizedEnv, localPort);
-    const projectId = await commonNs.currentProject.getCurrentProjectId();
     await recordRecent({ tenantId: String(tenantId), tenantName, id: String(id), userName, ...(account ? { account } : {}), ...(phone ? { phone } : {}), ...(roleName ? { roleName } : {}), domain, industry, role, env: normalizedEnv, localPort: normalizedPort, projectId, ...(adminContextId ? { adminContextId } : {}) });
     return { ok: true, url, tenantId, id };
   }
@@ -226,8 +231,10 @@
 
   async function recordRecent(item) {
     if (!item) return;
-    const key = await getStorageKey();
-    const records = await getRecent();
+    const context = await getStorageContext(item.projectId);
+    const { key, sessionId, projectId } = context;
+    if ((item.adminContextId || '') !== sessionId) throw new Error('后台账号已切换，请重新查询');
+    const records = await readRecent(key);
     const initial = normalizeRecentRecord(item);
     const previous = records.find((record) => sameRecentIdentity(record, initial));
     const contact = {};
@@ -235,8 +242,8 @@
       if (item[field] || previous?.[field]) contact[field] = item[field] || previous[field];
     }
     const normalizedItem = normalizeRecentRecord({ ...item, ...contact }, previous?.localPort);
-    const adminContextId = (await commonNs.adminLoginHistory?.getSession())?.id || '';
-    if ((item.adminContextId || '') !== adminContextId) throw new Error('后台账号已切换，请重新查询');
+    const adminContextId = (await commonNs.adminLoginHistory?.getSession(projectId))?.id || '';
+    if (sessionId !== adminContextId) throw new Error('后台账号已切换，请重新查询');
     const next = [
       { ...normalizedItem, at: Date.now() },
       ...records.filter((record) => !sameRecentIdentity(record, normalizedItem)),
@@ -249,19 +256,20 @@
     });
   }
 
-  // 最近记录与后台会话的关系：
-  // - 切换「后台账号/域名」或项目：清空 storage，记录彻底删除（隐私与数据归属要求）。
-  // - 同一账号 token 过期后自动重新登录 / 服务端重启导致扩展重载（生成新会话标识）：记录保留，
-  //   会话校验仅用于拦截在途请求与恢复过期快照，历史记录不应跟着消失。
-  async function getRecent() {
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
+  // 最近记录按项目、后台账号和 API 地址保存，会话标识仅用于校验在途请求。
+  // 每次操作固定使用开始时取得的存储键，避免切换期间读写到其他环境。
+  function readRecent(key) {
+    return new Promise((resolve, reject) => {
       chrome.storage.local.get(key, (items) => {
+        if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
         const records = Array.isArray(items[key]) ? items[key] : [];
         const cleaned = compactRecentRecords(records);
         // 读取时清理旧凭据，并把旧版按环境/端口拆分的同一身份合并成一条。
         if (JSON.stringify(cleaned) !== JSON.stringify(records)) {
-          chrome.storage.local.set({ [key]: cleaned }, () => resolve(cleaned));
+          chrome.storage.local.set({ [key]: cleaned }, () => {
+            if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
+            else resolve(cleaned);
+          });
           return;
         }
         resolve(cleaned);
@@ -269,9 +277,14 @@
     });
   }
 
+  async function getRecent() {
+    const { key } = await getStorageContext();
+    return readRecent(key);
+  }
+
   async function deleteRecent({ tenantId, id, role = '' } = {}) {
-    const key = await getStorageKey();
-    const records = await getRecent();
+    const { key } = await getStorageContext();
+    const records = await readRecent(key);
     const filtered = records.filter((record) => {
       const sameIdentity = String(record.tenantId) === String(tenantId) && String(record.id) === String(id);
       const sameRole = !role || !record.role || record.role === role;

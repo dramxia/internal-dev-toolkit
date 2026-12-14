@@ -145,14 +145,25 @@ storage[key] = [
   assert.equal(records.some((item) => item.id === 'user-1' && item.role === 'teacher'), false, '删除不应再依赖环境或端口');
   assert.equal(records.some((item) => item.id === 'user-1' && item.role === 'student'), true, '删除教师记录不应删除同身份学生角色');
 
-  // 会话标识仅用于拦截旧账号的在途请求/快照。同一账号重新登录（token 过期自动重登、
-  // 扩展重载）生成的新会话不应导致最近记录消失；切换账号/项目时 activate() 已直接清空 storage。
+  // 会话标识仅用于拦截在途请求；最近记录使用稳定的账号和 API 地址归属。
   const beforeResession = records;
   globalThis.InternalDevToolkit.adminLoginHistory = {
     getSession: async () => ({ id: 'rotated-session-id' }),
   };
   records = await getRecent();
   assert.deepEqual(records, beforeResession, '重新登录/重载生成新会话后，最近记录必须保留');
+
+  let finishStartup;
+  globalThis.InternalDevToolkitBg.ready = new Promise((resolve) => { finishStartup = resolve; });
+  let readFinished = false;
+  const duringStartup = getRecent().then((value) => { readFinished = true; return value; });
+  await new Promise(setImmediate);
+  assert.equal(readFinished, false, '重新加载后应等待迁移完成再读取最近使用');
+  finishStartup();
+  assert.deepEqual(await duringStartup, beforeResession);
+  globalThis.InternalDevToolkitBg.ready = Promise.reject(new Error('startup migration failed'));
+  await assert.rejects(getRecent(), /startup migration failed/, '启动失败时应显示读取错误');
+  delete globalThis.InternalDevToolkitBg.ready;
 
   console.log('quick login recent storage tests passed');
 })().catch((error) => {

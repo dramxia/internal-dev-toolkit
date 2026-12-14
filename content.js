@@ -164,31 +164,35 @@ if (typeof module !== 'undefined' && module.exports) {
   // 数据迁移：将旧版本无项目前缀的 key 迁移到默认项目命名空间
   async function migrateOldStorageKeys() {
     const OLD_KEYS = ['adminToken', 'adminCredentials', 'quickLoginRecent'];
-    const result = await chrome.storage.local.get(OLD_KEYS);
+    const defaultId = ns.projects.DEFAULT_PROJECT_ID;
+    const result = await chrome.storage.local.get([
+      ...OLD_KEYS,
+      ...OLD_KEYS.map((key) => `${key}:${defaultId}`),
+    ]);
 
     if (!result.adminToken && !result.adminCredentials && !result.quickLoginRecent) {
       return; // 无旧数据，跳过
     }
 
-    const defaultId = ns.projects.DEFAULT_PROJECT_ID;
     const newKeys = {};
 
-    if (result.adminToken) {
+    // 已有项目数据优先，重复启动时仅补充尚未迁移的键。
+    if (result.adminToken && result[`adminToken:${defaultId}`] === undefined) {
       newKeys[`adminToken:${defaultId}`] = result.adminToken;
     }
 
-    if (result.adminCredentials) {
+    if (result.adminCredentials && result[`adminCredentials:${defaultId}`] === undefined) {
       newKeys[`adminCredentials:${defaultId}`] = result.adminCredentials;
     }
 
-    if (result.quickLoginRecent) {
+    if (Array.isArray(result.quickLoginRecent) && result[`quickLoginRecent:${defaultId}`] === undefined) {
       newKeys[`quickLoginRecent:${defaultId}`] = result.quickLoginRecent.map(r => ({
         ...r,
         projectId: defaultId
       }));
     }
 
-    await chrome.storage.local.set(newKeys);
+    if (Object.keys(newKeys).length) await chrome.storage.local.set(newKeys);
     await chrome.storage.local.remove(OLD_KEYS);
     console.log('[Migrate] Moved old storage to project:', defaultId);
   }

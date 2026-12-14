@@ -7,6 +7,12 @@
   const SESSION_KEY_PREFIX = 'adminSession';
   let writeQueue = Promise.resolve();
 
+  function enqueue(run) {
+    const result = writeQueue.then(run);
+    writeQueue = result.catch(() => {});
+    return result;
+  }
+
   function normalizeBaseUrl(value) {
     const url = new URL(String(value || '').trim());
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -65,6 +71,42 @@
     return await read(`${SESSION_KEY_PREFIX}:${projectId}`) || null;
   }
 
+  async function getRecentOwner(projectId) {
+    const session = await getSession(projectId);
+    if (session?.account && session?.baseUrl) return session;
+    // 兼容尚未保存后台登录历史的旧版数据。
+    const credentials = await read(`adminCredentials:${projectId}`);
+    const domain = await read(`customBaseUrl:${projectId}`);
+    const baseUrl = domain?.baseUrl || ns.projects?.getById(projectId)?.baseUrl ||
+      (projectId === ns.currentProject.getCachedProjectId() ? ns.currentProject.getBaseUrl?.() : '');
+    return { ...session, account: credentials?.account || '', baseUrl };
+  }
+
+  function recentStorageKey(projectId, owner) {
+    const prefix = `quickLoginRecent:${projectId}`;
+    return owner?.account && owner?.baseUrl ? `${prefix}:${identity(owner.account, owner.baseUrl)}` : prefix;
+  }
+
+  async function recentMigration(projectId, owner) {
+    const legacyKey = `quickLoginRecent:${projectId}`;
+    const key = recentStorageKey(projectId, owner);
+    if (key === legacyKey) return {};
+    const legacy = await read(legacyKey);
+    if (!Array.isArray(legacy)) return {};
+    const stored = await read(key);
+    // 迁移与账号切换一起写入；旧记录归到切换前的账号和地址。
+    return { [key]: [...(Array.isArray(stored) ? stored : []), ...legacy], [legacyKey]: null };
+  }
+
+  function getRecentContext(projectId = ns.currentProject.getCachedProjectId()) {
+    return enqueue(async () => {
+      const owner = await getRecentOwner(projectId);
+      const migration = await recentMigration(projectId, owner);
+      if (Object.keys(migration).length) await write(migration);
+      return { key: recentStorageKey(projectId, owner), sessionId: owner?.id || '' };
+    });
+  }
+
   function activate(record, projectId = ns.currentProject.getCachedProjectId()) {
     const run = async () => {
       const account = String(record.account || '').trim();
@@ -85,24 +127,24 @@
       };
       const records = await getRecords(projectId);
       const session = { id: crypto.randomUUID(), account, baseUrl };
+      const previousOwner = await getRecentOwner(projectId);
+      const migration = await recentMigration(projectId, previousOwner.account && previousOwner.baseUrl ? previousOwner : session);
       // 一次写入完整账号信息，避免新域名与旧 Token 混用。
       await write({
+        ...migration,
         [`${KEY_PREFIX}:${projectId}`]: [saved, ...records.filter((item) => item.id !== saved.id)],
         [`${SESSION_KEY_PREFIX}:${projectId}`]: session,
         [`adminCredentials:${projectId}`]: { account, password },
         [`adminToken:${projectId}`]: tokenState,
         [`customBaseUrl:${projectId}`]: { baseUrl, updatedAt: now },
         [`quickLoginQueryState:${projectId}`]: null,
-        [`quickLoginRecent:${projectId}`]: [],
       });
       if (projectId === ns.currentProject.getCachedProjectId()) ns.customDomain?.setCachedOverride(baseUrl);
       return { tokenState, session };
     };
-    const result = writeQueue.then(run);
-    writeQueue = result.catch(() => {});
-    return result;
+    return enqueue(run);
   }
 
-  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, activate };
+  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, getRecentContext, activate };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.adminLoginHistory;
 })();

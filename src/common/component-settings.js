@@ -59,6 +59,19 @@
       (!shortcut.code || pressed.has(shortcut.code) || event.code === shortcut.code);
   }
 
+  function preferredComponentIndex(components) {
+    let fallback = -1;
+    for (let index = 0; index < components.length; index++) {
+      const file = components[index].source?.file;
+      if (!file) continue;
+      if (fallback < 0) fallback = index;
+      let path = file;
+      try { path = decodeURIComponent(path); } catch (_) { /* 无效编码交给源码校验处理。 */ }
+      if (!/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(path)) return index;
+    }
+    return fallback;
+  }
+
   function normalizeSettings(value = {}) {
     const origins = [...new Set((Array.isArray(value.origins) ? value.origins : []).map(originOf).filter(Boolean))];
     if (origins.length > MAX_ORIGINS) throw new Error(`最多保存 ${MAX_ORIGINS} 个开发地址，请先移除旧地址`);
@@ -78,6 +91,6 @@
     try { return normalizeSettings(data[SETTINGS_KEY]); } catch (_) { return normalizeSettings(); }
   }
 
-  ns.componentSettings = { SETTINGS_KEY, TAB_PREFIX, ORIGIN_PREFIX, MAX_ORIGINS, TASK_EDITORS, DEFAULT_SHORTCUT, originOf, pageKey, matchesPage, isAllowed, normalizeShortcut, shortcutLabel, matchesShortcut, normalizeSettings, getSettings };
+  ns.componentSettings = { SETTINGS_KEY, TAB_PREFIX, ORIGIN_PREFIX, MAX_ORIGINS, TASK_EDITORS, DEFAULT_SHORTCUT, originOf, pageKey, matchesPage, isAllowed, normalizeShortcut, shortcutLabel, matchesShortcut, preferredComponentIndex, normalizeSettings, getSettings };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.componentSettings;
 })();

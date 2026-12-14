@@ -215,7 +215,7 @@ assert.match(panel, /id="teacherIdentitySummary"/);
 assert.match(panel, /id="studentAccountSummary"/);
 assert.match(panel, /id="relationSelectionSummary"/);
 assert.match(quickUi, /const DEFAULT_RECENT_VISIBLE = 3;/, '最近登录默认应只展示 3 条');
-assert.match(quickUi, /const allRecords = records\.slice\(0, 10\)/, '最近登录仍应限制为最多 10 条');
+assert.match(quickUi, /const allRecords = records\.slice\(0, 30\)/, '最近登录应支持最多 30 条');
 assert.match(quickUi, /recentRoleFilter[\s\S]*recentEnvFilter/, '最近使用工具屏应支持角色与环境过滤');
 assert.ok(buildScript.indexOf("'src/popup/user-card.js'") < buildScript.indexOf("'src/popup/quick-login-ui.js'"), '公共用户卡片应在查询界面前加载');
 assert.match(quickUi, /renderUserSummary\('teacherUserSummary'/);

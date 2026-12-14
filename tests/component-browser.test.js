@@ -54,7 +54,7 @@ createRoot(document.getElementById('app')).render(<Parent />);
     }
     for (const version of [2, 3]) {
       const file = path.join(webRoot, 'src', `Vue${version}.vue`);
-      await fs.writeFile(file, '<template><button id="target">Vue component</button></template>\n');
+      await fs.writeFile(file, version === 3 ? '<template>\n  <button id="target">{{ label }}</button>\n</template>\n' : '<template><button id="target">Vue component</button></template>\n');
       const source = version === 3
         ? `import {createApp,h,defineComponent} from 'vue'; const Child=defineComponent({name:'VueChild',__file:${JSON.stringify(file)},props:['label'],setup:p=>()=>h('button',{id:'target',onClick:()=>window.businessClicks=(window.businessClicks||0)+1},p.label)});const Parent=defineComponent({name:'VueParent',__file:${JSON.stringify(file)},setup:()=>()=>h('section',[h('h1','Vue 3'),h(Child,{label:'hello Vue 3'})])});createApp(Parent).mount('#app');`
         : `import Vue from 'vue2'; const Child={name:'VueChild',__file:${JSON.stringify(file)},props:['label'],render(h){return h('button',{attrs:{id:'target'},on:{click:()=>window.businessClicks=(window.businessClicks||0)+1}},this.label)}};new Vue({name:'VueParent',__file:${JSON.stringify(file)},render:h=>h('section',[h('h1','Vue 2'),h(Child,{props:{label:'hello Vue 2'}})])}).$mount('#app');`;
@@ -235,7 +235,7 @@ renderRoute();
       await targetPage.keyboard.down(openKey); await target.click(); await targetPage.keyboard.up(openKey);
       const draft = targetPage.getByRole('textbox', { name: '任务内容' });
       await draft.waitFor();
-      const locationSuffix = file.endsWith('.jsx') ? `#L${file.startsWith('React') ? 4 : 3}` : '';
+      const locationSuffix = file.endsWith('.jsx') ? `#L${file.startsWith('React') ? 4 : 3}` : file === 'Vue3.vue' ? '#L2' : '';
       assert.equal(await targetPage.locator('[data-idt-component-overlay] .draft-source').textContent(), expectedFile + locationSuffix, `${file} 任务浮框应显示本机完整地址与源码行号`);
       assert.equal(await targetPage.getByRole('button', { name: '复制完整组件地址' }).isVisible(), true);
       await draft.fill('调整组件');
@@ -353,7 +353,7 @@ renderRoute();
     await page.keyboard.press('Enter');
     await until(async () => (await opened()).length > opensBeforeRestart, '服务重启后首次选择源码应自动重试并打开');
     assert.equal((await opened()).length, opensBeforeRestart + 1, '自动重试应只打开一次编辑器');
-    assert.equal((await opened()).at(-1).at(-1), path.join(webRoot, 'src', 'Vue3.vue'));
+    assert.equal((await opened()).at(-1).at(-1), path.join(webRoot, 'src', 'Vue3.vue') + ':2:3');
     await until(async () => (await state()).status === 'on' && (await state()).project.pid === server.pid && await installed(), '源码跳转重试后应绑定新服务进程');
     assert.equal(await page.evaluate(() => window.serviceRestartDocument), 'same-document', '服务重启后应继续使用当前页面');
     await assertLocatorWorks(page, 'Vue3.vue', 'hello Vue 3');

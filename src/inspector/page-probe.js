@@ -102,15 +102,57 @@ function inspectComponentPage(options) {
     return result;
   }
 
-  function vueChain(instance, version, includeProps) {
+  function vueTemplatePath(owner, target) {
+    const roots = [], seen = new Set();
+    let selected = null, selectedDepth = -1;
+    const stack = [{ vnode: owner.subTree, parent: null, depth: 0 }];
+    while (stack.length && seen.size < 8000) {
+      const { vnode, parent, depth } = stack.pop();
+      if (!vnode || typeof vnode !== 'object' || seen.has(vnode)) continue;
+      seen.add(vnode);
+      const type = vnode.type;
+      let item = parent;
+      if (vnode.ctx === owner && (typeof type === 'string' || (type && typeof type === 'object' && !type.__isTeleport && !type.__isKeepAlive))) {
+        const file = type.__file;
+        const tags = typeof type === 'string' ? [type] : [type.name, type.__name, file?.split('/').pop()?.replace(/\.vue$/, ''), file?.split('/').at(-2)];
+        for (const [name, component] of Object.entries(owner.type.components || {})) if (component === type) tags.push(name);
+        const attrs = Object.entries(vnode.props || {}).filter(([name, value]) =>
+          /^(?:id|class|name|type|placeholder|title|alt|role|aria-label|data-[\w-]+)$/.test(name) && ['string', 'number', 'boolean'].includes(typeof value))
+          .map(([name, value]) => [name, String(value).slice(0, 500)]);
+        item = { tags: tags.filter(Boolean), attrs, text: vnode.el?.textContent?.slice(0, 200) || '', parent, children: [] };
+        (parent ? parent.children : roots).push(item);
+        if (vnode.el === target || vnode.el?.contains?.(target)) {
+          if (depth > selectedDepth) { selected = item; selectedDepth = depth; }
+        }
+      }
+      if (vnode.component?.subTree) stack.push({ vnode: vnode.component.subTree, parent: item, depth: depth + 1 });
+      else if (vnode.suspense?.activeBranch) stack.push({ vnode: vnode.suspense.activeBranch, parent: item, depth: depth + 1 });
+      else if (Array.isArray(vnode.children)) {
+        for (let i = vnode.children.length - 1; i >= 0; i--) stack.push({ vnode: vnode.children[i], parent: item, depth: depth + 1 });
+      }
+    }
+    // 不完整的树无法可靠比较同级顺序。
+    if (stack.length) return [];
+    const path = [];
+    for (let item = selected; item && path.length < 128; item = item.parent) {
+      const siblings = item.parent?.children || roots;
+      path.push({ tags: item.tags, attrs: item.attrs, text: item.text, index: siblings.indexOf(item),
+        siblings: siblings.length <= 128 ? siblings.map(child => child.tags) : null });
+    }
+    return path;
+  }
+
+  function vueChain(instance, version, includeProps, target) {
     const result = [];
     const visited = new Set();
-    while (instance && result.length < limit && !visited.has(instance)) {
+    let fallback;
+    // uni-app 的 View、Page 等包装层很深，遍历预算与可定位组件数量分开。
+    while (instance && visited.size < 128 && result.length < limit && !visited.has(instance)) {
       visited.add(instance);
       const type = version === 2 ? instance.$options : instance.type;
       const file = type?.__file;
       let props;
-      if (includeProps) {
+      if (includeProps && file) {
         if (version === 2) {
           // Vue 2 的已声明 props 使用框架响应式 getter，需要先取出当前值。
           const values = Object.create(null);
@@ -120,10 +162,16 @@ function inspectComponentPage(options) {
           props = menuProps(values);
         } else props = menuProps(instance.props);
       }
-      result.push({ framework: `Vue ${version}`, name: type?.name || type?.__name || type?._componentTag || file?.split('/').pop()?.replace(/\.vue$/, '') || '匿名组件', source: file ? { file, line: null, column: null, kind: 'source' } : null, props });
+      const component = { framework: `Vue ${version}`, name: type?.name || type?.__name || type?._componentTag || file?.split('/').pop()?.replace(/\.vue$/, '') || '匿名组件', source: file ? { file, line: null, column: null, kind: 'source' } : null, props };
+      if (file && /\.vue(?:[?#]|$)/.test(file) && version === 3 && includeProps) {
+        const path = vueTemplatePath(instance, target);
+        if (path.length) component.source.vueElement = path;
+      }
+      fallback ||= component;
+      if (file) result.push(component);
       instance = version === 2 ? instance.$parent : instance.parent;
     }
-    return result;
+    return result.length ? result : fallback ? [fallback] : [];
   }
 
   function find(element, includeProps) {
@@ -132,7 +180,7 @@ function inspectComponentPage(options) {
       const fiber = reactFiber(element);
       if (fiber) return reactChain(fiber, includeProps);
       const vue3 = element.__vueParentComponent || element.__vue_app__?._instance;
-      if (vue3) return vueChain(vue3, 3, includeProps);
+      if (vue3) return vueChain(vue3, 3, includeProps, target);
       let vue2 = element.__vue__;
       if (vue2) {
         const visited = new Set();

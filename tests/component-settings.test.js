@@ -35,3 +35,17 @@ assert.equal(policy.normalizeSettings({ clickAction: 'agent' }).clickAction, 'ag
 assert.equal(policy.normalizeSettings().taskEditor, 'chatgpt');
 assert.equal(policy.normalizeSettings().autoSend, true);
 assert.equal(policy.normalizeSettings({ autoSend: false }).autoSend, false);
+
+for (const dependency of [
+  '/workspace/node_modules/uview-plus/Button.vue',
+  'http://localhost:5174/node_modules/.pnpm/uview-plus/node_modules/uview-plus/Button.vue?v=1',
+  'file:///workspace/node_modules/uview-plus/Button.vue',
+  'webpack://app/./node_modules/uview-plus/Button.vue',
+  '/workspace/%6eode_modules/uview-plus/Button.vue',
+]) {
+  const components = [{ source: null }, { source: { file: dependency } }, { source: { file: '/src/Login.vue' } }];
+  assert.equal(policy.preferredComponentIndex(components), 2, '业务源码优先于各种路径形式的依赖');
+  assert.equal(policy.preferredComponentIndex(components.slice(0, 2)), 1, '仅有依赖源码时仍提供可用位置');
+}
+assert.equal(policy.preferredComponentIndex([{ source: null }]), -1);
+assert.equal(policy.preferredComponentIndex([{ source: { file: '/src/Child.vue' } }, { source: { file: '/src/Parent.vue' } }]), 0);

@@ -17,6 +17,7 @@
   let draftInput = null, draftStatus = null, draftIndex = -1;
   let draftControls = null;
   let draftPosition = null, draftDrag = null, draftResizeObserver = null;
+  let touchGesture = null, lastTouch = null;
   const pressed = new Set();
   const markers = new Map();
   const indicatorStyles = new Map();
@@ -85,6 +86,13 @@
       .item code var{background:rgb(0 0 0 / 5%);cursor:help;border-radius:3px;padding:3px 6px;font-style:normal;font-weight:normal;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif}
       .path{font-weight:normal;font-style:normal;font-size:11px;opacity:.5;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace}
       .path data::after{content:attr(value);float:right;padding-left:15px;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+      @media(max-width:599px){
+        .menu:not(.draft){width:min(360px,calc(100vw - 16px));max-height:calc(100vh - 16px)}
+        .menu:not(.draft) .list{max-height:calc(100vh - 26px)}
+        .item{max-width:100%;min-width:0;overflow-wrap:anywhere}
+        .path{max-width:100%;overflow-wrap:anywhere}
+        .path data::after{display:block;float:none;padding-left:0}
+      }
       .arrow{position:absolute;background:inherit;width:8px;height:8px;transform:rotate(45deg);pointer-events:none}
       .empty{padding:5px;font-weight:normal}
       /* 任务浮框与 popup.html 的 panel、sage、text、border、error 和 shadow-md 保持一致。 */
@@ -277,13 +285,14 @@
       }
       return;
     }
-    if (event.key === 'Escape') { cleanupInteraction(); return; }
+    if (event.key === 'Escape') { if (touchGesture) touchGesture.cancelled = true; cleanupInteraction(); return; }
     if (anyHot(event)) { held = true; showIndicator(); }
   }
   function onKeyUp(event) {
     if (!contextActive()) return;
     pressed.delete(event.code);
     if (['Meta', 'Control', 'Alt'].includes(event.key)) pressed.clear();
+    if (touchGesture && !hot(event, config.openShortcut)) touchGesture.cancelled = true;
     if (held && !menuOpen && !busy && !anyHot(event)) cleanupInteraction(false, { keepToast: true });
   }
 
@@ -311,7 +320,7 @@
     const right = innerWidth - point.x - 5;
     const left = point.x - 5;
     const placement = width <= right || right >= left ? 'right' : 'left';
-    const margin = draftInput ? 12 : 0;
+    const margin = draftInput ? 12 : innerWidth < 600 ? 8 : 0;
     const x = Math.max(margin, Math.min(innerWidth - width - margin, placement === 'right' ? point.x + 5 : point.x - width - 5));
     const y = Math.max(margin, Math.min(innerHeight - height - margin, point.y - height / 2));
     Object.assign(menu.style, { left: `${x}px`, top: `${y}px` });
@@ -592,7 +601,7 @@
       data = result; busy = false;
       if (showMenu) fillMenu();
       else {
-        const index = result.components.findIndex((component) => component.source?.file);
+        const index = Number.isInteger(result.preferredIndex) ? result.preferredIndex : policy.preferredComponentIndex(result.components);
         if (index < 0) { cleanupInteraction(false); notify('此元素暂未提供源码位置，可按快捷键加右键查看组件'); }
         else if (config.clickAction === 'agent') {
           busy = true;
@@ -607,9 +616,56 @@
     finally { element.removeAttribute(marker); markers.delete(marker); if (interaction === epoch) busy = false; }
   }
 
+  // 手机模拟模式的触摸在 pointerup 完成点选；随后生成的 click 仅用于兼容鼠标。
+  function touchCompatibility(event) {
+    return lastTouch && Date.now() - lastTouch.time < 1000 &&
+      (event.pointerType === 'touch' || event.sourceCapabilities?.firesTouchEvents) &&
+      Math.hypot(event.clientX - lastTouch.x, event.clientY - lastTouch.y) <= 25;
+  }
+
+  function handleTouchPointer(event) {
+    if (!contextActive() || !event.isTrusted || event.pointerType !== 'touch') return false;
+    if (event.type === 'pointerdown') lastTouch = null;
+    if (ownEvent(event)) return false;
+    if (event.type === 'pointerdown') {
+      if (touchGesture) touchGesture.cancelled = true;
+      else {
+        if (menuOpen || !hot(event, config.openShortcut)) return false;
+        touchGesture = { id: event.pointerId, x: event.clientX, y: event.clientY, cancelled: !event.isPrimary || busy };
+        if (config.clickAction === 'agent') previousFocus = document.activeElement;
+        point = { x: event.clientX, y: event.clientY };
+        target = event.composedPath()[0]; held = true; showIndicator();
+      }
+    }
+    if (!touchGesture) return false;
+    consume(event);
+    if (event.type === 'pointermove' && Math.hypot(event.clientX - touchGesture.x, event.clientY - touchGesture.y) > 8) touchGesture.cancelled = true;
+    if (event.type === 'pointercancel') touchGesture.cancelled = true;
+    if (event.type === 'pointerup') {
+      lastTouch = { x: event.clientX, y: event.clientY, time: Date.now() };
+      if (event.pointerId === touchGesture.id && !touchGesture.cancelled && hot(event, config.openShortcut)) {
+        touchGesture.cancelled = true;
+        select(event, false);
+      } else if (!busy && !menuOpen) cleanupInteraction(false);
+    }
+    if (event.type !== 'pointerup' && touchGesture.cancelled && !busy && !menuOpen) cleanupInteraction(false);
+    return true;
+  }
+
+  function guardTouch(event) {
+    if (!contextActive() || ownEvent(event) || !touchGesture) return;
+    consume(event);
+    if (event.touches?.length > 1) touchGesture.cancelled = true;
+    if (event.type === 'touchcancel' || (event.type === 'touchend' && !event.touches.length)) {
+      touchGesture = null;
+      if (!busy && !menuOpen) cleanupInteraction(false, { keepToast: true });
+    }
+  }
+
   function guardPointer(event) {
     if (!contextActive()) return;
     if (!event.isTrusted || ownEvent(event)) return;
+    if (touchCompatibility(event)) { consume(event); return; }
     if (menuOpen) { consume(event); if (event.type === 'pointerdown') cleanupInteraction(); return; }
     if ((event.button === 0 && hot(event, config.openShortcut)) || (event.button === 2 && hot(event, config.menuShortcut))) {
       if (event.type === 'pointerdown' && (event.button === 2 || config.clickAction === 'agent')) previousFocus = document.activeElement;
@@ -626,30 +682,38 @@
 
   function destroy() {
     controller?.abort(); controller = null;
-    cleanupInteraction(false); point = target = null; pressed.clear(); config = null;
+    cleanupInteraction(false); point = target = null; touchGesture = lastTouch = null; pressed.clear(); config = null;
     delete globalThis.__IDT_COMPONENT_INSPECTOR__;
   }
   function start(value) {
     if (!policy.matchesPage(value.origin, location.href)) { destroy(); return; }
     controller?.abort(); cleanupInteraction(false);
+    touchGesture = lastTouch = null;
     config = value; controller = new AbortController();
     const capture = { capture: true, signal: controller.signal };
     window.addEventListener(REPLACE_EVENT, destroy, capture);
     window.addEventListener('mousemove', onMove, capture);
     window.addEventListener('keydown', onKeyDown, capture);
     window.addEventListener('keyup', onKeyUp, capture);
-    window.addEventListener('click', (event) => select(event, false), capture);
-    window.addEventListener('contextmenu', (event) => select(event, true), capture);
-    for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'auxclick']) window.addEventListener(type, guardPointer, capture);
+    window.addEventListener('click', (event) => { if (touchCompatibility(event)) consume(event); else select(event, false); }, capture);
+    window.addEventListener('contextmenu', (event) => {
+      if (touchGesture && hot(event, config.menuShortcut)) touchGesture.cancelled = true;
+      select(event, true);
+    }, capture);
+    for (const type of ['pointerdown', 'pointerup', 'pointermove', 'pointercancel']) window.addEventListener(type, (event) => {
+      if (!handleTouchPointer(event) && ['pointerdown', 'pointerup'].includes(type)) guardPointer(event);
+    }, capture);
+    for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'tap', 'longpress']) window.addEventListener(type, guardTouch, { ...capture, passive: false });
+    for (const type of ['mousedown', 'mouseup', 'auxclick']) window.addEventListener(type, guardPointer, capture);
     window.addEventListener('scroll', reposition, { ...capture, passive: true });
     window.addEventListener('resize', reposition, capture);
-    window.addEventListener('blur', (event) => { if (event.target === window) { stopDraftDrag(); pressed.clear(); if ((!menuOpen || draftInput) && !busy) cleanupInteraction(false, { keepToast: true }); } }, capture);
-    document.addEventListener('visibilitychange', () => { if (document.hidden) { pressed.clear(); if (!menuOpen && !busy) cleanupInteraction(false, { keepToast: true }); } }, capture);
+    window.addEventListener('blur', (event) => { if (event.target === window) { if (touchGesture) touchGesture.cancelled = true; stopDraftDrag(); pressed.clear(); if ((!menuOpen || draftInput) && !busy) cleanupInteraction(false, { keepToast: true }); } }, capture);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) { if (touchGesture) touchGesture.cancelled = true; pressed.clear(); if (!menuOpen && !busy) cleanupInteraction(false, { keepToast: true }); } }, capture);
     window.addEventListener('pagehide', destroy, capture);
   }
   globalThis.__IDT_COMPONENT_INSPECTOR__ = {
     start, destroy,
     isRunning(value) { return !!chrome.runtime.id && !!controller && !controller.signal.aborted && config?.origin === value.origin && config?.generation === value.generation; },
-    resetInteraction() { pressed.clear(); point = target = null; cleanupInteraction(false); },
+    resetInteraction() { if (touchGesture) touchGesture.cancelled = true; pressed.clear(); point = target = null; cleanupInteraction(false); },
   };
 })();

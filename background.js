@@ -713,6 +713,21 @@ Defaulting to 2020, but this will stop working in the future.`)),t.ecmaVersion=1
 `;case 114:return"\r";case 120:return String.fromCharCode(this.readHexChar(2));case 117:return ce(this.readCodePoint());case 116:return"	";case 98:return"\b";case 118:return"\v";case 102:return"\f";case 13:this.input.charCodeAt(this.pos)===10&&++this.pos;case 10:return this.options.locations&&(this.lineStart=this.pos,++this.curLine),"";case 56:case 57:if(this.strict&&this.invalidStringToken(this.pos-1,"Invalid escape sequence"),e){var a=this.pos-1;this.invalidStringToken(a,"Invalid escape sequence in template string")}default:if(t>=48&&t<=55){var i=this.input.substr(this.pos-1,3).match(/^[0-7]+/)[0],u=parseInt(i,8);return u>255&&(i=i.slice(0,-1),u=parseInt(i,8)),this.pos+=i.length-1,t=this.input.charCodeAt(this.pos),(i!=="0"||t===56||t===57)&&(this.strict||e)&&this.invalidStringToken(this.pos-1-i.length,e?"Octal literal in template string":"Octal literal in strict mode"),String.fromCharCode(u)}return Ie(t)?(this.options.locations&&(this.lineStart=this.pos,++this.curLine),""):String.fromCharCode(t)}};x.readHexChar=function(e){var t=this.pos,a=this.readInt(16,e);return a===null&&this.invalidStringToken(t,"Bad character escape sequence"),a};x.readWord1=function(){this.containsEsc=!1;for(var e="",t=!0,a=this.pos,i=this.options.ecmaVersion>=6;this.pos<this.input.length;){var u=this.fullCharCodeAtPos();if(oe(u,i))this.pos+=u<=65535?1:2;else if(u===92){this.containsEsc=!0,e+=this.input.slice(a,this.pos);var o=this.pos;this.input.charCodeAt(++this.pos)!==117&&this.invalidStringToken(this.pos,"Expecting Unicode escape sequence \\uXXXX"),++this.pos;var h=this.readCodePoint();(t?ue:oe)(h,i)||this.invalidStringToken(o,"Invalid Unicode escape"),e+=ce(h),a=this.pos}else break;t=!1}return e+this.input.slice(a,this.pos)};x.readWord=function(){var e=this.readWord1(),t=r.name;return this.keywords.test(e)&&(t=Ft[e]),this.finishToken(t,e)};var Hr="8.19.0";M.acorn={Parser:M,version:Hr,defaultOptions:Mt,Position:Ue,SourceLocation:ft,getLineInfo:Xa,Node:mt,TokenType:O,tokTypes:r,keywordTypes:Ft,TokContext:se,tokContexts:D,isIdentifierChar:oe,isIdentifierStart:ue,Token:Gt,isNewLine:Ie,lineBreak:X,lineBreakG:or,nonASCIIwhitespace:Qa};function Ns(e,t){return M.parse(e,t)}var Os={sourceCodeLocationInfo:!0},Qt=e=>(e||"").replace(/\s+/g," ").trim().slice(0,200),Ss=e=>(e||"").trim().split(/\s+/).filter(Boolean),Rs=e=>Qt(e.childNodes?.filter(t=>t.nodeName==="#text").map(t=>t.value).join(" ")),Vr=/^(?:name|type|href|src|for|role|title|placeholder|alt|aria-label|data-[\w-]+)$/i;function Wt(e,t,a,i,u){return{tag:e,attrs:t,text:a,parent:i,position:u,children:[]}}function Yr(e){let t=e?.startTag||e;return t?{line:t.startLine,column:t.startCol}:null}function qr(e){let t=[0];for(let a of e.matchAll(/\r\n|\r|\n/g))t.push(a.index+a[0].length);return a=>{let i=0,u=t.length;for(;u-i>1;){let o=i+u>>>1;t[o]<=a?i=o:u=o}return{line:i+1,column:a-t[i]+1}}}function Gr(e,t,a,i){let u;try{u=Ns(e,{ecmaVersion:"latest",sourceType:a})}catch{return}let o=[];function h(T){return T?.type==="Literal"&&typeof T.value=="string"?T.value:T?.type==="TemplateLiteral"?T.quasis[0].value.cooked:T?.type==="BinaryExpression"&&T.operator==="+"?h(T.left):""}function d(T){let A=T.start+1,C=e.slice(A,T.end-1);if(!/^\s*<[a-z]/i.test(C))return;if(T.type==="TemplateLiteral")for(let H=T.quasis.length-1;H>0;H--){let y=T.quasis[H-1].end-A,k=T.quasis[H].start-A;C=C.slice(0,y)+C.slice(y,k).replace(/[^\r\n]/g," ")+C.slice(k)}let L=[],B=C.replace(/\\(["'`\\nrt])/g,(H,y,k)=>(L.push(k),{n:`
 `,r:"\r",t:"	"}[y]||y)),v=[...Ba(B,Os).childNodes];for(let H=0;H<v.length;H++){let y=v[H];for(let P of y.childNodes||[])v.push(P);let k=y.sourceCodeLocation?.startTag?.startOffset;if(!(!y.tagName||k==null)){for(let P of L){if(P>k)break;k++}i(Wt(y.tagName,new Map(y.attrs.map(({name:P,value:Q})=>[P,Q])),Rs(y),null,t(A+k)))}}}function E(T,A){if((T.type==="Program"||T.type==="BlockStatement")&&(A=new Map),T.type==="VariableDeclarator"&&T.id.type==="Identifier"){let C=T.init,L=C?.type==="CallExpression"&&C.callee.object?.name==="document"&&C.callee.property?.name==="createElement"&&C.arguments[0]?.type==="Literal"&&C.arguments[0].value;if(typeof L=="string"&&/^[a-z][\w-]*$/i.test(L)){let B=Wt(L.toLowerCase(),new Map,"",null,t(C.start));A.set(T.id.name,B),o.push(B)}else A.delete(T.id.name)}if(T.type==="AssignmentExpression"&&T.operator==="="&&T.left.type==="MemberExpression"){let C=A.get(T.left.object.name);if(C){let L=T.left.property.name,B=h(T.right);L==="className"&&C.attrs.set("class",B),L==="id"&&C.attrs.set("id",B),L==="textContent"&&(C.text=Qt(B))}}(T.type==="TemplateLiteral"||T.type==="Literal"&&typeof T.value=="string")&&d(T);for(let C of Object.values(T))if(Array.isArray(C))for(let L of C)L?.type&&E(L,A);else C?.type&&E(C,A)}E(u,null);for(let T of o)i(T)}function Wr(e){let t=new Map,a=new Map,i=(d,E)=>{d.has(E.tag)||d.set(E.tag,[]),d.get(E.tag).push(E)},u=qr(e),h=[{node:Ma(e,Os),parent:null,flexible:!1}];for(;h.length;){let{node:d,parent:E,flexible:T,vueKey:A}=h.pop(),C=new Map(d.attrs?.map(({name:P,value:Q})=>[P,Q])),L=T||["v-for","v-if","v-else-if","v-else"].some(P=>C.has(P)),B=d.tagName==="template"&&L||d.tagName==="transition"||d.tagName==="transition-group"&&!C.has("tag"),v=d.tagName&&!B?Wt(d.tagName,C,Rs(d),E,Yr(d.sourceCodeLocation)):E;if(v!==E&&(v.flexible=L,v.vueKey=A,E?.children.push(v),v.position&&i(t,v),v.tag==="script"&&!C.has("src")&&/^(?:|module|(?:text|application)\/(?:java|ecma)script)$/i.test(C.get("type")||""))){let P=d.childNodes[0]?.sourceCodeLocation;if(P)try{Gr(e.slice(P.startOffset,P.endOffset),Q=>u(P.startOffset+Q),C.get("type")==="module"?"module":"script",Q=>i(a,Q))}catch{}}let H=B&&d.content?d.content.childNodes:d.childNodes,y=0,k=[];for(let P of H||[]){if(!P.tagName)continue;let Q=new Set(P.attrs.map(({name:bt})=>bt)),Ps=["v-if","v-else-if","v-else"].some(bt=>Q.has(bt))?y++:void 0,ys=Q.has("key")||Q.has(":key")||Q.has("v-bind:key")||Q.has("v-for")?void 0:Ps;k.push({node:P,parent:v,flexible:B,vueKey:ys})}for(let P=k.length-1;P>=0;P--)h.push(k[P])}return{markup:t,scripts:a}}function Ds(e,t){if(e.tag!==t.tag)return null;let a=0,i=!1;if(e.vueKey!=null&&t.vueKey!=null){if(e.vueKey!==t.vueKey)return null;a+=16}let u=e.attrs.get("id");if(u){if(u!==t.attrs.get("id"))return null;a+=100,i=!0}let o=Ss(e.attrs.get("class"));if(o.length){let h=new Set(Ss(t.attrs.get("class"))),d=o.filter(E=>h.has(E)).length;if(!d&&!u)return null;a+=d*3-(o.length-d)*3,i||=d===o.length}for(let[h,d]of e.attrs)Vr.test(h)&&(d===t.attrs.get(h)?(a+=8,i=!0):a-=5);return e.text&&e.text===t.text?(a+=25,i=!0):e.text&&!e.text.includes("{{")&&(a-=12),{score:a,evidence:i}}function Qr(e,t,a){let i=0,u=e.attrs.get("id");for(let o of t){if(!e)return null;let h=Ds(e,o);if(!h)return null;i+=h.score;let d=e.parent?.children;if(o.siblings&&d&&d.every(E=>!E.flexible)){if(d.length===o.siblings.length&&d.every((T,A)=>T.tag===o.siblings[A]))i+=d[o.index]===e?8:-8;else if(a&&!u&&o.index>=d.length)return null}e=e.parent}return e?null:i}function Ls(e,t){let a=null,i=-1/0,u=!1;for(let o of e||[]){let h=t(o);h==null||h<i||(h===i?u||=a.line!==o.position.line||a.column!==o.position.column:(a=o.position,i=h,u=!1))}return u?null:a}function Kr(e,t){if(!t?.length)return null;let a=t.map(o=>({...o,attrs:new Map(o.attrs),text:Qt(o.text)})),i=a[0],u=Ls(e.scripts.get(i.tag),o=>{let h=Ds(o,i);return h?.evidence&&h.score>0?h.score:null});return Ls(e.markup.get(i.tag),o=>Qr(o,a,!!u))||u}return Fs(Xr);})();
 
+var IDTVueSource=(()=>{var re=Object.defineProperty;var yt=Object.getOwnPropertyDescriptor;var Ot=Object.getOwnPropertyNames;var It=Object.prototype.hasOwnProperty;var vt=(t,e)=>{for(var n in e)re(t,n,{get:e[n],enumerable:!0})},bt=(t,e,n,s)=>{if(e&&typeof e=="object"||typeof e=="function")for(let i of Ot(e))!It.call(t,i)&&i!==n&&re(t,i,{get:()=>e[i],enumerable:!(s=yt(e,i))||s.enumerable});return t};var Ct=t=>bt(re({},"__esModule",{value:!0}),t);var qn={};vt(qn,{indexVueTemplate:()=>$n,locateVueElement:()=>Gn});/**
+* @vue/shared v3.5.44
+* (c) 2018-present Yuxi (Evan) You and Vue contributors
+* @license MIT
+**/function U(t){let e=Object.create(null);for(let n of t.split(","))e[n]=1;return n=>n in e}var $=()=>!1;var X=Object.assign;var ve=Array.isArray;var C=t=>typeof t=="string";var W=t=>{let e=Object.create(null);return(n=>e[n]||(e[n]=t(n)))},At=/-\w/g,Rt=W(t=>t.replace(At,e=>e.slice(1).toUpperCase())),Dt=/\B([A-Z])/g,Wn=W(t=>t.replace(Dt,"-$1").toLowerCase()),oe=W(t=>t.charAt(0).toUpperCase()+t.slice(1)),Mt=W(t=>t?`on${oe(t)}`:"");var Lt="html,body,base,head,link,meta,style,title,address,article,aside,footer,header,hgroup,h1,h2,h3,h4,h5,h6,nav,section,div,dd,dl,dt,figcaption,figure,picture,hr,img,li,main,ol,p,pre,ul,a,b,abbr,bdi,bdo,br,cite,code,data,dfn,em,i,kbd,mark,q,rp,rt,ruby,s,samp,small,span,strong,sub,sup,time,u,var,wbr,area,audio,map,track,video,embed,object,param,source,canvas,script,noscript,del,ins,caption,col,colgroup,table,thead,tbody,td,th,tr,button,datalist,fieldset,form,input,label,legend,meter,optgroup,option,output,progress,select,textarea,details,dialog,menu,summary,template,blockquote,iframe,tfoot",Pt="svg,animate,animateMotion,animateTransform,circle,clipPath,color-profile,defs,desc,discard,ellipse,feBlend,feColorMatrix,feComponentTransfer,feComposite,feConvolveMatrix,feDiffuseLighting,feDisplacementMap,feDistantLight,feDropShadow,feFlood,feFuncA,feFuncB,feFuncG,feFuncR,feGaussianBlur,feImage,feMerge,feMergeNode,feMorphology,feOffset,fePointLight,feSpecularLighting,feSpotLight,feTile,feTurbulence,filter,foreignObject,g,hatch,hatchpath,image,line,linearGradient,marker,mask,mesh,meshgradient,meshpatch,meshrow,metadata,mpath,path,pattern,polygon,polyline,radialGradient,rect,set,solidcolor,stop,switch,symbol,text,textPath,title,tspan,unknown,use,view",kt="annotation,annotation-xml,maction,maligngroup,malignmark,math,menclose,merror,mfenced,mfrac,mfraction,mglyph,mi,mlabeledtr,mlongdiv,mmultiscripts,mn,mo,mover,mpadded,mphantom,mprescripts,mroot,mrow,ms,mscarries,mscarry,msgroup,msline,mspace,msqrt,msrow,mstack,mstyle,msub,msubsup,msup,mtable,mtd,mtext,mtr,munder,munderover,none,semantics",Vt="area,base,br,col,embed,hr,img,input,link,meta,param,source,track,wbr",be=U(Lt),Ce=U(Pt),Ae=U(kt),Re=U(Vt),wt="itemscope,allowfullscreen,formnovalidate,ismap,nomodule,novalidate,playsinline,readonly";var zn=U(wt+",async,autofocus,autoplay,controls,default,defer,disabled,inert,loop,open,required,reversed,scoped,seamless,checked,muted,multiple,selected");/**
+* @vue/compiler-core v3.5.44
+* (c) 2018-present Yuxi (Evan) You and Vue contributors
+* @license MIT
+**/var Z=Symbol(""),Ge=Symbol(""),qe=Symbol(""),Ke=Symbol(""),je=Symbol(""),G=Symbol(""),We=Symbol(""),ze=Symbol(""),Ye=Symbol(""),Je=Symbol(""),he=Symbol(""),xt=Symbol(""),Ft=Symbol(""),Ut=Symbol(""),Xt=Symbol(""),Bt=Symbol(""),Ht=Symbol(""),Qe=Symbol(""),Ze=Symbol(""),$t=Symbol(""),Gt=Symbol(""),de=Symbol(""),ae=Symbol(""),qt=Symbol(""),Kt=Symbol(""),et=Symbol(""),Ee=Symbol(""),tt=Symbol(""),jt=Symbol(""),Wt=Symbol(""),zt=Symbol(""),Yt=Symbol(""),Jt=Symbol(""),Qt=Symbol(""),Zt=Symbol(""),en=Symbol(""),tn=Symbol(""),nt=Symbol(""),st=Symbol(""),nn={[Z]:"Fragment",[Ge]:"Teleport",[qe]:"Suspense",[Ke]:"KeepAlive",[je]:"BaseTransition",[G]:"openBlock",[We]:"createBlock",[ze]:"createElementBlock",[Ye]:"createVNode",[Je]:"createElementVNode",[he]:"createCommentVNode",[xt]:"createTextVNode",[Ft]:"createStaticVNode",[Ut]:"resolveComponent",[Xt]:"resolveDynamicComponent",[Bt]:"resolveDirective",[Ht]:"resolveFilter",[Qe]:"withDirectives",[Ze]:"renderList",[$t]:"renderSlot",[Gt]:"createSlots",[de]:"toDisplayString",[ae]:"mergeProps",[qt]:"normalizeClass",[Kt]:"normalizeStyle",[et]:"normalizeProps",[Ee]:"guardReactiveProps",[tt]:"toHandlers",[jt]:"camelize",[Wt]:"capitalize",[zt]:"toHandlerKey",[Yt]:"setBlockTracking",[Jt]:"pushScopeId",[Qt]:"popScopeId",[Zt]:"withCtx",[en]:"unref",[tn]:"isRef",[nt]:"withMemo",[st]:"isMemoSame"};function it(t){Object.getOwnPropertySymbols(t).forEach(e=>{nn[e]=t[e]})}var A={start:{line:1,column:1,offset:0},end:{line:1,column:1,offset:0},source:""};function sn(t,e=""){return{type:0,source:e,children:t,helpers:new Set,components:[],directives:[],hoists:[],imports:[],cached:[],temps:0,codegenNode:void 0,loc:A}}function le(t,e,n,s,i,o,r,a=!1,c=!1,l=!1,N=A){return t&&(a?(t.helper(G),t.helper(te(t.inSSR,l))):t.helper(ee(t.inSSR,l)),r&&t.helper(Qe)),{type:13,tag:e,props:n,children:s,patchFlag:i,dynamicProps:o,directives:r,isBlock:a,disableTracking:c,isComponent:l,loc:N}}function B(t,e=A){return{type:15,loc:e,properties:t}}function me(t,e){return{type:16,loc:A,key:C(t)?I(t,!0):t,value:e}}function I(t,e=!1,n=A,s=0){return{type:4,loc:n,content:t,isStatic:e,constType:e?3:s}}function Y(t,e=A){return{type:8,loc:e,children:t}}function q(t,e=[],n=A){return{type:14,loc:n,callee:t,arguments:e}}function De(t,e=void 0,n=!1,s=!1,i=A){return{type:18,params:t,returns:e,newline:n,isSlot:s,loc:i}}function rn(t,e,n,s=!0){return{type:19,test:t,consequent:e,alternate:n,newline:s,loc:A}}function on(t){return{type:21,body:t,loc:A}}function ee(t,e){return t||e?Ye:Je}function te(t,e){return t||e?We:ze}function an(t,{helper:e,removeHelper:n,inSSR:s}){t.isBlock||(t.isBlock=!0,n(ee(s,t.isComponent)),e(G),e(te(s,t.isComponent)))}var Me=new Uint8Array([123,123]),Le=new Uint8Array([125,125]);function Pe(t){return t>=97&&t<=122||t>=65&&t<=90}function b(t){return t===32||t===10||t===9||t===12||t===13}function L(t){return t===47||t===62||b(t)}function ne(t){let e=new Uint8Array(t.length);for(let n=0;n<t.length;n++)e[n]=t.charCodeAt(n);return e}var y={Cdata:new Uint8Array([67,68,65,84,65,91]),CdataEnd:new Uint8Array([93,93,62]),CommentEnd:new Uint8Array([45,45,62]),ScriptEnd:new Uint8Array([60,47,115,99,114,105,112,116]),StyleEnd:new Uint8Array([60,47,115,116,121,108,101]),TitleEnd:new Uint8Array([60,47,116,105,116,108,101]),TextareaEnd:new Uint8Array([60,47,116,101,120,116,97,114,101,97])},ce=class{constructor(e,n){this.stack=e,this.cbs=n,this.state=1,this.buffer="",this.sectionStart=0,this.index=0,this.entityStart=0,this.baseState=1,this.inRCDATA=!1,this.inXML=!1,this.inVPre=!1,this.newlines=[],this.mode=0,this.delimiterOpen=Me,this.delimiterClose=Le,this.delimiterIndex=-1,this.currentSequence=void 0,this.sequenceIndex=0}get inSFCRoot(){return this.mode===2&&this.stack.length===0}reset(){this.state=1,this.mode=0,this.buffer="",this.sectionStart=0,this.index=0,this.baseState=1,this.inRCDATA=!1,this.currentSequence=void 0,this.newlines.length=0,this.delimiterOpen=Me,this.delimiterClose=Le}getPos(e){let n=1,s=e+1,i=this.newlines.length,o=-1;if(i>100){let r=-1,a=i;for(;r+1<a;){let c=r+a>>>1;this.newlines[c]<e?r=c:a=c}o=r}else for(let r=i-1;r>=0;r--)if(e>this.newlines[r]){o=r;break}return o>=0&&(n=o+2,s=e-this.newlines[o]),{column:s,line:n,offset:e}}peek(){return this.buffer.charCodeAt(this.index+1)}stateText(e){e===60?(this.index>this.sectionStart&&this.cbs.ontext(this.sectionStart,this.index),this.state=5,this.sectionStart=this.index):!this.inVPre&&e===this.delimiterOpen[0]&&(this.state=2,this.delimiterIndex=0,this.stateInterpolationOpen(e))}stateInterpolationOpen(e){if(e===this.delimiterOpen[this.delimiterIndex])if(this.delimiterIndex===this.delimiterOpen.length-1){let n=this.index+1-this.delimiterOpen.length;n>this.sectionStart&&this.cbs.ontext(this.sectionStart,n),this.state=3,this.sectionStart=n}else this.delimiterIndex++;else this.inRCDATA?(this.state=32,this.stateInRCDATA(e)):(this.state=1,this.stateText(e))}stateInterpolation(e){e===this.delimiterClose[0]&&(this.state=4,this.delimiterIndex=0,this.stateInterpolationClose(e))}stateInterpolationClose(e){e===this.delimiterClose[this.delimiterIndex]?this.delimiterIndex===this.delimiterClose.length-1?(this.cbs.oninterpolation(this.sectionStart,this.index+1),this.inRCDATA?this.state=32:this.state=1,this.sectionStart=this.index+1):this.delimiterIndex++:(this.state=3,this.stateInterpolation(e))}stateSpecialStartSequence(e){let n=this.sequenceIndex===this.currentSequence.length;if(!(n?L(e):(e|32)===this.currentSequence[this.sequenceIndex]))this.inRCDATA=!1;else if(!n){this.sequenceIndex++;return}this.sequenceIndex=0,this.state=6,this.stateInTagName(e)}stateInRCDATA(e){if(this.sequenceIndex===this.currentSequence.length){if(e===62||b(e)){let n=this.index-this.currentSequence.length;if(this.sectionStart<n){let s=this.index;this.index=n,this.cbs.ontext(this.sectionStart,n),this.index=s}this.sectionStart=n+2,this.stateInClosingTagName(e),this.inRCDATA=!1;return}this.sequenceIndex=0}(e|32)===this.currentSequence[this.sequenceIndex]?this.sequenceIndex+=1:this.sequenceIndex===0?this.currentSequence===y.TitleEnd||this.currentSequence===y.TextareaEnd&&!this.inSFCRoot?!this.inVPre&&e===this.delimiterOpen[0]&&(this.state=2,this.delimiterIndex=0,this.stateInterpolationOpen(e)):this.fastForwardTo(60)&&(this.sequenceIndex=1):this.sequenceIndex=+(e===60)}stateCDATASequence(e){e===y.Cdata[this.sequenceIndex]?++this.sequenceIndex===y.Cdata.length&&(this.state=28,this.currentSequence=y.CdataEnd,this.sequenceIndex=0,this.sectionStart=this.index+1):(this.sequenceIndex=0,this.state=23,this.stateInDeclaration(e))}fastForwardTo(e){for(;++this.index<this.buffer.length;){let n=this.buffer.charCodeAt(this.index);if(n===10&&this.newlines.push(this.index),n===e)return!0}return this.index=this.buffer.length-1,!1}stateInCommentLike(e){e===this.currentSequence[this.sequenceIndex]?++this.sequenceIndex===this.currentSequence.length&&(this.currentSequence===y.CdataEnd?this.cbs.oncdata(this.sectionStart,this.index-2):this.cbs.oncomment(this.sectionStart,this.index-2),this.sequenceIndex=0,this.sectionStart=this.index+1,this.state=1):this.sequenceIndex===0?this.fastForwardTo(this.currentSequence[0])&&(this.sequenceIndex=1):e!==this.currentSequence[this.sequenceIndex-1]&&(this.sequenceIndex=0)}startSpecial(e,n){this.enterRCDATA(e,n),this.state=31}enterRCDATA(e,n){this.inRCDATA=!0,this.currentSequence=e,this.sequenceIndex=n}stateBeforeTagName(e){e===33?(this.state=22,this.sectionStart=this.index+1):e===63?(this.state=24,this.sectionStart=this.index+1):Pe(e)?(this.sectionStart=this.index,this.mode===0?this.state=6:this.inSFCRoot?this.state=34:this.inXML?this.state=6:e===116?this.state=30:this.state=e===115?29:6):e===47?this.state=8:(this.state=1,this.stateText(e))}stateInTagName(e){L(e)&&this.handleTagName(e)}stateInSFCRootTagName(e){if(L(e)){let n=this.buffer.slice(this.sectionStart,this.index);n!=="template"&&this.enterRCDATA(ne("</"+n),0),this.handleTagName(e)}}handleTagName(e){this.cbs.onopentagname(this.sectionStart,this.index),this.sectionStart=-1,this.state=11,this.stateBeforeAttrName(e)}stateBeforeClosingTagName(e){b(e)||(e===62?(this.state=1,this.sectionStart=this.index+1):(this.state=Pe(e)?9:27,this.sectionStart=this.index))}stateInClosingTagName(e){(e===62||b(e))&&(this.cbs.onclosetag(this.sectionStart,this.index),this.sectionStart=-1,this.state=10,this.stateAfterClosingTagName(e))}stateAfterClosingTagName(e){e===62&&(this.state=1,this.sectionStart=this.index+1)}stateBeforeAttrName(e){e===62?(this.cbs.onopentagend(this.index),this.inRCDATA?this.state=32:this.state=1,this.sectionStart=this.index+1):e===47?this.state=7:e===60&&this.peek()===47?(this.cbs.onopentagend(this.index),this.state=5,this.sectionStart=this.index):b(e)||this.handleAttrStart(e)}handleAttrStart(e){e===118&&this.peek()===45?(this.state=13,this.sectionStart=this.index):e===46||e===58||e===64||e===35?(this.cbs.ondirname(this.index,this.index+1),this.state=14,this.sectionStart=this.index+1):(this.state=12,this.sectionStart=this.index)}stateInSelfClosingTag(e){e===62?(this.cbs.onselfclosingtag(this.index),this.state=1,this.sectionStart=this.index+1,this.inRCDATA=!1):b(e)||(this.state=11,this.stateBeforeAttrName(e))}stateInAttrName(e){(e===61||L(e))&&(this.cbs.onattribname(this.sectionStart,this.index),this.handleAttrNameEnd(e))}stateInDirName(e){e===61||L(e)?(this.cbs.ondirname(this.sectionStart,this.index),this.handleAttrNameEnd(e)):e===58?(this.cbs.ondirname(this.sectionStart,this.index),this.state=14,this.sectionStart=this.index+1):e===46&&(this.cbs.ondirname(this.sectionStart,this.index),this.state=16,this.sectionStart=this.index+1)}stateInDirArg(e){e===61||L(e)?(this.cbs.ondirarg(this.sectionStart,this.index),this.handleAttrNameEnd(e)):e===91?this.state=15:e===46&&(this.cbs.ondirarg(this.sectionStart,this.index),this.state=16,this.sectionStart=this.index+1)}stateInDynamicDirArg(e){e===93?this.state=14:(e===61||L(e))&&(this.cbs.ondirarg(this.sectionStart,this.index+1),this.handleAttrNameEnd(e))}stateInDirModifier(e){e===61||L(e)?(this.cbs.ondirmodifier(this.sectionStart,this.index),this.handleAttrNameEnd(e)):e===46&&(this.cbs.ondirmodifier(this.sectionStart,this.index),this.sectionStart=this.index+1)}handleAttrNameEnd(e){this.sectionStart=this.index,this.state=17,this.cbs.onattribnameend(this.index),this.stateAfterAttrName(e)}stateAfterAttrName(e){e===61?this.state=18:e===47||e===62?(this.cbs.onattribend(0,this.sectionStart),this.sectionStart=-1,this.state=11,this.stateBeforeAttrName(e)):b(e)||(this.cbs.onattribend(0,this.sectionStart),this.handleAttrStart(e))}stateBeforeAttrValue(e){e===34?(this.state=19,this.sectionStart=this.index+1):e===39?(this.state=20,this.sectionStart=this.index+1):b(e)||(this.sectionStart=this.index,this.state=21,this.stateInAttrValueNoQuotes(e))}handleInAttrValue(e,n){(e===n||this.fastForwardTo(n))&&(this.cbs.onattribdata(this.sectionStart,this.index),this.sectionStart=-1,this.cbs.onattribend(n===34?3:2,this.index+1),this.state=11)}stateInAttrValueDoubleQuotes(e){this.handleInAttrValue(e,34)}stateInAttrValueSingleQuotes(e){this.handleInAttrValue(e,39)}stateInAttrValueNoQuotes(e){b(e)||e===62?(this.cbs.onattribdata(this.sectionStart,this.index),this.sectionStart=-1,this.cbs.onattribend(1,this.index),this.state=11,this.stateBeforeAttrName(e)):(e===39||e===60||e===61||e===96)&&this.cbs.onerr(18,this.index)}stateBeforeDeclaration(e){e===91?(this.state=26,this.sequenceIndex=0):this.state=e===45?25:23}stateInDeclaration(e){(e===62||this.fastForwardTo(62))&&(this.state=1,this.sectionStart=this.index+1)}stateInProcessingInstruction(e){(e===62||this.fastForwardTo(62))&&(this.cbs.onprocessinginstruction(this.sectionStart,this.index),this.state=1,this.sectionStart=this.index+1)}stateBeforeComment(e){e===45?(this.state=28,this.currentSequence=y.CommentEnd,this.sequenceIndex=2,this.sectionStart=this.index+1):this.state=23}stateInSpecialComment(e){(e===62||this.fastForwardTo(62))&&(this.cbs.oncomment(this.sectionStart,this.index),this.state=1,this.sectionStart=this.index+1)}stateBeforeSpecialS(e){e===y.ScriptEnd[3]?this.startSpecial(y.ScriptEnd,4):e===y.StyleEnd[3]?this.startSpecial(y.StyleEnd,4):(this.state=6,this.stateInTagName(e))}stateBeforeSpecialT(e){e===y.TitleEnd[3]?this.startSpecial(y.TitleEnd,4):e===y.TextareaEnd[3]?this.startSpecial(y.TextareaEnd,4):(this.state=6,this.stateInTagName(e))}startEntity(){}stateInEntity(){}parse(e){for(this.buffer=e;this.index<this.buffer.length;){let n=this.buffer.charCodeAt(this.index);switch(n===10&&this.state!==33&&this.newlines.push(this.index),this.state){case 1:{this.stateText(n);break}case 2:{this.stateInterpolationOpen(n);break}case 3:{this.stateInterpolation(n);break}case 4:{this.stateInterpolationClose(n);break}case 31:{this.stateSpecialStartSequence(n);break}case 32:{this.stateInRCDATA(n);break}case 26:{this.stateCDATASequence(n);break}case 19:{this.stateInAttrValueDoubleQuotes(n);break}case 12:{this.stateInAttrName(n);break}case 13:{this.stateInDirName(n);break}case 14:{this.stateInDirArg(n);break}case 15:{this.stateInDynamicDirArg(n);break}case 16:{this.stateInDirModifier(n);break}case 28:{this.stateInCommentLike(n);break}case 27:{this.stateInSpecialComment(n);break}case 11:{this.stateBeforeAttrName(n);break}case 6:{this.stateInTagName(n);break}case 34:{this.stateInSFCRootTagName(n);break}case 9:{this.stateInClosingTagName(n);break}case 5:{this.stateBeforeTagName(n);break}case 17:{this.stateAfterAttrName(n);break}case 20:{this.stateInAttrValueSingleQuotes(n);break}case 18:{this.stateBeforeAttrValue(n);break}case 8:{this.stateBeforeClosingTagName(n);break}case 10:{this.stateAfterClosingTagName(n);break}case 29:{this.stateBeforeSpecialS(n);break}case 30:{this.stateBeforeSpecialT(n);break}case 21:{this.stateInAttrValueNoQuotes(n);break}case 7:{this.stateInSelfClosingTag(n);break}case 23:{this.stateInDeclaration(n);break}case 22:{this.stateBeforeDeclaration(n);break}case 25:{this.stateBeforeComment(n);break}case 24:{this.stateInProcessingInstruction(n);break}case 33:{this.stateInEntity();break}}this.index++}this.cleanup(),this.finish()}cleanup(){this.sectionStart!==this.index&&(this.state===1||this.state===32&&this.sequenceIndex===0?(this.cbs.ontext(this.sectionStart,this.index),this.sectionStart=this.index):(this.state===19||this.state===20||this.state===21)&&(this.cbs.onattribdata(this.sectionStart,this.index),this.sectionStart=this.index))}finish(){this.handleTrailingData(),this.cbs.onend()}handleTrailingData(){let e=this.buffer.length;this.sectionStart>=e||(this.state===28?this.currentSequence===y.CdataEnd?this.cbs.oncdata(this.sectionStart,e):this.cbs.oncomment(this.sectionStart,e):this.state===6||this.state===11||this.state===18||this.state===17||this.state===12||this.state===13||this.state===14||this.state===15||this.state===16||this.state===20||this.state===19||this.state===21||this.state===9||this.cbs.ontext(this.sectionStart,e))}emitCodePoint(e,n){}};function ke(t,{compatConfig:e}){let n=e&&e[t];return t==="MODE"?n||3:n}function rt(t,e){let n=ke("MODE",e),s=ke(t,e);return n===3?s===!0:s!==!1}function K(t,e,n,...s){return rt(t,e)}function ln(t){throw t}function cn(t){}function x(t,e,n,s){let i=`https://vuejs.org/error-reference/#compiler-${t}`,o=new SyntaxError(String(i));return o.code=t,o.loc=e,o}var ot=t=>t.type===4&&t.isStatic;function fn(t){switch(t){case"Teleport":case"teleport":return Ge;case"Suspense":case"suspense":return qe;case"KeepAlive":case"keep-alive":return Ke;case"BaseTransition":case"base-transition":return je}}function ge(t,e,n=!1){for(let s=0;s<t.props.length;s++){let i=t.props[s];if(i.type===7&&(n||i.exp)&&(C(e)?i.name===e:e.test(i.name)))return i}}function _e(t,e,n=!1,s=!1){for(let i=0;i<t.props.length;i++){let o=t.props[i];if(o.type===6){if(n)continue;if(o.name===e&&(o.value||s))return o}else if(o.name==="bind"&&(o.exp||s)&&Ne(o.arg,e))return o}}function Ne(t,e){return!!(t&&ot(t)&&t.content===e)}function Ve(t){return t.type===7&&t.name==="pre"}function pn(t){return t.type===7&&t.name==="slot"}function at(t){return t.type===1&&t.tagType===3}function we(t){return t.type===1&&t.tagType===2}var un=new Set([et,Ee]);function Se(t,e=[]){if(t&&!C(t)&&t.type===14){let n=t.callee;if(!C(n)&&un.has(n))return Se(t.arguments[0],e.concat(t))}return[t,e]}function se(t,e,n){if(t.type!==13&&hn(t,e))return;let s,i=t.type===13?t.props:t.arguments[2],o=[],r;if(i&&!C(i)&&i.type===14){let a=Se(i);i=a[0],o=a[1],r=o[o.length-1]}if(i==null||C(i))s=B([e]);else if(i.type===14){let a=i.arguments[0];!C(a)&&a.type===15?fe(e,a)||a.properties.unshift(e):i.callee===tt?s=q(n.helper(ae),[B([e]),i]):i.arguments.unshift(B([e])),!s&&(s=i)}else i.type===15?(fe(e,i)||i.properties.unshift(e),s=i):(s=q(n.helper(ae),[B([e]),i]),r&&r.callee===Ee&&(r=o[o.length-2]));t.type===13?r?r.arguments[0]=s:t.props=s:r?r.arguments[0]=s:t.arguments[2]=s}function hn(t,e){var n,s,i;if(e.key.type!==4||e.key.content!=="key")return!1;let o=t.arguments[2];if(o&&!C(o)){let[r]=Se(o);if(r&&!C(r)&&r.type===15&&fe(e,r))return!0}return(n=t.arguments)[2]||(n[2]="{}"),(s=t.arguments)[3]||(s[3]="undefined"),(i=t.arguments)[4]||(i[4]="undefined"),t.arguments[5]=e.value,!0}function fe(t,e){let n=!1;if(t.key.type===4){let s=t.key.content;n=e.properties.some(i=>i.key.type===4&&i.key.content===s)}return n}function dn(t){return t.type===14&&t.callee===nt?t.arguments[1].returns:t}var En=/([\s\S]*?)\s+(?:in|of)\s+(\S[\s\S]*)/;function lt(t){for(let e=0;e<t.length;e++)if(!b(t.charCodeAt(e)))return!1;return!0}function ct(t){return t.type===2&&lt(t.content)||t.type===12&&ct(t.content)}function ft(t){return t.type===3||ct(t)}var pt={parseMode:"base",ns:0,delimiters:["{{","}}"],getNamespace:()=>0,isVoidTag:$,isPreTag:$,isIgnoreNewlineTag:$,isCustomElement:$,onError:ln,onWarn:cn,comments:!1,prefixIdentifiers:!1},p=pt,j=null,M="",O=null,f=null,v="",D=-1,V=-1,Te=0,P=!1,pe=null,d=[],g=new ce(d,{onerr:R,ontext(t,e){z(T(t,e),t,e)},ontextentity(t,e,n){z(t,e,n)},oninterpolation(t,e){if(P)return z(T(t,e),t,e);let n=t+g.delimiterOpen.length,s=e-g.delimiterClose.length;for(;b(M.charCodeAt(n));)n++;for(;b(M.charCodeAt(s-1));)s--;let i=T(n,s);i.includes("&")&&(i=p.decodeEntities(i,!1)),ue({type:5,content:Q(i,!1,_(n,s)),loc:_(t,e)})},onopentagname(t,e){let n=T(t,e);O={type:1,tag:n,ns:p.getNamespace(n,d[0],p.ns),tagType:0,props:[],children:[],loc:_(t-1,e),codegenNode:void 0}},onopentagend(t){Fe(t)},onclosetag(t,e){let n=T(t,e);if(!p.isVoidTag(n)){let s=!1;for(let i=0;i<d.length;i++)if(d[i].tag.toLowerCase()===n.toLowerCase()){s=!0,i>0&&R(24,d[0].loc.start.offset);for(let r=0;r<=i;r++){let a=d.shift();J(a,e,r<i)}break}s||R(23,ut(t,60))}},onselfclosingtag(t){let e=O.tag;O.isSelfClosing=!0,Fe(t),d[0]&&d[0].tag===e&&J(d.shift(),t)},onattribname(t,e){f={type:6,name:T(t,e),nameLoc:_(t,e),value:void 0,loc:_(t)}},ondirname(t,e){let n=T(t,e),s=n==="."||n===":"?"bind":n==="@"?"on":n==="#"?"slot":n.slice(2);if(!P&&s===""&&R(26,t),P||s==="")f={type:6,name:n,nameLoc:_(t,e),value:void 0,loc:_(t)};else if(f={type:7,name:s,rawName:n,exp:void 0,arg:void 0,modifiers:n==="."?[I("prop")]:[],loc:_(t)},s==="pre"){P=g.inVPre=!0,pe=O;let i=O.props;for(let o=0;o<i.length;o++)i[o].type===7&&(i[o]=vn(i[o]))}},ondirarg(t,e){if(t===e)return;let n=T(t,e);if(P&&!Ve(f))f.name+=n,w(f.nameLoc,e);else{let s=n[0]!=="[";f.arg=Q(s?n:n.slice(1,-1),s,_(t,e),s?3:0)}},ondirmodifier(t,e){let n=T(t,e);if(P&&!Ve(f))f.name+="."+n,w(f.nameLoc,e);else if(f.name==="slot"){let s=f.arg;s&&(s.content+="."+n,w(s.loc,e))}else{let s=I(n,!0,_(t,e));f.modifiers.push(s)}},onattribdata(t,e){v+=T(t,e),D<0&&(D=t),V=e},onattribentity(t,e,n){v+=t,D<0&&(D=e),V=n},onattribnameend(t){let e=f.loc.start.offset,n=T(e,t);f.type===7&&(f.rawName=n),O.props.some(s=>(s.type===7?s.rawName:s.name)===n)&&R(2,e)},onattribend(t,e){if(O&&f){if(w(f.loc,e),t!==0)if(v.includes("&")&&(v=p.decodeEntities(v,!0)),f.type===6)f.name==="class"&&(v=dt(v).trim()),t===1&&!v&&R(13,e),f.value={type:2,content:v,loc:t===1?_(D,V):_(D-1,V+1)},g.inSFCRoot&&O.tag==="template"&&f.name==="lang"&&v&&v!=="html"&&g.enterRCDATA(ne("</template"),0);else{let n=0;f.exp=Q(v,!1,_(D,V),0,n),f.name==="for"&&(f.forParseResult=gn(f.exp));let s=-1;f.name==="bind"&&(s=f.modifiers.findIndex(i=>i.content==="sync"))>-1&&K("COMPILER_V_BIND_SYNC",p,f.loc,f.arg.loc.source)&&(f.name="model",f.modifiers.splice(s,1))}(f.type!==7||f.name!=="pre")&&O.props.push(f)}v="",D=V=-1},oncomment(t,e){p.comments&&ue({type:3,content:T(t,e),loc:_(t-4,e+3)})},onend(){let t=M.length;for(let e=0;e<d.length;e++)J(d[e],t-1),R(24,d[e].loc.start.offset)},oncdata(t,e){(d[0]?d[0].ns:p.ns)!==0?z(T(t,e),t,e):R(1,t-9)},onprocessinginstruction(t){(d[0]?d[0].ns:p.ns)===0&&R(21,t-1)}}),xe=/,([^,\}\]]*)(?:,([^,\}\]]*))?$/,mn=/^\(|\)$/g;function gn(t){let e=t.loc,n=t.content,s=n.match(En);if(!s)return;let[,i,o]=s,r=(E,m,S=!1)=>{let h=e.start.offset+m,u=h+E.length;return Q(E,!1,_(h,u),0,S?1:0)},a={source:r(o.trim(),n.indexOf(o,i.length)),value:void 0,key:void 0,index:void 0,finalized:!1},c=i.trim().replace(mn,"").trim(),l=i.indexOf(c),N=c.match(xe);if(N){c=c.replace(xe,"").trim();let E=N[1].trim(),m;if(E&&(m=n.indexOf(E,l+c.length),a.key=r(E,m,!0)),N[2]){let S=N[2].trim();S&&(a.index=r(S,n.indexOf(S,a.key?m+E.length:l+c.length),!0))}}return c&&(a.value=r(c,l,!0)),a}function T(t,e){return M.slice(t,e)}function Fe(t){g.inSFCRoot&&(O.innerLoc=_(t+1,t+1)),ue(O);let{tag:e,ns:n}=O;n===0&&p.isPreTag(e)&&Te++,p.isVoidTag(e)?J(O,t):(d.unshift(O),(n===1||n===2)&&(g.inXML=!0)),O=null}function z(t,e,n){{let o=d[0]&&d[0].tag;o!=="script"&&o!=="style"&&t.includes("&")&&(t=p.decodeEntities(t,!1))}let s=d[0]||j,i=s.children[s.children.length-1];i&&i.type===2?(i.content+=t,w(i.loc,n)):s.children.push({type:2,content:t,loc:_(e,n)})}function J(t,e,n=!1){n?w(t.loc,ut(e,60)):w(t.loc,_n(e,62)+1),g.inSFCRoot&&(t.children.length?t.innerLoc.end=X({},t.children[t.children.length-1].loc.end):t.innerLoc.end=X({},t.innerLoc.start),t.innerLoc.source=T(t.innerLoc.start.offset,t.innerLoc.end.offset));let{tag:s,ns:i,children:o}=t;if(P||(s==="slot"?t.tagType=2:Ue(t)?t.tagType=3:Sn(t)&&(t.tagType=1)),g.inRCDATA||(t.children=ht(o)),i===0&&p.isIgnoreNewlineTag(s)){let r=o[0];r&&r.type===2&&(r.content=r.content.replace(/^\r?\n/,""))}i===0&&p.isPreTag(s)&&Te--,pe===t&&(P=g.inVPre=!1,pe=null),g.inXML&&(d[0]?d[0].ns:p.ns)===0&&(g.inXML=!1);{let r=t.props;if(!g.inSFCRoot&&rt("COMPILER_NATIVE_TEMPLATE",p)&&t.tag==="template"&&!Ue(t)){let c=d[0]||j,l=c.children.indexOf(t);c.children.splice(l,1,...t.children)}let a=r.find(c=>c.type===6&&c.name==="inline-template");a&&K("COMPILER_INLINE_TEMPLATE",p,a.loc)&&t.children.length&&(a.value={type:2,content:T(t.children[0].loc.start.offset,t.children[t.children.length-1].loc.end.offset),loc:a.loc})}}function _n(t,e){let n=t;for(;M.charCodeAt(n)!==e&&n<M.length-1;)n++;return n}function ut(t,e){let n=t;for(;M.charCodeAt(n)!==e&&n>=0;)n--;return n}var Nn=new Set(["if","else","else-if","for","slot"]);function Ue({tag:t,props:e}){if(t==="template"){for(let n=0;n<e.length;n++)if(e[n].type===7&&Nn.has(e[n].name))return!0}return!1}function Sn({tag:t,props:e}){if(p.isCustomElement(t))return!1;if(t==="component"||Tn(t.charCodeAt(0))||fn(t)||p.isBuiltInComponent&&p.isBuiltInComponent(t)||p.isNativeTag&&!p.isNativeTag(t))return!0;for(let n=0;n<e.length;n++){let s=e[n];if(s.type===6){if(s.name==="is"&&s.value){if(s.value.content.startsWith("vue:"))return!0;if(K("COMPILER_IS_ON_ELEMENT",p,s.loc))return!0}}else if(s.name==="bind"&&Ne(s.arg,"is")&&K("COMPILER_IS_ON_ELEMENT",p,s.loc))return!0}return!1}function Tn(t){return t>64&&t<91}var yn=/\r\n/g;function ht(t){let e=p.whitespace!=="preserve",n=!1;for(let s=0;s<t.length;s++){let i=t[s];if(i.type===2)if(Te)i.content=i.content.replace(yn,`
+`);else if(lt(i.content)){let o=t[s-1]&&t[s-1].type,r=t[s+1]&&t[s+1].type;!o||!r||e&&(o===3&&(r===3||r===1)||o===1&&(r===3||r===1&&On(i.content)))?(n=!0,t[s]=null):i.content=" "}else e&&(i.content=dt(i.content))}return n?t.filter(Boolean):t}function On(t){for(let e=0;e<t.length;e++){let n=t.charCodeAt(e);if(n===10||n===13)return!0}return!1}function dt(t){let e="",n=!1;for(let s=0;s<t.length;s++)b(t.charCodeAt(s))?n||(e+=" ",n=!0):(e+=t[s],n=!1);return e}function ue(t){(d[0]||j).children.push(t)}function _(t,e){return{start:g.getPos(t),end:e==null?e:g.getPos(e),source:e==null?e:T(t,e)}}function In(t){return _(t.start.offset,t.end.offset)}function w(t,e){t.end=g.getPos(e),t.source=T(t.start.offset,e)}function vn(t){let e={type:6,name:t.rawName,nameLoc:_(t.loc.start.offset,t.loc.start.offset+t.rawName.length),value:void 0,loc:t.loc};if(t.exp){let n=t.exp.loc;n.end.offset<t.loc.end.offset&&(n.start.offset--,n.start.column--,n.end.offset++,n.end.column++),e.value={type:2,content:t.exp.content,loc:n}}return e}function Q(t,e=!1,n,s=0,i=0){return I(t,e,n,s)}function R(t,e,n){p.onError(x(t,_(e,e),void 0,n))}function bn(){g.reset(),O=null,f=null,v="",D=-1,V=-1,d.length=0}function Et(t,e){if(bn(),M=t,p=X({},pt),e){let i;for(i in e)e[i]!=null&&(p[i]=e[i])}g.mode=p.parseMode==="html"?1:p.parseMode==="sfc"?2:0,g.inXML=p.ns===1||p.ns===2;let n=e&&e.delimiters;n&&(g.delimiterOpen=ne(n[0]),g.delimiterClose=ne(n[1]));let s=j=sn([],t);return g.parse(M),s.loc=_(0,t.length),s.children=ht(s.children),j=null,s}function Cn(t,e){let n=0,s=()=>{n--};for(;n<t.children.length;n++){let i=t.children[n];C(i)||(e.grandParent=e.parent,e.parent=t,e.childIndex=n,e.onNodeRemoved=s,ye(i,e))}}function ye(t,e){e.currentNode=t;let{nodeTransforms:n}=e,s=[];for(let o=0;o<n.length;o++){let r=n[o](t,e);if(r&&(ve(r)?s.push(...r):s.push(r)),e.currentNode)t=e.currentNode;else return}switch(t.type){case 3:e.ssr||e.helper(he);break;case 5:e.ssr||e.helper(de);break;case 9:for(let o=0;o<t.branches.length;o++)ye(t.branches[o],e);break;case 10:case 11:case 1:case 0:Cn(t,e);break}e.currentNode=t;let i=s.length;for(;i--;)s[i]()}function mt(t,e){let n=C(t)?s=>s===t:s=>t.test(s);return(s,i)=>{if(s.type===1){let{props:o}=s;if(s.tagType===3&&o.some(pn))return;let r=[];for(let a=0;a<o.length;a++){let c=o[a];if(c.type===7&&n(c.name)){o.splice(a,1),a--;let l=e(s,c,i);l&&r.push(l)}}return r}}}var as=new RegExp("\\b"+"arguments,await,break,case,catch,class,const,continue,debugger,default,delete,do,else,export,extends,finally,for,function,if,import,let,new,return,super,switch,throw,try,var,void,while,with,yield".split(",").join("\\b|\\b")+"\\b");var ls=mt(/^(?:if|else|else-if)$/,(t,e,n)=>An(t,e,n,(s,i,o)=>{let r=n.parent.children,a=r.indexOf(s),c=0;for(;a-->=0;){let l=r[a];l&&l.type===9&&(c+=l.branches.length)}return()=>{if(o)s.codegenNode=Be(i,c,n);else{let l=Rn(s.codegenNode);l.alternate=Be(i,c+s.branches.length-1,n)}}}));function An(t,e,n,s){if(e.name!=="else"&&(!e.exp||!e.exp.content.trim())){let i=e.exp?e.exp.loc:t.loc;n.onError(x(28,e.loc)),e.exp=I("true",!1,i)}if(e.name==="if"){let i=Xe(t,e),o={type:9,loc:In(t.loc),branches:[i]};if(n.replaceNode(o),s)return s(o,i,!0)}else{let i=n.parent.children,o=[],r=i.indexOf(t);for(;r-->=-1;){let a=i[r];if(a&&ft(a)){n.removeNode(a);continue}if(a&&a.type===9){(e.name==="else-if"||e.name==="else")&&a.branches[a.branches.length-1].condition===void 0&&n.onError(x(30,t.loc)),n.removeNode();let c=Xe(t,e);a.branches.push(c);let l=s&&s(a,c,!1);ye(c,n),l&&l(),n.currentNode=null}else n.onError(x(30,t.loc));break}}}function Xe(t,e){let n=t.tagType===3;return{type:10,loc:t.loc,condition:e.name==="else"?void 0:e.exp,children:n&&!ge(t,"for")?t.children:[t],userKey:_e(t,"key"),isTemplateIf:n}}function Be(t,e,n){return t.condition?rn(t.condition,He(t,e,n),q(n.helper(he),['""',"true"])):He(t,e,n)}function He(t,e,n){let{helper:s}=n,i=me("key",I(`${e}`,!1,A,2)),{children:o}=t,r=o[0];if(o.length!==1||r.type!==1)if(o.length===1&&r.type===11){let c=r.codegenNode;return se(c,i,n),c}else return le(n,s(Z),B([i]),o,64,void 0,void 0,!0,!1,!1,t.loc);else{let c=r.codegenNode,l=dn(c);return l.type===13&&an(l,n),se(l,i,n),c}}function Rn(t){for(;;)if(t.type===19)if(t.alternate.type===19)t=t.alternate;else return t;else t.type===20&&(t=t.value)}var cs=mt("for",(t,e,n)=>{let{helper:s,removeHelper:i}=n;return Dn(t,e,n,o=>{let r=q(s(Ze),[o.source]),a=at(t),c=ge(t,"memo"),l=_e(t,"key",!1,!0);l&&l.type;let N=l&&(l.type===6?l.value?I(l.value.content,!0):void 0:l.exp),E=N?me("key",N):null,m=o.source.type===4&&o.source.constType>0,S=m?64:l?128:256;return o.codegenNode=le(n,s(Z),void 0,r,S,void 0,void 0,!0,!m,!1,t.loc),()=>{var h;let u,{children:k}=o,Tt=k.length!==1||k[0].type!==1,Ie=we(t)?t:a&&t.children.length===1&&we(t.children[0])?t.children[0]:null;if(Ie)u=Ie.codegenNode,a&&E&&se(u,E,n);else if(Tt)u=le(n,s(Z),E?B([E]):void 0,t.children,64,void 0,void 0,!0,void 0,!1);else{u=k[0].codegenNode,a&&E&&se(u,E,n);let F=!m||u.isBlockRequired===!0;u.isBlock!==F&&(u.isBlock?(i(G),i(te(n.inSSR,u.isComponent))):i(ee(n.inSSR,u.isComponent))),u.isBlock=F,u.isBlock?(s(G),s(te(n.inSSR,u.isComponent))):(s(ee(n.inSSR,u.isComponent)),u.needsPatch&&(u.patchFlag=((h=u.patchFlag)!=null?h:0)|512))}if(c){let F=De($e(o.parseResult,[I("_cached")]));F.body=on([Y(["const _memo = (",c.exp,")"]),Y(["if (_cached && _cached.el",...N?[" && _cached.key === (",N,")"]:[],` && ${n.helperString(st)}(_cached, _memo)) return _cached`]),Y(["const _item = ",u]),I("_item.memo = _memo"),I("return _item")]),r.arguments.push(F,I("_cache"),I(String(n.cached.length))),n.cached.push(null)}else r.arguments.push(De($e(o.parseResult),u,!0))}})});function Dn(t,e,n,s){if(!e.exp){n.onError(x(31,e.loc));return}let i=e.forParseResult;if(!i){n.onError(x(32,e.loc));return}Mn(i,n);let{addIdentifiers:o,removeIdentifiers:r,scopes:a}=n,{source:c,value:l,key:N,index:E}=i,m={type:11,loc:e.loc,source:c,valueAlias:l,keyAlias:N,objectIndexAlias:E,parseResult:i,children:at(t)?t.children:[t]};n.replaceNode(m),a.vFor++;let S=s&&s(m);return()=>{a.vFor--,S&&S()}}function Mn(t,e){t.finalized||(t.finalized=!0)}function $e({value:t,key:e,index:n},s=[]){return Ln([t,e,n,...s])}function Ln(t){let e=t.length;for(;e--&&!t[e];);return t.slice(0,e+1).map((n,s)=>n||I("_".repeat(s+1),!1))}var fs=I("undefined",!1);/**
+* @vue/compiler-dom v3.5.44
+* (c) 2018-present Yuxi (Evan) You and Vue contributors
+* @license MIT
+**/var Pn=Symbol(""),kn=Symbol(""),Vn=Symbol(""),wn=Symbol(""),xn=Symbol(""),Fn=Symbol(""),Un=Symbol(""),Xn=Symbol(""),gt=Symbol(""),_t=Symbol("");it({[Pn]:"vModelRadio",[kn]:"vModelCheckbox",[Vn]:"vModelText",[wn]:"vModelSelect",[xn]:"vModelDynamic",[Fn]:"withModifiers",[Un]:"withKeys",[Xn]:"vShow",[gt]:"Transition",[_t]:"TransitionGroup"});var H;function Bn(t,e=!1){return H||(H=document.createElement("div")),e?(H.innerHTML=`<div foo="${t.replace(/"/g,"&quot;")}">`,H.children[0].getAttribute("foo")):(H.innerHTML=t,H.textContent)}var Hn={parseMode:"html",isVoidTag:Re,isNativeTag:t=>be(t)||Ce(t)||Ae(t),isPreTag:t=>t==="pre",isIgnoreNewlineTag:t=>t==="pre"||t==="textarea",decodeEntities:Bn,isBuiltInComponent:t=>{if(t==="Transition"||t==="transition")return gt;if(t==="TransitionGroup"||t==="transition-group")return _t},getNamespace(t,e,n){let s=e?e.ns:n;if(e&&s===2)if(e.tag==="annotation-xml"){if(t==="svg")return 1;e.props.some(i=>i.type===6&&i.name==="encoding"&&i.value!=null&&(i.value.content==="text/html"||i.value.content==="application/xhtml+xml"))&&(s=0)}else/^m(?:[ions]|text)$/.test(e.tag)&&t!=="mglyph"&&t!=="malignmark"&&(s=0);else e&&s===1&&(e.tag==="foreignObject"||e.tag==="desc"||e.tag==="title")&&(s=0);if(s===0){if(t==="svg")return 1;if(t==="math")return 2}return s}};function Nt(t,e={}){return Et(t,X({},Hn,e))}var ie=t=>String(t||"").replace(/\s+/g," ").trim(),St=t=>t.replace(/[-_]/g,"").toLowerCase(),Oe=(t,e)=>e?.some(n=>St(n)===St(t));function $n(t){let n=Nt(t,{parseMode:"sfc"}).children.find(r=>r.type===1&&r.tag==="template");if(!n||n.props.some(r=>r.name==="src"||r.name==="lang"&&r.value?.content!=="html"))return[];let s=[],i={children:[]};function o(r,a,c=!1){for(let l of r||[]){if(l.type!==1)continue;let N=c||l.props.some(h=>h.type===7&&["if","else-if","else","for"].includes(h.name));if(["template","transition","transition-group","keep-alive","teleport","suspense","slot"].includes(l.tag)){o(l.children,a,!0);continue}let E=new Map(l.props.filter(h=>h.type===6).map(h=>[h.name,h.value?.content||""])),m=l.children.every(h=>h.type===2||h.type===3)?ie(l.children.filter(h=>h.type===2).map(h=>h.content).join("")):"",S={tag:l.tag,attrs:E,text:m,parent:a,flexible:N,children:[],position:{line:l.loc.start.line,column:l.loc.start.column}};s.push(S),a.children.push(S),o(l.children,S)}}return o(n.children,i),s}function Gn(t,e){if(!e?.length)return null;let n=null,s=-1,i=!1;for(let o of t){let r=o,a=0,c=!0;for(let l of e){if(!r?.tag||!Oe(r.tag,l.tags)){c=!1;break}let N=new Map(l.attrs);for(let[m,S]of r.attrs)if(m==="class"){let h=new Set(ie(N.get(m)).split(" "));if(!ie(S).split(" ").every(u=>h.has(u))){c=!1;break}a+=3}else if(/^(?:id|name|type|placeholder|title|alt|role|aria-label|data-[\w-]+)$/.test(m)){if(N.get(m)!==S){c=!1;break}a+=5}if(!c)break;if(r.text){if(ie(l.text)!==r.text){c=!1;break}a+=5}let E=r.parent.children;if(l.siblings&&!r.flexible){let m=E.indexOf(r),S=E.slice(0,m+1),h=E.slice(m);if(S.every(u=>!u.flexible)&&S.every((u,k)=>Oe(u.tag,l.siblings[k]))){if(l.index!==m){c=!1;break}a+=2}if(h.every(u=>!u.flexible)&&h.every((u,k)=>Oe(u.tag,l.siblings[l.siblings.length-h.length+k]))){if(l.index!==l.siblings.length-h.length){c=!1;break}a+=2}}r=r.parent}!c||r?.tag||(a>s?(n=o.position,s=a,i=!1):a===s&&(i=!0))}return i?null:n}return Ct(qn);})();
+
 /* Generated by scripts/build.js. Source: src/background/*.js */
 
 /* ===== src/common/component-settings.js ===== */
@@ -777,6 +792,19 @@ Defaulting to 2020, but this will stop working in the future.`)),t.ecmaVersion=1
       (!shortcut.code || pressed.has(shortcut.code) || event.code === shortcut.code);
   }
 
+  function preferredComponentIndex(components) {
+    let fallback = -1;
+    for (let index = 0; index < components.length; index++) {
+      const file = components[index].source?.file;
+      if (!file) continue;
+      if (fallback < 0) fallback = index;
+      let path = file;
+      try { path = decodeURIComponent(path); } catch (_) { /* 无效编码交给源码校验处理。 */ }
+      if (!/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(path)) return index;
+    }
+    return fallback;
+  }
+
   function normalizeSettings(value = {}) {
     const origins = [...new Set((Array.isArray(value.origins) ? value.origins : []).map(originOf).filter(Boolean))];
     if (origins.length > MAX_ORIGINS) throw new Error(`最多保存 ${MAX_ORIGINS} 个开发地址，请先移除旧地址`);
@@ -796,7 +824,7 @@ Defaulting to 2020, but this will stop working in the future.`)),t.ecmaVersion=1
     try { return normalizeSettings(data[SETTINGS_KEY]); } catch (_) { return normalizeSettings(); }
   }
 
-  ns.componentSettings = { SETTINGS_KEY, TAB_PREFIX, ORIGIN_PREFIX, MAX_ORIGINS, TASK_EDITORS, DEFAULT_SHORTCUT, originOf, pageKey, matchesPage, isAllowed, normalizeShortcut, shortcutLabel, matchesShortcut, normalizeSettings, getSettings };
+  ns.componentSettings = { SETTINGS_KEY, TAB_PREFIX, ORIGIN_PREFIX, MAX_ORIGINS, TASK_EDITORS, DEFAULT_SHORTCUT, originOf, pageKey, matchesPage, isAllowed, normalizeShortcut, shortcutLabel, matchesShortcut, preferredComponentIndex, normalizeSettings, getSettings };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.componentSettings;
 })();
 
@@ -933,15 +961,57 @@ function inspectComponentPage(options) {
     return result;
   }
 
-  function vueChain(instance, version, includeProps) {
+  function vueTemplatePath(owner, target) {
+    const roots = [], seen = new Set();
+    let selected = null, selectedDepth = -1;
+    const stack = [{ vnode: owner.subTree, parent: null, depth: 0 }];
+    while (stack.length && seen.size < 8000) {
+      const { vnode, parent, depth } = stack.pop();
+      if (!vnode || typeof vnode !== 'object' || seen.has(vnode)) continue;
+      seen.add(vnode);
+      const type = vnode.type;
+      let item = parent;
+      if (vnode.ctx === owner && (typeof type === 'string' || (type && typeof type === 'object' && !type.__isTeleport && !type.__isKeepAlive))) {
+        const file = type.__file;
+        const tags = typeof type === 'string' ? [type] : [type.name, type.__name, file?.split('/').pop()?.replace(/\.vue$/, ''), file?.split('/').at(-2)];
+        for (const [name, component] of Object.entries(owner.type.components || {})) if (component === type) tags.push(name);
+        const attrs = Object.entries(vnode.props || {}).filter(([name, value]) =>
+          /^(?:id|class|name|type|placeholder|title|alt|role|aria-label|data-[\w-]+)$/.test(name) && ['string', 'number', 'boolean'].includes(typeof value))
+          .map(([name, value]) => [name, String(value).slice(0, 500)]);
+        item = { tags: tags.filter(Boolean), attrs, text: vnode.el?.textContent?.slice(0, 200) || '', parent, children: [] };
+        (parent ? parent.children : roots).push(item);
+        if (vnode.el === target || vnode.el?.contains?.(target)) {
+          if (depth > selectedDepth) { selected = item; selectedDepth = depth; }
+        }
+      }
+      if (vnode.component?.subTree) stack.push({ vnode: vnode.component.subTree, parent: item, depth: depth + 1 });
+      else if (vnode.suspense?.activeBranch) stack.push({ vnode: vnode.suspense.activeBranch, parent: item, depth: depth + 1 });
+      else if (Array.isArray(vnode.children)) {
+        for (let i = vnode.children.length - 1; i >= 0; i--) stack.push({ vnode: vnode.children[i], parent: item, depth: depth + 1 });
+      }
+    }
+    // 不完整的树无法可靠比较同级顺序。
+    if (stack.length) return [];
+    const path = [];
+    for (let item = selected; item && path.length < 128; item = item.parent) {
+      const siblings = item.parent?.children || roots;
+      path.push({ tags: item.tags, attrs: item.attrs, text: item.text, index: siblings.indexOf(item),
+        siblings: siblings.length <= 128 ? siblings.map(child => child.tags) : null });
+    }
+    return path;
+  }
+
+  function vueChain(instance, version, includeProps, target) {
     const result = [];
     const visited = new Set();
-    while (instance && result.length < limit && !visited.has(instance)) {
+    let fallback;
+    // uni-app 的 View、Page 等包装层很深，遍历预算与可定位组件数量分开。
+    while (instance && visited.size < 128 && result.length < limit && !visited.has(instance)) {
       visited.add(instance);
       const type = version === 2 ? instance.$options : instance.type;
       const file = type?.__file;
       let props;
-      if (includeProps) {
+      if (includeProps && file) {
         if (version === 2) {
           // Vue 2 的已声明 props 使用框架响应式 getter，需要先取出当前值。
           const values = Object.create(null);
@@ -951,10 +1021,16 @@ function inspectComponentPage(options) {
           props = menuProps(values);
         } else props = menuProps(instance.props);
       }
-      result.push({ framework: `Vue ${version}`, name: type?.name || type?.__name || type?._componentTag || file?.split('/').pop()?.replace(/\.vue$/, '') || '匿名组件', source: file ? { file, line: null, column: null, kind: 'source' } : null, props });
+      const component = { framework: `Vue ${version}`, name: type?.name || type?.__name || type?._componentTag || file?.split('/').pop()?.replace(/\.vue$/, '') || '匿名组件', source: file ? { file, line: null, column: null, kind: 'source' } : null, props };
+      if (file && /\.vue(?:[?#]|$)/.test(file) && version === 3 && includeProps) {
+        const path = vueTemplatePath(instance, target);
+        if (path.length) component.source.vueElement = path;
+      }
+      fallback ||= component;
+      if (file) result.push(component);
       instance = version === 2 ? instance.$parent : instance.parent;
     }
-    return result;
+    return result.length ? result : fallback ? [fallback] : [];
   }
 
   function find(element, includeProps) {
@@ -963,7 +1039,7 @@ function inspectComponentPage(options) {
       const fiber = reactFiber(element);
       if (fiber) return reactChain(fiber, includeProps);
       const vue3 = element.__vueParentComponent || element.__vue_app__?._instance;
-      if (vue3) return vueChain(vue3, 3, includeProps);
+      if (vue3) return vueChain(vue3, 3, includeProps, target);
       let vue2 = element.__vue__;
       if (vue2) {
         const visited = new Set();
@@ -1231,31 +1307,35 @@ if (typeof module !== 'undefined' && module.exports) {
   // 数据迁移：将旧版本无项目前缀的 key 迁移到默认项目命名空间
   async function migrateOldStorageKeys() {
     const OLD_KEYS = ['adminToken', 'adminCredentials', 'quickLoginRecent'];
-    const result = await chrome.storage.local.get(OLD_KEYS);
+    const defaultId = ns.projects.DEFAULT_PROJECT_ID;
+    const result = await chrome.storage.local.get([
+      ...OLD_KEYS,
+      ...OLD_KEYS.map((key) => `${key}:${defaultId}`),
+    ]);
 
     if (!result.adminToken && !result.adminCredentials && !result.quickLoginRecent) {
       return; // 无旧数据，跳过
     }
 
-    const defaultId = ns.projects.DEFAULT_PROJECT_ID;
     const newKeys = {};
 
-    if (result.adminToken) {
+    // 已有项目数据优先，重复启动时仅补充尚未迁移的键。
+    if (result.adminToken && result[`adminToken:${defaultId}`] === undefined) {
       newKeys[`adminToken:${defaultId}`] = result.adminToken;
     }
 
-    if (result.adminCredentials) {
+    if (result.adminCredentials && result[`adminCredentials:${defaultId}`] === undefined) {
       newKeys[`adminCredentials:${defaultId}`] = result.adminCredentials;
     }
 
-    if (result.quickLoginRecent) {
+    if (Array.isArray(result.quickLoginRecent) && result[`quickLoginRecent:${defaultId}`] === undefined) {
       newKeys[`quickLoginRecent:${defaultId}`] = result.quickLoginRecent.map(r => ({
         ...r,
         projectId: defaultId
       }));
     }
 
-    await chrome.storage.local.set(newKeys);
+    if (Object.keys(newKeys).length) await chrome.storage.local.set(newKeys);
     await chrome.storage.local.remove(OLD_KEYS);
     console.log('[Migrate] Moved old storage to project:', defaultId);
   }
@@ -1542,6 +1622,12 @@ if (typeof module !== 'undefined' && module.exports) {
   const SESSION_KEY_PREFIX = 'adminSession';
   let writeQueue = Promise.resolve();
 
+  function enqueue(run) {
+    const result = writeQueue.then(run);
+    writeQueue = result.catch(() => {});
+    return result;
+  }
+
   function normalizeBaseUrl(value) {
     const url = new URL(String(value || '').trim());
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -1600,6 +1686,42 @@ if (typeof module !== 'undefined' && module.exports) {
     return await read(`${SESSION_KEY_PREFIX}:${projectId}`) || null;
   }
 
+  async function getRecentOwner(projectId) {
+    const session = await getSession(projectId);
+    if (session?.account && session?.baseUrl) return session;
+    // 兼容尚未保存后台登录历史的旧版数据。
+    const credentials = await read(`adminCredentials:${projectId}`);
+    const domain = await read(`customBaseUrl:${projectId}`);
+    const baseUrl = domain?.baseUrl || ns.projects?.getById(projectId)?.baseUrl ||
+      (projectId === ns.currentProject.getCachedProjectId() ? ns.currentProject.getBaseUrl?.() : '');
+    return { ...session, account: credentials?.account || '', baseUrl };
+  }
+
+  function recentStorageKey(projectId, owner) {
+    const prefix = `quickLoginRecent:${projectId}`;
+    return owner?.account && owner?.baseUrl ? `${prefix}:${identity(owner.account, owner.baseUrl)}` : prefix;
+  }
+
+  async function recentMigration(projectId, owner) {
+    const legacyKey = `quickLoginRecent:${projectId}`;
+    const key = recentStorageKey(projectId, owner);
+    if (key === legacyKey) return {};
+    const legacy = await read(legacyKey);
+    if (!Array.isArray(legacy)) return {};
+    const stored = await read(key);
+    // 迁移与账号切换一起写入；旧记录归到切换前的账号和地址。
+    return { [key]: [...(Array.isArray(stored) ? stored : []), ...legacy], [legacyKey]: null };
+  }
+
+  function getRecentContext(projectId = ns.currentProject.getCachedProjectId()) {
+    return enqueue(async () => {
+      const owner = await getRecentOwner(projectId);
+      const migration = await recentMigration(projectId, owner);
+      if (Object.keys(migration).length) await write(migration);
+      return { key: recentStorageKey(projectId, owner), sessionId: owner?.id || '' };
+    });
+  }
+
   function activate(record, projectId = ns.currentProject.getCachedProjectId()) {
     const run = async () => {
       const account = String(record.account || '').trim();
@@ -1620,25 +1742,25 @@ if (typeof module !== 'undefined' && module.exports) {
       };
       const records = await getRecords(projectId);
       const session = { id: crypto.randomUUID(), account, baseUrl };
+      const previousOwner = await getRecentOwner(projectId);
+      const migration = await recentMigration(projectId, previousOwner.account && previousOwner.baseUrl ? previousOwner : session);
       // 一次写入完整账号信息，避免新域名与旧 Token 混用。
       await write({
+        ...migration,
         [`${KEY_PREFIX}:${projectId}`]: [saved, ...records.filter((item) => item.id !== saved.id)],
         [`${SESSION_KEY_PREFIX}:${projectId}`]: session,
         [`adminCredentials:${projectId}`]: { account, password },
         [`adminToken:${projectId}`]: tokenState,
         [`customBaseUrl:${projectId}`]: { baseUrl, updatedAt: now },
         [`quickLoginQueryState:${projectId}`]: null,
-        [`quickLoginRecent:${projectId}`]: [],
       });
       if (projectId === ns.currentProject.getCachedProjectId()) ns.customDomain?.setCachedOverride(baseUrl);
       return { tokenState, session };
     };
-    const result = writeQueue.then(run);
-    writeQueue = result.catch(() => {});
-    return result;
+    return enqueue(run);
   }
 
-  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, activate };
+  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, getRecentContext, activate };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.adminLoginHistory;
 })();
 
@@ -4083,7 +4205,7 @@ if (typeof module !== 'undefined' && module.exports) {
   const commonNs = globalThis.InternalDevToolkit;
 
   const RECENT_KEY_PREFIX = 'quickLoginRecent';
-  const MAX_RECENT = 10;
+  const MAX_RECENT = 30;
 
   function normalizeEnv(env) {
     return env === 'local' || env === 'dev' ? 'local' : 'online';
@@ -4163,9 +4285,14 @@ if (typeof module !== 'undefined' && module.exports) {
     return compacted.slice(0, MAX_RECENT);
   }
 
-  async function getStorageKey() {
-    const projectId = await commonNs.currentProject.getCurrentProjectId();
-    return `${RECENT_KEY_PREFIX}:${projectId}`;
+  async function getStorageContext(projectId) {
+    await ns.ready;
+    projectId = projectId || await commonNs.currentProject.getCurrentProjectId();
+    const history = commonNs.adminLoginHistory;
+    const context = history?.getRecentContext
+      ? await history.getRecentContext(projectId)
+      : { key: `${RECENT_KEY_PREFIX}:${projectId}`, sessionId: (await history?.getSession(projectId))?.id || '' };
+    return { ...context, projectId };
   }
 
   function extractVirtualLoginUrl(response) {
@@ -4195,7 +4322,8 @@ if (typeof module !== 'undefined' && module.exports) {
     if (!tenantId) throw new Error('缺少 tenantId');
     if (!ns.tenantApi) throw new Error('tenantApi 模块未加载');
 
-    const adminContextId = (await commonNs.adminLoginHistory?.getSession())?.id || '';
+    const projectId = await commonNs.currentProject.getCurrentProjectId();
+    const adminContextId = (await commonNs.adminLoginHistory?.getSession(projectId))?.id || '';
     const res = await ns.tenantApi.quickLogin({ tenantId, id, industry });
     const url = extractVirtualLoginUrl(res);
     if (!url || typeof url !== 'string') {
@@ -4204,7 +4332,6 @@ if (typeof module !== 'undefined' && module.exports) {
 
     const normalizedEnv = normalizeEnv(env);
     const normalizedPort = normalizePort(normalizedEnv, localPort);
-    const projectId = await commonNs.currentProject.getCurrentProjectId();
     await recordRecent({ tenantId: String(tenantId), tenantName, id: String(id), userName, ...(account ? { account } : {}), ...(phone ? { phone } : {}), ...(roleName ? { roleName } : {}), domain, industry, role, env: normalizedEnv, localPort: normalizedPort, projectId, ...(adminContextId ? { adminContextId } : {}) });
     return { ok: true, url, tenantId, id };
   }
@@ -4303,8 +4430,10 @@ if (typeof module !== 'undefined' && module.exports) {
 
   async function recordRecent(item) {
     if (!item) return;
-    const key = await getStorageKey();
-    const records = await getRecent();
+    const context = await getStorageContext(item.projectId);
+    const { key, sessionId, projectId } = context;
+    if ((item.adminContextId || '') !== sessionId) throw new Error('后台账号已切换，请重新查询');
+    const records = await readRecent(key);
     const initial = normalizeRecentRecord(item);
     const previous = records.find((record) => sameRecentIdentity(record, initial));
     const contact = {};
@@ -4312,8 +4441,8 @@ if (typeof module !== 'undefined' && module.exports) {
       if (item[field] || previous?.[field]) contact[field] = item[field] || previous[field];
     }
     const normalizedItem = normalizeRecentRecord({ ...item, ...contact }, previous?.localPort);
-    const adminContextId = (await commonNs.adminLoginHistory?.getSession())?.id || '';
-    if ((item.adminContextId || '') !== adminContextId) throw new Error('后台账号已切换，请重新查询');
+    const adminContextId = (await commonNs.adminLoginHistory?.getSession(projectId))?.id || '';
+    if (sessionId !== adminContextId) throw new Error('后台账号已切换，请重新查询');
     const next = [
       { ...normalizedItem, at: Date.now() },
       ...records.filter((record) => !sameRecentIdentity(record, normalizedItem)),
@@ -4326,19 +4455,20 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  // 最近记录与后台会话的关系：
-  // - 切换「后台账号/域名」或项目：清空 storage，记录彻底删除（隐私与数据归属要求）。
-  // - 同一账号 token 过期后自动重新登录 / 服务端重启导致扩展重载（生成新会话标识）：记录保留，
-  //   会话校验仅用于拦截在途请求与恢复过期快照，历史记录不应跟着消失。
-  async function getRecent() {
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
+  // 最近记录按项目、后台账号和 API 地址保存，会话标识仅用于校验在途请求。
+  // 每次操作固定使用开始时取得的存储键，避免切换期间读写到其他环境。
+  function readRecent(key) {
+    return new Promise((resolve, reject) => {
       chrome.storage.local.get(key, (items) => {
+        if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
         const records = Array.isArray(items[key]) ? items[key] : [];
         const cleaned = compactRecentRecords(records);
         // 读取时清理旧凭据，并把旧版按环境/端口拆分的同一身份合并成一条。
         if (JSON.stringify(cleaned) !== JSON.stringify(records)) {
-          chrome.storage.local.set({ [key]: cleaned }, () => resolve(cleaned));
+          chrome.storage.local.set({ [key]: cleaned }, () => {
+            if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
+            else resolve(cleaned);
+          });
           return;
         }
         resolve(cleaned);
@@ -4346,9 +4476,14 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
+  async function getRecent() {
+    const { key } = await getStorageContext();
+    return readRecent(key);
+  }
+
   async function deleteRecent({ tenantId, id, role = '' } = {}) {
-    const key = await getStorageKey();
-    const records = await getRecent();
+    const { key } = await getStorageContext();
+    const records = await readRecent(key);
     const filtered = records.filter((record) => {
       const sameIdentity = String(record.tenantId) === String(tenantId) && String(record.id) === String(id);
       const sameRole = !role || !record.role || record.role === role;
@@ -6279,6 +6414,7 @@ if (typeof module !== 'undefined' && module.exports) {
   const snapshots = new Map();
   const projectChecks = new Map();
   const htmlIndexes = new Map();
+  const vueIndexes = new Map();
   const MAX_HTML_BYTES = 8 * 1024 * 1024;
   const CHECK_INTERVAL = 15000;
   const retryDelay = (failures) => Math.min(1000 * 2 ** Math.min(Math.max(0, failures - 1), 4), CHECK_INTERVAL);
@@ -6659,6 +6795,41 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   async function resolvePageSource(source, state, scripts) {
+    if (source?.vueElement?.length && !source.line) {
+      const request = { origin: state.origin, projectId: state.project.id, file: source.file };
+      const key = `${state.project.id}:${source.file}`;
+      const previous = vueIndexes.get(key);
+      const fallback = () => IDTComponentSources.resolveComponentSource(source, state.origin, scripts);
+      let part;
+      try { part = await nativeRequest('readVueSource', { ...request, revision: previous?.revision }); }
+      catch (_) { return fallback(); /* 某一层依赖缺少原始 .vue 文件时，仍可使用其他组件的位置。 */ }
+      const { file, revision, size } = part;
+      vueIndexes.delete(key);
+      if (size > MAX_HTML_BYTES) return fallback();
+      let index = previous?.revision === revision ? previous.index : null;
+      if (!index) {
+        const decoder = new TextDecoder();
+        let code = '', offset = 0;
+        while (offset < size) {
+          if (part.revision !== revision || part.chunk == null) throw new Error('Vue 文件已修改，请重新选择页面元素');
+          const bytes = Uint8Array.from(atob(part.chunk), character => character.charCodeAt(0));
+          if (!bytes.length || offset + bytes.length > size) throw new Error('Vue 源码读取不完整');
+          offset += bytes.length;
+          code += decoder.decode(bytes, { stream: offset < size });
+          if (offset < size) part = await nativeRequest('readVueSource', { ...request, offset, revision });
+        }
+        try { index = IDTVueSource.indexVueTemplate(code); }
+        catch (_) { return fallback(); }
+      }
+      let bytes = [...vueIndexes.values()].reduce((sum, entry) => sum + entry.size, 0);
+      while (vueIndexes.size && (vueIndexes.size >= 8 || bytes + size > MAX_HTML_BYTES)) {
+        const oldest = vueIndexes.keys().next().value;
+        bytes -= vueIndexes.get(oldest).size; vueIndexes.delete(oldest);
+      }
+      vueIndexes.set(key, { revision, size, index });
+      const position = IDTVueSource.locateVueElement(index, source.vueElement);
+      return { file, vueRevision: revision, line: position?.line || null, column: position?.column || null, precision: position ? 'line' : 'file' };
+    }
     if (source?.kind !== 'html' || !source.htmlElement?.length) return IDTComponentSources.resolveComponentSource(source, state.origin, scripts);
     const request = { origin: state.origin, projectId: state.project.id, htmlUrl: source.htmlUrl };
     const previous = htmlIndexes.get(source.htmlUrl);
@@ -6733,7 +6904,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const resolvedState = await readState(tabId);
     if (snapshots.get(tabId)?.get(id) !== entry || resolvedState.status !== 'on' || resolvedState.generation !== state.generation) throw new Error('组件信息已过期，请重新选择');
     entry.components = components;
-    return { snapshotId: id, components, rect: result.rect };
+    return { snapshotId: id, components, preferredIndex: policy.preferredComponentIndex(components), rect: result.rect };
   }
 
   async function useSnapshot(sender, payload, action) {
@@ -6995,15 +7166,12 @@ if (typeof module !== 'undefined' && module.exports) {
   ns.mockHook = { ensureInjected: ensureMockHookInjected };
 
   // Service Worker 启动时初始化：加载当前项目并执行数据迁移
-  (async () => {
-    try {
-      await commonNs.currentProject.loadCurrentProject();
-      await commonNs.currentProject.migrateOldStorageKeys();
-      console.log('[内部开发工具箱] Background 初始化完成，当前项目:', commonNs.currentProject.getName());
-    } catch (err) {
-      console.error('[内部开发工具箱] Background 初始化失败:', err);
-    }
+  ns.ready = (async () => {
+    await commonNs.currentProject.migrateOldStorageKeys();
+    await commonNs.currentProject.loadCurrentProject();
+    console.log('[内部开发工具箱] Background 初始化完成，当前项目:', commonNs.currentProject.getName());
   })();
+  ns.ready.catch((err) => console.error('[内部开发工具箱] Background 初始化失败:', err));
 
   function handleMessage(msg, _sender, sendResponse) {
     if (!msg || !msg.type) return false;

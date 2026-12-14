@@ -46,15 +46,12 @@
   ns.mockHook = { ensureInjected: ensureMockHookInjected };
 
   // Service Worker 启动时初始化：加载当前项目并执行数据迁移
-  (async () => {
-    try {
-      await commonNs.currentProject.loadCurrentProject();
-      await commonNs.currentProject.migrateOldStorageKeys();
-      console.log('[内部开发工具箱] Background 初始化完成，当前项目:', commonNs.currentProject.getName());
-    } catch (err) {
-      console.error('[内部开发工具箱] Background 初始化失败:', err);
-    }
+  ns.ready = (async () => {
+    await commonNs.currentProject.migrateOldStorageKeys();
+    await commonNs.currentProject.loadCurrentProject();
+    console.log('[内部开发工具箱] Background 初始化完成，当前项目:', commonNs.currentProject.getName());
   })();
+  ns.ready.catch((err) => console.error('[内部开发工具箱] Background 初始化失败:', err));
 
   function handleMessage(msg, _sender, sendResponse) {
     if (!msg || !msg.type) return false;

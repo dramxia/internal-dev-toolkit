@@ -19,6 +19,7 @@ function harness() {
   const requests = [];
   const responses = [];
   const injections = [];
+  let recent;
   let failWrite = false;
   let cachedBaseUrl = domainA;
   let handler;
@@ -73,11 +74,14 @@ function harness() {
   const load = (file) => vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
   for (const file of [
     'src/common/admin-login-history.js', 'src/common/token.js', 'src/common/tenant.js',
-    'src/common/quick-login-state.js', 'src/background/api.js', 'src/background/tenant-api.js',
+    'src/common/quick-login-state.js', 'src/background/api.js', 'src/background/tenant-api.js', 'src/background/quick-login.js',
     'src/background/index.js', 'src/popup/user-card.js', 'src/popup/quick-login-ui.js',
-  ]) load(file);
+  ]) {
+    load(file);
+    if (file === 'src/background/quick-login.js') recent = context.module.exports;
+  }
   return {
-    storage, requests, responses, injections,
+    storage, requests, responses, injections, recent,
     api: context.InternalDevToolkitBg.api,
     tenantApi: context.InternalDevToolkitBg.tenantApi,
     history: context.InternalDevToolkit.adminLoginHistory,
@@ -122,7 +126,11 @@ const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredenti
   assert.equal(h.storage['adminToken:alpha'].userInfo.userId, 'user-1');
   assert.equal(h.storage['customBaseUrl:alpha'].baseUrl, domainB);
   assert.equal(h.storage['quickLoginQueryState:alpha'], null);
-  assert.deepEqual(h.storage['quickLoginRecent:alpha'], []);
+  assert.equal(h.storage['quickLoginRecent:alpha'], null, '旧记录应迁移到切换前的账号和地址');
+  assert.equal((await h.recent.getRecent()).length, 0, '新环境单独保存最近使用记录');
+  await h.history.activate(record());
+  assert.equal((await h.recent.getRecent())[0].id, 'old-user', '切回原环境应恢复最近使用记录');
+  await h.api.applyHistory({ id: entries[0].id, projectId });
   h.responses.push({ data: { code: 200, data: { records: [], total: 0 } } });
   await h.tenantApi.fetchTenantPage({ size: 1 });
   assert.equal(h.requests.at(-1).url, `${domainB}/tenant/page`);
@@ -219,6 +227,64 @@ const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredenti
   assert.equal(staleMessage.ok, false);
   assert.match(staleMessage.error, /账号已切换/);
   assert.equal(reset.requests.length, 0, '旧账号排队中的请求不能用新 Token 发送');
+
+  const recent = harness();
+  const legacyKey = 'quickLoginRecent:alpha';
+  const teacher = { tenantId: 'tenant-1', id: 'user-1', userName: '教师甲', role: 'teacher', env: 'local', localPort: '5173', at: 200 };
+  const student = { ...teacher, role: 'student', userName: '学生甲', env: 'online', at: 100 };
+  await recent.history.activate(record());
+  recent.storage[legacyKey] = [{ ...teacher, token: 'old-secret', loginUrl: `${domainA}?token=old` }, student];
+  const beforeSwitch = JSON.stringify(await recent.recent.getRecent());
+  const contextA = await recent.history.getRecentContext();
+  assert.equal(recent.storage[legacyKey], null, '首次读取应自动迁移旧记录');
+  assert.equal(recent.storage[contextA.key][0].token, undefined, '迁移后继续清理旧凭据');
+
+  await recent.history.activate(record({ baseUrl: domainB }));
+  assert.equal((await recent.recent.getRecent()).length, 0);
+  const sessionB = await recent.history.getSession();
+  await recent.recent.recordRecent({ ...teacher, userName: '环境乙教师', localPort: '9090', adminContextId: sessionB.id });
+  const contextB = await recent.history.getRecentContext();
+  assert.notEqual(contextB.key, contextA.key, '同账号不同 API 地址分别保存记录');
+  const recordsB = JSON.stringify(await recent.recent.getRecent());
+
+  await recent.history.activate(record({ baseUrl: domainB, token: betaToken }));
+  assert.equal(JSON.stringify(await recent.recent.getRecent()), recordsB, '同一账号重新登录应保留记录');
+  assert.notEqual((await recent.history.getSession()).id, sessionB.id);
+  await assert.rejects(recent.recent.recordRecent({ ...student, adminContextId: sessionB.id }), /账号已切换/);
+  assert.equal(JSON.stringify(await recent.recent.getRecent()), recordsB, '旧会话的迟到写入应被拦截');
+
+  await recent.history.activate(record());
+  assert.equal(JSON.stringify(await recent.recent.getRecent()), beforeSwitch, '往返切换环境应恢复完整记录、角色和本地端口');
+  await recent.recent.deleteRecent(teacher);
+  assert.equal((await recent.recent.getRecent()).length, 1);
+  assert.equal((await recent.recent.getRecent())[0].role, 'student', '删除仅处理当前环境中的对应角色');
+  await recent.history.activate(record({ baseUrl: domainB }));
+  assert.equal(JSON.stringify(await recent.recent.getRecent()), recordsB, '其他环境的同身份记录应保留');
+
+  await recent.history.activate(record({ account: 'another-account', baseUrl: domainB }));
+  assert.equal((await recent.recent.getRecent()).length, 0, '同一地址下的不同后台账号分别保存记录');
+  await recent.history.activate(record({ baseUrl: domainB }));
+  assert.equal(JSON.stringify(await recent.recent.getRecent()), recordsB);
+  await recent.history.activate(record({ baseUrl: domainB }), 'another-project');
+  assert.equal(recent.storage[(await recent.history.getRecentContext('another-project')).key], undefined, '各项目分别保存记录');
+  assert.equal(JSON.stringify(await recent.recent.getRecent()), recordsB);
+
+  // 从更早版本升级时，使用已保存的账号和 API 地址确定旧记录归属。
+  const upgrade = harness();
+  upgrade.storage['adminCredentials:alpha'] = { account: 'legacy-account', password: 'legacy-password' };
+  upgrade.storage['customBaseUrl:alpha'] = { baseUrl: domainA };
+  upgrade.storage[legacyKey] = [teacher, student];
+  upgrade.failWrite = true;
+  await assert.rejects(upgrade.history.activate(record({ baseUrl: domainB })), /write failure/);
+  assert.deepEqual(upgrade.storage[legacyKey], [teacher, student], '切换失败时保留尚未迁移的旧记录');
+  upgrade.failWrite = false;
+  await upgrade.history.activate(record({ baseUrl: domainB }));
+  assert.equal((await upgrade.recent.getRecent()).length, 0);
+  await upgrade.history.activate(record({ account: 'legacy-account', baseUrl: `${domainA}/` }));
+  const upgraded = await upgrade.recent.getRecent();
+  assert.equal(upgraded.length, 2, '首次操作为切换环境时，也应先迁移原账号的记录');
+  assert.equal(upgraded[0].localPort, '5173');
+  assert.equal(upgraded[1].role, 'student');
 
   console.log('admin login history and account switching tests passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

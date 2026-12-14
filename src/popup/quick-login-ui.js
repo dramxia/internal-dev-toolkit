@@ -3247,7 +3247,7 @@
     try {
       const response = await request('GET_QUICK_LOGIN_RECENT');
       records = Array.isArray(response.records) ? response.records : (Array.isArray(response) ? response : []);
-      records = await Promise.all(records.slice(0, 10).map(completeUserContact));
+      records = await Promise.all(records.slice(0, 30).map(completeUserContact));
     } catch (error) {
       if (epoch !== sessionEpoch || renderId !== recentRenderId) return;
       list.innerHTML = '<div class="recent-empty">' + escapeHtml(error.message || '最近登录读取失败') + '</div>';
@@ -3257,7 +3257,7 @@
     }
     if (epoch !== sessionEpoch || renderId !== recentRenderId) return;
     list.innerHTML = '';
-    const allRecords = records.slice(0, 10);
+    const allRecords = records.slice(0, 30);
     records = allRecords.filter((record) => {
       if (state.recentRoleFilter && record.role !== state.recentRoleFilter) return false;
       if (state.recentEnvFilter && normalizeEnv(record.env) !== state.recentEnvFilter) return false;
@@ -3715,8 +3715,7 @@
     setInlineStatus('accountSessionStatus', '');
     $('quickHistoryRoleFilter').value = '';
     $('quickHistoryEnvFilter').value = '';
-    // 列表交给 renderRecent() 刷新：同一账号 token 过期自动重登只换会话标识，
-    // 最近记录依然有效；切换账号/项目时 storage 已被清空，渲染自然会显示为空。
+    // 按当前项目、后台账号和 API 地址读取最近记录，重新登录后继续保留。
     await renderRecent();
   }
 

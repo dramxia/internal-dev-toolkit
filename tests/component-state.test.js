@@ -15,6 +15,8 @@ let serviceOnline = true, projectId = 'p1', serviceTime = Date.now();
 const runtimeResults = [];
 let capabilities = [], hostRevision = 'current', updateError = '', updates = 0, connections = 0, detection = { frameworks: ['React'], hints: ['/project/src/App.jsx'] };
 const nativeCalls = [], injections = [];
+let elementComponents = [{ name: 'App', source: { file: '/project/src/App.jsx' } }];
+const vueText = '<script setup>\nconst label = "登录";\n</script>\n<template>\n<button id="login">登录</button>\n</template>';
 const session = store();
 const chrome = {
   storage: { local: store(), session },
@@ -37,6 +39,7 @@ const chrome = {
           else if (message.action === 'agentSource') result = { opened: true, sendStatus: 'draft' };
           else if (message.action === 'copySource') result = { file: '/project/src/App.jsx', location: '/project/src/App.jsx#L10', text: '/project/src/App.jsx#L10 ' };
           else if (message.action === 'sourceLocation') result = { file: '/project/src/App.jsx', location: '/project/src/App.jsx#L10' };
+          else if (message.action === 'readVueSource') result = { file: message.file, revision: 'vue-1', size: Buffer.byteLength(vueText), ...(message.revision === 'vue-1' ? {} : { chunk: Buffer.from(vueText).toString('base64') }) };
           port.onMessage.emit({ id: message.id, ok: true, ...result });
         });
       }, disconnect() { port.onDisconnect.emit(); } };
@@ -49,7 +52,7 @@ const chrome = {
     injections.push(options);
     if (options.world === 'MAIN') {
       if (hangDetection && options.args[0].mode === 'detect') return new Promise(() => {});
-      return [{ frameId: 0, documentId: 'd1', result: options.args[0].mode === 'element' ? { components: [{ name: 'App', source: { file: '/project/src/App.jsx' } }], scripts: [] } : detection }];
+      return [{ frameId: 0, documentId: 'd1', result: options.args[0].mode === 'element' ? { components: elementComponents, scripts: [] } : detection }];
     }
     if (options.world === 'ISOLATED' && options.args?.[0]?.generation) {
       if (holdRuntimeStart) { holdRuntimeStart = false; await new Promise((resolve) => { finishRuntimeStart = resolve; }); }
@@ -62,7 +65,7 @@ const chrome = {
     return [];
   } },
 };
-const context = vm.createContext({ chrome, URL, crypto, Date: class extends Date { static now() { return serviceTime; } }, setTimeout(fn, duration) { return setTimeout(fn, fastTimeouts && [8000, 10000].includes(duration) ? 20 : duration); }, clearTimeout, console, IDTComponentSources: { clearSourceCache() {}, async resolveComponentSource(source) {
+const context = vm.createContext({ chrome, URL, crypto, TextDecoder, Uint8Array, atob, Date: class extends Date { static now() { return serviceTime; } }, setTimeout(fn, duration) { return setTimeout(fn, fastTimeouts && [8000, 10000].includes(duration) ? 20 : duration); }, clearTimeout, console, IDTComponentSources: { clearSourceCache() {}, async resolveComponentSource(source) {
   if (delaySource) await new Promise((resolve) => { finishSource = resolve; });
   if (source.kind === 'stack') return { file: '/src/app/App.tsx', line: 12, column: 3 };
   return source;
@@ -74,6 +77,7 @@ const sender = { url: 'chrome-extension://test/popup.html' };
 const handle = (type, payload = {}) => bg.handle({ type, payload }, sender);
 const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
 (async () => {
+  context.IDTVueSource = await import('../src/inspector/vue-source.mjs');
   await assert.rejects(() => handle('COMPONENT_START', { tabId: 1, origin: 'http://localhost:5173' }), /选择有效/);
   assert.equal(injections.some((item) => item.world === 'MAIN'), false, '编辑器为空时不读取组件');
   await assert.rejects(() => handle('COMPONENT_CHOOSE_EDITOR'), /重装命令/, '旧版辅助程序应先提示更新');
@@ -127,6 +131,20 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
   assert.equal((await bg.readState(2)).status, 'off');
   await handle('COMPONENT_START', { tabId: 2, origin: 'http://localhost:5173' });
   const contentSender = { tab: tabs.get(2), url: tabs.get(2).url, frameId: 0, documentId: 'd1' };
+  const originalComponents = elementComponents;
+  elementComponents = [{ name: 'u-button', source: { file: '/project/node_modules/uview-plus/Button.vue' } }, { name: 'Login', source: { file: '/project/src/Login.vue' } }];
+  const h5Snapshot = await bg.handle({ type: 'COMPONENT_INSPECT', payload: { generation: (await bg.readState(2)).generation, x: 1, y: 1, details: true } }, contentSender);
+  assert.equal(h5Snapshot.preferredIndex, 1, '后台返回业务组件下标并保留组件库条目');
+  assert.equal(h5Snapshot.components.length, 2);
+  elementComponents = [{ name: 'Login', source: { file: '/project/src/Login.vue', vueElement: [{ tags: ['button'], attrs: [['id', 'login']], text: '登录', index: 0, siblings: [['button']] }] } }];
+  for (let i = 0; i < 2; i++) {
+    const position = await bg.handle({ type: 'COMPONENT_INSPECT', payload: { generation: (await bg.readState(2)).generation, x: 1, y: 1, details: true } }, contentSender);
+    assert.equal(position.components[0].source.line, 5, '后台应将元素匹配为 Vue 模板行号');
+    assert.equal(position.components[0].source.column, 1);
+    assert.equal(position.components[0].source.vueRevision, 'vue-1');
+  }
+  assert.equal(nativeCalls.filter(call => call.action === 'readVueSource').at(-1).revision, 'vue-1', '重复定位会核对文件版本并复用解析结果');
+  elementComponents = originalComponents;
   const snapshot = await bg.handle({ type: 'COMPONENT_INSPECT', payload: { generation: (await bg.readState(2)).generation, x: 1, y: 1, details: true } }, contentSender);
   const opening = bg.handle({ type: 'COMPONENT_OPEN', payload: { snapshotId: snapshot.snapshotId, index: 0 } }, contentSender);
   await settle();

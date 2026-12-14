@@ -9,6 +9,7 @@
   const snapshots = new Map();
   const projectChecks = new Map();
   const htmlIndexes = new Map();
+  const vueIndexes = new Map();
   const MAX_HTML_BYTES = 8 * 1024 * 1024;
   const CHECK_INTERVAL = 15000;
   const retryDelay = (failures) => Math.min(1000 * 2 ** Math.min(Math.max(0, failures - 1), 4), CHECK_INTERVAL);
@@ -389,6 +390,41 @@
   }
 
   async function resolvePageSource(source, state, scripts) {
+    if (source?.vueElement?.length && !source.line) {
+      const request = { origin: state.origin, projectId: state.project.id, file: source.file };
+      const key = `${state.project.id}:${source.file}`;
+      const previous = vueIndexes.get(key);
+      const fallback = () => IDTComponentSources.resolveComponentSource(source, state.origin, scripts);
+      let part;
+      try { part = await nativeRequest('readVueSource', { ...request, revision: previous?.revision }); }
+      catch (_) { return fallback(); /* 某一层依赖缺少原始 .vue 文件时，仍可使用其他组件的位置。 */ }
+      const { file, revision, size } = part;
+      vueIndexes.delete(key);
+      if (size > MAX_HTML_BYTES) return fallback();
+      let index = previous?.revision === revision ? previous.index : null;
+      if (!index) {
+        const decoder = new TextDecoder();
+        let code = '', offset = 0;
+        while (offset < size) {
+          if (part.revision !== revision || part.chunk == null) throw new Error('Vue 文件已修改，请重新选择页面元素');
+          const bytes = Uint8Array.from(atob(part.chunk), character => character.charCodeAt(0));
+          if (!bytes.length || offset + bytes.length > size) throw new Error('Vue 源码读取不完整');
+          offset += bytes.length;
+          code += decoder.decode(bytes, { stream: offset < size });
+          if (offset < size) part = await nativeRequest('readVueSource', { ...request, offset, revision });
+        }
+        try { index = IDTVueSource.indexVueTemplate(code); }
+        catch (_) { return fallback(); }
+      }
+      let bytes = [...vueIndexes.values()].reduce((sum, entry) => sum + entry.size, 0);
+      while (vueIndexes.size && (vueIndexes.size >= 8 || bytes + size > MAX_HTML_BYTES)) {
+        const oldest = vueIndexes.keys().next().value;
+        bytes -= vueIndexes.get(oldest).size; vueIndexes.delete(oldest);
+      }
+      vueIndexes.set(key, { revision, size, index });
+      const position = IDTVueSource.locateVueElement(index, source.vueElement);
+      return { file, vueRevision: revision, line: position?.line || null, column: position?.column || null, precision: position ? 'line' : 'file' };
+    }
     if (source?.kind !== 'html' || !source.htmlElement?.length) return IDTComponentSources.resolveComponentSource(source, state.origin, scripts);
     const request = { origin: state.origin, projectId: state.project.id, htmlUrl: source.htmlUrl };
     const previous = htmlIndexes.get(source.htmlUrl);
@@ -463,7 +499,7 @@
     const resolvedState = await readState(tabId);
     if (snapshots.get(tabId)?.get(id) !== entry || resolvedState.status !== 'on' || resolvedState.generation !== state.generation) throw new Error('组件信息已过期，请重新选择');
     entry.components = components;
-    return { snapshotId: id, components, rect: result.rect };
+    return { snapshotId: id, components, preferredIndex: policy.preferredComponentIndex(components), rect: result.rect };
   }
 
   async function useSnapshot(sender, payload, action) {

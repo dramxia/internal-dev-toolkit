@@ -62,6 +62,19 @@
       (!shortcut.code || pressed.has(shortcut.code) || event.code === shortcut.code);
   }
 
+  function preferredComponentIndex(components) {
+    let fallback = -1;
+    for (let index = 0; index < components.length; index++) {
+      const file = components[index].source?.file;
+      if (!file) continue;
+      if (fallback < 0) fallback = index;
+      let path = file;
+      try { path = decodeURIComponent(path); } catch (_) { /* 无效编码交给源码校验处理。 */ }
+      if (!/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(path)) return index;
+    }
+    return fallback;
+  }
+
   function normalizeSettings(value = {}) {
     const origins = [...new Set((Array.isArray(value.origins) ? value.origins : []).map(originOf).filter(Boolean))];
     if (origins.length > MAX_ORIGINS) throw new Error(`最多保存 ${MAX_ORIGINS} 个开发地址，请先移除旧地址`);
@@ -81,7 +94,7 @@
     try { return normalizeSettings(data[SETTINGS_KEY]); } catch (_) { return normalizeSettings(); }
   }
 
-  ns.componentSettings = { SETTINGS_KEY, TAB_PREFIX, ORIGIN_PREFIX, MAX_ORIGINS, TASK_EDITORS, DEFAULT_SHORTCUT, originOf, pageKey, matchesPage, isAllowed, normalizeShortcut, shortcutLabel, matchesShortcut, normalizeSettings, getSettings };
+  ns.componentSettings = { SETTINGS_KEY, TAB_PREFIX, ORIGIN_PREFIX, MAX_ORIGINS, TASK_EDITORS, DEFAULT_SHORTCUT, originOf, pageKey, matchesPage, isAllowed, normalizeShortcut, shortcutLabel, matchesShortcut, preferredComponentIndex, normalizeSettings, getSettings };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.componentSettings;
 })();
 
@@ -250,31 +263,35 @@ if (typeof module !== 'undefined' && module.exports) {
   // 数据迁移：将旧版本无项目前缀的 key 迁移到默认项目命名空间
   async function migrateOldStorageKeys() {
     const OLD_KEYS = ['adminToken', 'adminCredentials', 'quickLoginRecent'];
-    const result = await chrome.storage.local.get(OLD_KEYS);
+    const defaultId = ns.projects.DEFAULT_PROJECT_ID;
+    const result = await chrome.storage.local.get([
+      ...OLD_KEYS,
+      ...OLD_KEYS.map((key) => `${key}:${defaultId}`),
+    ]);
 
     if (!result.adminToken && !result.adminCredentials && !result.quickLoginRecent) {
       return; // 无旧数据，跳过
     }
 
-    const defaultId = ns.projects.DEFAULT_PROJECT_ID;
     const newKeys = {};
 
-    if (result.adminToken) {
+    // 已有项目数据优先，重复启动时仅补充尚未迁移的键。
+    if (result.adminToken && result[`adminToken:${defaultId}`] === undefined) {
       newKeys[`adminToken:${defaultId}`] = result.adminToken;
     }
 
-    if (result.adminCredentials) {
+    if (result.adminCredentials && result[`adminCredentials:${defaultId}`] === undefined) {
       newKeys[`adminCredentials:${defaultId}`] = result.adminCredentials;
     }
 
-    if (result.quickLoginRecent) {
+    if (Array.isArray(result.quickLoginRecent) && result[`quickLoginRecent:${defaultId}`] === undefined) {
       newKeys[`quickLoginRecent:${defaultId}`] = result.quickLoginRecent.map(r => ({
         ...r,
         projectId: defaultId
       }));
     }
 
-    await chrome.storage.local.set(newKeys);
+    if (Object.keys(newKeys).length) await chrome.storage.local.set(newKeys);
     await chrome.storage.local.remove(OLD_KEYS);
     console.log('[Migrate] Moved old storage to project:', defaultId);
   }
@@ -561,6 +578,12 @@ if (typeof module !== 'undefined' && module.exports) {
   const SESSION_KEY_PREFIX = 'adminSession';
   let writeQueue = Promise.resolve();
 
+  function enqueue(run) {
+    const result = writeQueue.then(run);
+    writeQueue = result.catch(() => {});
+    return result;
+  }
+
   function normalizeBaseUrl(value) {
     const url = new URL(String(value || '').trim());
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -619,6 +642,42 @@ if (typeof module !== 'undefined' && module.exports) {
     return await read(`${SESSION_KEY_PREFIX}:${projectId}`) || null;
   }
 
+  async function getRecentOwner(projectId) {
+    const session = await getSession(projectId);
+    if (session?.account && session?.baseUrl) return session;
+    // 兼容尚未保存后台登录历史的旧版数据。
+    const credentials = await read(`adminCredentials:${projectId}`);
+    const domain = await read(`customBaseUrl:${projectId}`);
+    const baseUrl = domain?.baseUrl || ns.projects?.getById(projectId)?.baseUrl ||
+      (projectId === ns.currentProject.getCachedProjectId() ? ns.currentProject.getBaseUrl?.() : '');
+    return { ...session, account: credentials?.account || '', baseUrl };
+  }
+
+  function recentStorageKey(projectId, owner) {
+    const prefix = `quickLoginRecent:${projectId}`;
+    return owner?.account && owner?.baseUrl ? `${prefix}:${identity(owner.account, owner.baseUrl)}` : prefix;
+  }
+
+  async function recentMigration(projectId, owner) {
+    const legacyKey = `quickLoginRecent:${projectId}`;
+    const key = recentStorageKey(projectId, owner);
+    if (key === legacyKey) return {};
+    const legacy = await read(legacyKey);
+    if (!Array.isArray(legacy)) return {};
+    const stored = await read(key);
+    // 迁移与账号切换一起写入；旧记录归到切换前的账号和地址。
+    return { [key]: [...(Array.isArray(stored) ? stored : []), ...legacy], [legacyKey]: null };
+  }
+
+  function getRecentContext(projectId = ns.currentProject.getCachedProjectId()) {
+    return enqueue(async () => {
+      const owner = await getRecentOwner(projectId);
+      const migration = await recentMigration(projectId, owner);
+      if (Object.keys(migration).length) await write(migration);
+      return { key: recentStorageKey(projectId, owner), sessionId: owner?.id || '' };
+    });
+  }
+
   function activate(record, projectId = ns.currentProject.getCachedProjectId()) {
     const run = async () => {
       const account = String(record.account || '').trim();
@@ -639,25 +698,25 @@ if (typeof module !== 'undefined' && module.exports) {
       };
       const records = await getRecords(projectId);
       const session = { id: crypto.randomUUID(), account, baseUrl };
+      const previousOwner = await getRecentOwner(projectId);
+      const migration = await recentMigration(projectId, previousOwner.account && previousOwner.baseUrl ? previousOwner : session);
       // 一次写入完整账号信息，避免新域名与旧 Token 混用。
       await write({
+        ...migration,
         [`${KEY_PREFIX}:${projectId}`]: [saved, ...records.filter((item) => item.id !== saved.id)],
         [`${SESSION_KEY_PREFIX}:${projectId}`]: session,
         [`adminCredentials:${projectId}`]: { account, password },
         [`adminToken:${projectId}`]: tokenState,
         [`customBaseUrl:${projectId}`]: { baseUrl, updatedAt: now },
         [`quickLoginQueryState:${projectId}`]: null,
-        [`quickLoginRecent:${projectId}`]: [],
       });
       if (projectId === ns.currentProject.getCachedProjectId()) ns.customDomain?.setCachedOverride(baseUrl);
       return { tokenState, session };
     };
-    const result = writeQueue.then(run);
-    writeQueue = result.catch(() => {});
-    return result;
+    return enqueue(run);
   }
 
-  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, activate };
+  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, getRecentContext, activate };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.adminLoginHistory;
 })();
 
@@ -6635,7 +6694,7 @@ IDT_COMPONENT_SETUP
     try {
       const response = await request('GET_QUICK_LOGIN_RECENT');
       records = Array.isArray(response.records) ? response.records : (Array.isArray(response) ? response : []);
-      records = await Promise.all(records.slice(0, 10).map(completeUserContact));
+      records = await Promise.all(records.slice(0, 30).map(completeUserContact));
     } catch (error) {
       if (epoch !== sessionEpoch || renderId !== recentRenderId) return;
       list.innerHTML = '<div class="recent-empty">' + escapeHtml(error.message || '最近登录读取失败') + '</div>';
@@ -6645,7 +6704,7 @@ IDT_COMPONENT_SETUP
     }
     if (epoch !== sessionEpoch || renderId !== recentRenderId) return;
     list.innerHTML = '';
-    const allRecords = records.slice(0, 10);
+    const allRecords = records.slice(0, 30);
     records = allRecords.filter((record) => {
       if (state.recentRoleFilter && record.role !== state.recentRoleFilter) return false;
       if (state.recentEnvFilter && normalizeEnv(record.env) !== state.recentEnvFilter) return false;
@@ -7103,8 +7162,7 @@ IDT_COMPONENT_SETUP
     setInlineStatus('accountSessionStatus', '');
     $('quickHistoryRoleFilter').value = '';
     $('quickHistoryEnvFilter').value = '';
-    // 列表交给 renderRecent() 刷新：同一账号 token 过期自动重登只换会话标识，
-    // 最近记录依然有效；切换账号/项目时 storage 已被清空，渲染自然会显示为空。
+    // 按当前项目、后台账号和 API 地址读取最近记录，重新登录后继续保留。
     await renderRecent();
   }
 
