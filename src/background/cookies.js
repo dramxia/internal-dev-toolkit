@@ -17,6 +17,8 @@
   async function getWafCookiesForUrl(targetUrl, cookieKeys = commonNs.currentProject.getCookieKeys()) {
     if (!hasCookiesApi()) return '';
     if (!targetUrl) return '';
+    const url = new URL(targetUrl);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请求地址无效');
     const pairs = [];
     for (const name of cookieKeys) {
       try {

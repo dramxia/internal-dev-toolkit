@@ -54,7 +54,7 @@ const popupHtml = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
 const uiSource = fs.readFileSync(path.join(root, 'src/popup/ui.js'), 'utf8');
 const workspaceSource = fs.readFileSync(path.join(root, 'src/popup/workspace-ui.js'), 'utf8');
 
-const ids = [...popupHtml.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]);
+const ids = [...popupHtml.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
 assert.equal(new Set(ids).size, ids.length, '工作台静态 DOM 不应出现重复 ID');
 assert.match(popupHtml, /\.workspace-main\s*\{[\s\S]*scrollbar-width:\s*none;/, '主体滚动区应隐藏 Firefox 滚动条');
 assert.match(popupHtml, /\.workspace-main::\-webkit-scrollbar\s*\{[\s\S]*display:\s*none;/, '主体滚动区应隐藏 Chromium 滚动条');
@@ -95,5 +95,11 @@ assert.match(uiSource, /aria-expanded', 'true'/, '打开菜单时应同步展开
 assert.match(uiSource, /closeActionMenu\(true\)/, '执行菜单动作前应恢复触发按钮焦点');
 assert.match(uiSource, /source\?\.click\(\)/, '更多菜单应复用原业务按钮事件');
 assert.match(uiSource, /MutationObserver/, '动态列表渲染后应重新压缩行操作');
+
+assert.match(popupHtml, /id="workspaceSettingsBtn"[^>]+aria-label="设置"[^>]+data-utility-id="settings"/);
+assert.match(popupHtml, /id="utility-settings"[^>]+hidden/);
+assert.match(popupHtml, /id="globalToast"[^>]+role="status"[^>]+aria-live="polite"/);
+assert.doesNotMatch(popupHtml, /\.toast[.\s{]/, '提示样式应由公共模块注入');
+assert.match(popupHtml, /按登录目标筛选[\s\S]+value="online">租户网站<[\s\S]+value="local">本地服务</);
 
 console.log('workspace UI tests passed');

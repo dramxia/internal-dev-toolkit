@@ -7,6 +7,10 @@ const PROJECTS = [
     id: 'gpt-admin-pre',
     name: 'AI平台',
     baseUrl: 'https://gpt-admin-pre.hwzxs.com',
+    adminEnvironments: {
+      test: 'https://gpt-admin-pre.hwzxs.com',
+      production: 'https://ai-admin.huayuntiantu.com',
+    },
     authPath: '/huayun-ai/admin/auth',
     tenantApiPaths: {
       tenantPage: '/huayun-ai/admin/tenant/page',
@@ -17,7 +21,7 @@ const PROJECTS = [
     },
     cookieKeys: ['HWWAFSESID', 'HWWAFSESTIME'],
     enabledFeatures: ['adminPanel', 'quickLogin'],
-    hosts: ['gpt-admin-pre.hwzxs.com', '*.hwzxs.com'],
+    hosts: ['gpt-admin-pre.hwzxs.com', '*.hwzxs.com', 'ai-admin.huayuntiantu.com'],
   },
   {
     id: 'higher-education',

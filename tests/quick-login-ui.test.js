@@ -161,7 +161,7 @@ const renderProgress = quickUi.match(/function renderProgress\(\) \{([\s\S]*?)\n
 assert.ok(renderProgress, '应能提取步骤进度渲染逻辑');
 assert.doesNotMatch(renderProgress[1], /track\.innerHTML\s*=/, '步骤状态更新不得重建全部进度按钮');
 assert.match(renderProgress[1], /track\.querySelectorAll\('\.quick-progress-step'\)/, '步骤按钮应复用现有节点');
-assert.match(quickUi, /persistenceTimer = setTimeout\(flushPersistedState, 250\)/, '查询快照写入应使用 250ms debounce');
+assert.match(quickUi, /function persistStateSoon[\s\S]*queueMicrotask[\s\S]*saveInBackground\(\)/, '查询快照应在本轮渲染合并提交');
 assert.match(quickUi, /if \(signature === lastPersistedSignature\) return;/, '相同查询快照不得重复写 storage');
 assert.doesNotMatch(persistedStateBlock[1], /regularAccountsByTenant|relationTeacherCache/, '大型运行时关系缓存不得写入持久化快照');
 // 列表行改为按 key 就地复用：选中态不进签名，所以「换个选中项」不再整列拆掉重建
@@ -180,7 +180,7 @@ assert.match(quickUi, /el\.dataset\.pagerSignature === signature/, '分页结构
 assert.match(quickUi, /resultList\?\.dataset\.relationRenderKey === renderKey/, '班级与学生都没变时不得重放关联教师列表');
 assert.match(quickUi, /transitionView\(update, 'quick'\)/, '关系模式和步骤切换应使用显式视图过渡');
 assert.match(buildScript, /'src\/common\/quick-login-state\.js'[\s\S]*'src\/popup\/quick-login-ui\.js'/, '查询状态存储模块应先于 UI 打包');
-assert.match(quickUi, /await loadPersistedState\(\);[\s\S]*renderShell\(\);[\s\S]*bindEvents\(\);/, '首次渲染前应恢复查询快照');
+assert.match(quickUi, /await loadPersistedState\(restoreQuery\);[\s\S]*restoreFormValues\(\);/, '恢复查询快照后应还原表单');
 assert.match(quickUi, /teacher:\s*\{[\s\S]*student:\s*\{/, '同一个快照应同时保存教师与学生查询状态');
 assert.match(quickUi, /await rehydratePersistedSessions\(\);/, '恢复快照后应静默重建运行时会话');
 assert.match(quickStateStorage, /normalized\.includes\('token'\)/, '存储层必须递归过滤 token 字段');
@@ -215,7 +215,7 @@ assert.match(panel, /id="teacherIdentitySummary"/);
 assert.match(panel, /id="studentAccountSummary"/);
 assert.match(panel, /id="relationSelectionSummary"/);
 assert.match(quickUi, /const DEFAULT_RECENT_VISIBLE = 3;/, '最近登录默认应只展示 3 条');
-assert.match(quickUi, /const allRecords = records\.slice\(0, 30\)/, '最近登录应支持最多 30 条');
+assert.match(quickUi, /const allRecords = records\.slice\(0, 60\)/, '最近登录应支持合计 60 条');
 assert.match(quickUi, /recentRoleFilter[\s\S]*recentEnvFilter/, '最近使用工具屏应支持角色与环境过滤');
 assert.ok(buildScript.indexOf("'src/popup/user-card.js'") < buildScript.indexOf("'src/popup/quick-login-ui.js'"), '公共用户卡片应在查询界面前加载');
 assert.match(quickUi, /renderUserSummary\('teacherUserSummary'/);
@@ -237,11 +237,12 @@ assert.match(
 );
 const extraClickHandler = quickUi.match(/async function onUserCardExtraClick\(event\) \{([\s\S]*?)\n  \}\n\n  \/\/ ── 事件绑定/);
 assert.ok(extraClickHandler, '应能提取卡片扩展操作处理器');
-assert.match(extraClickHandler[1], /action === 'apply'[\s\S]*applyRecentToTeacherLookup\(meta, button/);
+assert.match(extraClickHandler[1], /action === 'apply'[\s\S]*applyRecent\(actionMeta\(button\), button, row\)/);
+assert.match(quickUi, /student \? await applyRecentToStudentLookup\(meta, row\) : await applyRecentToTeacherLookup\(meta, row\)/);
 assert.match(extraClickHandler[1], /action === 'changeTeacherUser'[\s\S]*changeTeacherUser\(\)/);
 assert.match(extraClickHandler[1], /action === 'changeStudentAccount'[\s\S]*changeStudentAccount\(\)/);
 assert.match(quickUi, /if \(t\.studentError\) throw new Error\(t\.studentError\)/, '学生查询失败不得被应用成功提示覆盖');
-assert.doesNotMatch(extraClickHandler[1], /DELETE_QUICK_LOGIN_RECENT[\s\S]*?env:\s*meta\.env/, '删除最近记录不应再按环境匹配');
+assert.match(extraClickHandler[1], /DELETE_QUICK_LOGIN_RECENT[\s\S]*?env: normalizeEnv\(row\?\.dataset\.recordEnv\)/, '删除时应使用记录原有目标');
 
 assert.deepEqual(
   buildRecentTeacherSelection({
@@ -314,6 +315,7 @@ function tagFor(id) {
 assert.match(tagFor('teacherLookupSemesterSelect'), /\bdisabled\b/);
 
 const expectedMessages = [
+  'APP_GET_CREDENTIALS', 'APP_LOGIN',
   'DELETE_QUICK_LOGIN_RECENT', 'FETCH_ACCOUNT_USERS', 'FETCH_CLASS_TEACHERS', 'FETCH_DEPTS', 'FETCH_OTHER_APPS',
   'FETCH_SCHOOL_DEPT_TREE', 'FETCH_SEMESTERS', 'FETCH_STUDENTS',
   'FETCH_TEACHERS', 'FETCH_TEACHER_DETAIL', 'FETCH_TENANTS', 'FETCH_USERS',
@@ -328,8 +330,8 @@ assert.match(quickUi, /action === 'copy'[\s\S]*request\('RESOLVE_USER_SESSION'/,
 assert.match(quickUi, /request\('QUICK_LOGIN',[\s\S]*request\('OPEN_LOGIN_URL'/, '打开和评价应继续执行 QUICK_LOGIN 后打开 URL');
 assert.match(
   quickUi,
-  /request\('OPEN_LOGIN_URL', \{ url: target, reuseCurrentTab: action === 'open' \}\)/,
-  '仅「打开 AI 平台」允许在同源时复用当前标签页',
+  /request\('OPEN_LOGIN_URL', \{[\s\S]*reuseCurrentTab: action === 'open',[\s\S]*tabOptions\(meta, selection, result\)/,
+  '已选租户时核对该租户网站，未选择时仅 AI 平台同源复用',
 );
 assert.match(quickUi, /opened\?\.reused \? '已在当前标签页打开 AI 平台' : '已打开 AI 平台'/, '应区分原地跳转与新开标签页的提示');
 assert.doesNotMatch(quickUi, /chrome\.storage\.local\.(?:set|remove)/, 'quick UI 不得直接持久化 token 或会话');
@@ -433,13 +435,9 @@ async function testImmediateInvalidationBeforeDebouncedLoad() {
 assert.match(quickUi, /createDebouncedSearch\(\(keyword\) => \{[\s\S]*t\.tenantRequestId \+= 1/);
 assert.match(quickUi, /renderTeacherStudentArea\(message\)[\s\S]*pager\.classList\.add\('hidden'\)/);
 assert.match(quickUi, /class="action-btn quick-action-btn student-copy-btn"/);
-// 行会被 reconcileList 复用，所以处理器读 row.__item（每轮渲染都会刷新）而不是捕获
-// 创建当时的 student，避免复用行上挂着上一轮的数据。
-assert.match(
-  quickUi,
-  /row\.querySelector\('\.student-copy-btn'\)[\s\S]*addEventListener\('click'[\s\S]*buildStudentCredentialsText\(row\.__item, t\.selectedTenant\?\.tenantName\)[\s\S]*copyToClipboard\(credentials\)/,
-  '学生复制按钮应复制当前行的登录信息',
-);
+// 列表委托事件，凭证从与当前行绑定的内存数据读取。
+assert.match(quickUi, /studentRows\.get\(row\)[\s\S]*row\.querySelector\(selector\) === button[\s\S]*copyStudent\(action\)/);
+assert.match(quickUi, /async function copyStudent[\s\S]*studentCredentials\(action\)[\s\S]*buildStudentCredentialsText\(student,[\s\S]*copyToClipboard\(credentials, \(\) => verifyStudent\(action\)\)/);
 assert.equal(
   buildStudentCredentialsText({ tenantName: '测试租户', account: 'student001', password: 'Student@789' }),
   '租户名称：测试租户\n学生账号：student001\n学生密码：Student@789',
@@ -450,6 +448,9 @@ assert.equal(
 );
 assert.equal(normalizeAppSiteUrl('localhost:5173/student/home'), 'http://localhost:5173');
 assert.equal(normalizeAppSiteUrl('https://app.example.com/path?x=1'), 'https://app.example.com');
+for (const partial of ['https:', 'https:/', 'https://', 'https://host.', 'localhost:', 'https://a..test']) {
+  assert.equal(normalizeAppSiteUrl(partial), '');
+}
 assert.equal(normalizeAppSiteUrl('ftp://app.example.com'), '', 'APP 站点只允许 HTTP(S)');
 assert.equal(normalizeAppSiteUrl('https://user:secret@app.example.com'), '', 'APP 站点不得包含账号信息');
 assert.deepEqual(
@@ -472,15 +473,15 @@ assert.throws(
   () => buildStudentAppLoginPayload({ code: '202506002' }, { tenantId: 'tenant-139' }, 'ftp://invalid.example.com'),
   /APP 站点地址无效/,
 );
-assert.match(quickUi, /type: 'APP_GET_CREDENTIALS'/, '相关学生区域应读取 APP 默认站点地址');
+assert.match(quickUi, /request\('APP_GET_CREDENTIALS', \{ source: 'relations'/, '相关学生区域应读取 APP 默认站点地址');
 assert.match(
   quickUi,
-  /student-app-login-btn[\s\S]*performStudentAppLogin\(row\.__item, event\.currentTarget, row\)/,
+  /student-app-login-btn[\s\S]*performStudentAppLogin\(action, button, row\)/,
   '相关学生项应提供 APP 登录图标并绑定当前学生',
 );
 assert.match(
   quickUi,
-  /button\.classList\.add\('is-loading'\)[\s\S]*button\.innerHTML = '<span class="spinner" aria-hidden="true"><\/span>'[\s\S]*type: 'APP_LOGIN', payload/,
+  /button\.classList\.add\('is-loading'\)[\s\S]*button\.innerHTML = '<span class="spinner" aria-hidden="true"><\/span>'[\s\S]*request\('APP_LOGIN', \{ .*source: 'relations'/,
   '学生 APP 登录应复用 APP_LOGIN 并展示单按钮 loading',
 );
 assert.match(popupHtml, /\.student-app-login-btn\.is-loading:disabled[\s\S]*cursor: wait;/);
@@ -506,7 +507,7 @@ async function testTenantUserRowRender() {
   delete require.cache[tenantModulePath];
   require(tenantModulePath);
   delete require.cache[quickUiModulePath];
-  const { renderTeacherUsers, state } = require(quickUiModulePath);
+  const { renderTeacherUsers, state, restorePersistedState } = require(quickUiModulePath);
 
   class StubClassList {
     constructor(owner) { this.owner = owner; }
@@ -675,7 +676,7 @@ async function testTenantUserRowRender() {
   assert.equal(envSelect.value, 'online');
   const portInput = row.querySelector('.quick-user-port');
   assert.ok(portInput, '卡片应有本地端口输入');
-  assert.equal(portInput.getAttribute('aria-label'), '王丽华的本地端口');
+  assert.equal(portInput.getAttribute('aria-label'), '王丽华的本地服务端口');
   const actionBtns = row.querySelectorAll('.action-btn');
   assert.equal(actionBtns.length, 5, '工具栏应包含 AI评价（前海港湾）等 5 个登录操作');
   ['open', 'copy', 'student', 'aiReview', 'teacher'].forEach((action, index) => {
@@ -683,7 +684,7 @@ async function testTenantUserRowRender() {
     assert.equal(actionBtns[index].dataset.env, 'online', '操作按钮应同步行环境');
     assert.equal(actionBtns[index].dataset.tenantId, 'tenant-1');
   });
-  assert.match(actionBtns[0].getAttribute('aria-label'), /打开 AI 平台（线上）/, '操作按钮标签应包含目标环境');
+  assert.match(actionBtns[0].getAttribute('aria-label'), /打开 AI 平台（租户网站）/, '操作按钮标签应包含目标环境');
 
   assert.equal(pagerCalls.length, 1, '应渲染分页');
   assert.equal(pagerCalls[0].el, pagerEl);
@@ -711,6 +712,40 @@ async function testTenantUserRowRender() {
   assert.ok(listEl.children[0] === rowsBefore[0], '数据未变的行应继续复用');
   assert.ok(listEl.children[1] !== rowsBefore[1], '换成新记录的行应重建');
   assert.equal(listEl.children.length, 2, '重建后行数仍为 2');
+
+  const a = { id: 'same', tenantId: 'tenant-1', username: '同名', phone: '13000000001' };
+  const b = { id: 'same', tenantId: 'tenant-2', username: '同名' };
+  state.teacher.selectedUser = a;
+  state.teacher.userPage.records = [a, b];
+  renderTeacherUsers(deps);
+  const [first, second] = listEl.children;
+  assert.equal(first.querySelector('.quick-row-select').getAttribute('aria-pressed'), 'true');
+  assert.equal(second.querySelector('.quick-row-select').getAttribute('aria-pressed'), 'false');
+  assert.notEqual(first.dataset.portKey, second.dataset.portKey);
+  for (const button of second.querySelectorAll('.action-btn')) {
+    assert.equal(button.dataset.tenantId, 'tenant-2');
+    for (const key of ['tenantName', 'industry', 'domain', 'phone']) assert.equal(button.dataset[key], '');
+  }
+  state.teacher.userPage.records = [b, a];
+  renderTeacherUsers(deps);
+  assert.equal(listEl.children[0], second);
+  assert.equal(listEl.children[1], first);
+  state.teacher.userPage.records = [{ ...b, tenantId: 'tenant-3', tenantName: '丙校', tenantDomain: 'c.test', industry: 2 }];
+  renderTeacherUsers(deps);
+  const changed = listEl.children[0];
+  assert.notEqual(changed, second);
+  const login = changed.querySelector('.action-btn').dataset;
+  assert.deepEqual([login.tenantId, login.tenantName, login.domain, login.industry], ['tenant-3', '丙校', 'c.test', '2']);
+
+  const snapshot = { selectedTenant: state.teacher.selectedTenant, selectedUser: a, userPage: { records: [b] },
+    selectedTeacher: { id: 't' }, studentPage: { records: [{ id: 's' }] } };
+  restorePersistedState({ teacher: snapshot });
+  assert.equal(state.teacher.selectedUser, null);
+  assert.equal(state.teacher.selectedTeacher, null);
+  assert.deepEqual(state.teacher.studentPage.records, []);
+  restorePersistedState({ teacher: { ...snapshot, userPage: { records: [b, a] } } });
+  assert.equal(state.teacher.selectedUser.tenantId, a.tenantId);
+  assert.equal(state.teacher.selectedTeacher.id, 't');
 
   delete require.cache[quickUiModulePath];
   delete require.cache[tenantModulePath];

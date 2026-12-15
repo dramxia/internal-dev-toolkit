@@ -47,7 +47,7 @@ const root = path.join(__dirname, '..');
         } },
       };
     });
-    for (const file of ['src/common/tenant.js', 'src/popup/ui.js', 'src/popup/user-card.js', 'src/popup/quick-login-ui.js']) await page.addScriptTag({ path: path.join(root, file) });
+    for (const file of ['src/common/tenant.js', 'src/common/toast.js', 'src/popup/ui.js', 'src/popup/user-card.js', 'src/popup/quick-login-ui.js']) await page.addScriptTag({ path: path.join(root, file) });
     await page.evaluate(() => {
       window.flow = module.exports;
       flow.state.adminTokenAvailable = true;
@@ -179,7 +179,7 @@ const root = path.join(__dirname, '..');
     await page.locator('#studentList .student-app-login-btn').first().click();
     await page.waitForFunction(() => calls.some((c) => c.type === 'APP_LOGIN'));
     assert.deepEqual(await page.evaluate(() => calls.find((c) => c.type === 'APP_LOGIN').payload), {
-      siteUrl: 'http://localhost:5173', account: '202601', password: 'Xx@123456', tenantId: 'school-2', tenantName: '明德学校', recordHistory: true,
+      source: 'relations', siteUrl: 'http://localhost:5173', account: '202601', password: 'Xx@123456', tenantId: 'school-2', tenantName: '明德学校', recordHistory: true,
     });
 
     const output = path.join(root, 'test-results');
@@ -192,6 +192,31 @@ const root = path.join(__dirname, '..');
       assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width, width + 'px 下登录按钮应在侧栏内');
       await page.screenshot({ path: path.join(output, 'teacher-lookup-' + width + '.png'), fullPage: true });
     }
+    // 公共菜单收起时也可能移除触发器，例如主操作撤下后，复制按钮重新回到行内。
+    await page.evaluate(() => {
+      InternalDevToolkit.ui.observeActions();
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw Error('拒绝'); } } });
+      document.execCommand = command => {
+        if (command !== 'copy') return false;
+        const clipboardData = new DataTransfer();
+        document.dispatchEvent(new ClipboardEvent('copy', { clipboardData, cancelable: true }));
+        window.copiedDefault = clipboardData.getData('text/plain').endsWith('Xx@123456');
+        return true;
+      };
+    });
+    const student = page.locator('#studentList .student-item').first();
+    await student.locator('.action-overflow-btn').click();
+    await expect(page.locator('#globalActionMenu button')).toBeFocused();
+    assert.equal(await student.evaluate(row => {
+      row.querySelector('.student-app-login-btn').remove();
+      InternalDevToolkit.ui.compactActions(row);
+      return globalActionMenu.hidden && globalActionMenu.__sources.length === 0;
+    }), true, '移除更多按钮时同步释放菜单引用');
+    await expect(page.locator('#globalActionMenu')).toBeHidden();
+    await expect(student.locator('.student-copy-btn')).toBeVisible();
+    assert.equal(await page.evaluate(() => globalActionMenu.__sources.length), 0);
+    await student.locator('.student-copy-btn').click();
+    await page.waitForFunction(() => window.copiedDefault);
     assert.deepEqual(errors, []);
     console.log('teacher lookup flow passed: identity matching, tenant pages, navigation, refresh, retry, APP login and 320/400/480px layouts');
   } finally {

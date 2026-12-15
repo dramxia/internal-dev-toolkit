@@ -5,11 +5,16 @@
   const ns = (globalThis.InternalDevToolkitBg = globalThis.InternalDevToolkitBg || {});
   const commonNs = globalThis.InternalDevToolkit;
 
-  async function getToken() {
-    const tokenData = await commonNs.token.getToken();
-    let token = tokenData.token || '';
-    token = token.replace(/^Bearer\s+/i, '').trim();
-    return token;
+  async function requestContext(options) {
+    const context = await commonNs.adminEnvironment?.capture(options);
+    return { ...context, cacheRevision: options?.cacheRevision };
+  }
+
+  async function check(context) {
+    if (commonNs.adminEnvironment) {
+      await commonNs.quickLoginStateStorage?.assertContext({ ...context, adminSessionId: context.sessionId });
+      await commonNs.adminEnvironment.capture(context);
+    }
   }
 
   function redact(value) {
@@ -29,19 +34,18 @@
       code === 0 || (Number.isFinite(code) && code >= 200 && code < 400);
   }
 
-  async function fetchAdminJson(path, body, { referer } = {}) {
-    const sessionId = (await commonNs.adminLoginHistory?.getSession())?.id || '';
-    const baseUrl = commonNs.currentProject.getBaseUrl();
-    const token = await getToken();
-    if (!token) throw new Error('未获取 admin token，请先登录');
-
-    const finalReferer = referer || `${baseUrl}/tenant`;
+  async function fetchAdminJson(path, body, options, referer) {
+    const context = await requestContext(options);
+    const baseUrl = context.baseUrl || commonNs.currentProject.getBaseUrl();
+    const state = await commonNs.token.getToken(context.scope);
+    const token = (state.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!token) throw new Error('未获取后台 Token，请先登录');
+    commonNs.token.assertSource(state, baseUrl);
+    const finalReferer = baseUrl + referer;
     const cookieHeader = ns.cookies.getWafCookiesForUrl
       ? await ns.cookies.getWafCookiesForUrl(baseUrl)
       : await ns.cookies.getWafCookies();
-    if (sessionId !== ((await commonNs.adminLoginHistory?.getSession())?.id || '')) {
-      throw new Error('后台账号已切换，请重新查询');
-    }
+    await check(context);
     if (!cookieHeader) {
       console.warn(`[内部开发工具箱] 未读取到 WAF Cookie，请先在浏览器中打开 ${baseUrl} 完成一次登录`);
     }
@@ -50,7 +54,7 @@
       Accept: 'application/json, text/plain, */*',
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
-      Origin: baseUrl,
+      Origin: new URL(baseUrl).origin,
       Referer: finalReferer,
     };
     if (cookieHeader) {
@@ -62,7 +66,7 @@
     const url = `${baseUrl}${path}`;
     const res = await fetch(url, {
       method: 'POST',
-      credentials: 'include',
+      credentials: 'include', redirect: 'error',
       headers,
       body: JSON.stringify(body),
     });
@@ -74,6 +78,7 @@
     }
 
     const text = await res.text();
+    await check(context);
     let json;
     try { json = text ? JSON.parse(text) : {}; }
     catch (_) {
@@ -93,40 +98,33 @@
 
   async function fetchTenantPage(opts) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const body = (ns.tenant || globalThis.InternalDevToolkit?.tenant)?.buildTenantPageBody(opts) || opts;
-    return fetchAdminJson(paths.tenantPage, body, { referer: `${baseUrl}/tenant?rBK=52` });
+    return fetchAdminJson(paths.tenantPage, body, opts, `/tenant?rBK=52`);
   }
 
   async function fetchDeptList(opts) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const body = (ns.tenant || globalThis.InternalDevToolkit?.tenant)?.buildDeptListBody(opts) || opts;
-    return fetchAdminJson(paths.deptList, body, { referer: `${baseUrl}/tenant/user?tenantId=${opts.tenantId}&industry=${opts.industry || 1}` });
+    return fetchAdminJson(paths.deptList, body, opts, `/tenant/user?tenantId=${opts.tenantId}&industry=${opts.industry || 1}`);
   }
 
   async function fetchUserPage(opts) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const body = (ns.tenant || globalThis.InternalDevToolkit?.tenant)?.buildUserPageBody(opts) || opts;
-    return fetchAdminJson(paths.userPage, body, { referer: `${baseUrl}/tenant/user?tenantId=${opts.tenantId}&industry=${opts.industry || 1}` });
+    return fetchAdminJson(paths.userPage, body, opts, `/tenant/user?tenantId=${opts.tenantId}&industry=${opts.industry || 1}`);
   }
 
   async function fetchAccountPage(opts = {}) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildAccountPageBody(opts) || opts;
-    return fetchAdminJson(paths.accountPage || paths.accountUserPage || '/huayun-ai/admin/tenant/user/account/page', body, {
-      referer: `${baseUrl}/account?rBK=12`,
-    });
+    return fetchAdminJson(paths.accountPage || paths.accountUserPage || '/huayun-ai/admin/tenant/user/account/page', body, opts, '/account?rBK=12');
   }
 
   async function quickLogin(opts) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const body = (ns.tenant || globalThis.InternalDevToolkit?.tenant)?.buildQuickLoginBody({ id: opts.id }) || { id: opts.id };
-    const res = await fetchAdminJson(paths.virtualLogin, body, { referer: `${baseUrl}/tenant/user?tenantId=${opts.tenantId || ''}&industry=${opts.industry || 1}` });
+    const res = await fetchAdminJson(paths.virtualLogin, body, opts, `/tenant/user?tenantId=${opts.tenantId || ''}&industry=${opts.industry || 1}`);
     console.log('[内部开发工具箱] virtualLogin 完成:', Boolean(res?.data));
     return res;
   }
@@ -135,7 +133,8 @@
   // 这些接口走用户态域名（如 https://uuu.huayungpt.com），而非 admin 域名。
   // Client API 只接受 virtualLogin 返回的 AI 平台 token，绝不回落后台 token。
 
-  async function fetchClientJson(origin, path, body, { referer, aiToken } = {}) {
+  async function fetchClientJson(origin, path, body, { referer, aiToken, contextOptions } = {}) {
+    const context = await requestContext(contextOptions);
     const token = aiToken ? String(aiToken).replace(/^Bearer\s+/i, '').trim() : '';
     if (!token) throw new Error('未获取 AI 平台 token，请先选中账号');
     const cleanOrigin = String(origin || '').replace(/\/+$/, '');
@@ -144,6 +143,7 @@
     const cookieHeader = ns.cookies.getWafCookiesForUrl
       ? await ns.cookies.getWafCookiesForUrl(cleanOrigin)
       : await ns.cookies.getWafCookies();
+    await check(context);
     const finalReferer = referer || `${cleanOrigin}/`;
 
     const headers = {
@@ -162,7 +162,7 @@
     const url = `${cleanOrigin}${path}`;
     const res = await fetch(url, {
       method: 'POST',
-      credentials: 'include',
+      credentials: 'include', redirect: 'error',
       headers,
       body: JSON.stringify(body),
     });
@@ -174,6 +174,7 @@
     }
 
     const text = await res.text();
+    await check(context);
     let json;
     try { json = text ? JSON.parse(text) : {}; }
     catch (_) {
@@ -190,67 +191,74 @@
   }
 
   // 外部应用列表：与 AI 平台侧边栏的 getOtherAppList 保持一致。
-  async function fetchOtherAppList({ origin, aiToken }) {
-    return fetchClientJson(origin, '/huayun-ai/client/other/app/list', {}, { aiToken });
+  async function fetchOtherAppList(contextOptions) {
+    const { origin, aiToken } = contextOptions;
+    return fetchClientJson(origin, '/huayun-ai/client/other/app/list', {}, { aiToken, contextOptions });
   }
 
   // 教师列表：/client/teacher/page
-  async function fetchTeacherPage({ origin, aiToken, current = 1, size = 10, name = '', account = '', phone = '' }) {
+  async function fetchTeacherPage(contextOptions) {
+    const { origin, aiToken, current = 1, size = 10, name = '', account = '', phone = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildTeacherPageBody({ current, size, name, account, phone }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/teacher/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 学生列表：/client/student/page
-  async function fetchStudentPage({ origin, aiToken, current = 1, size = 10, name = '', code = '', account = '', className = '', clazzId = '', clazzIds = [] }) {
+  async function fetchStudentPage(contextOptions) {
+    const { origin, aiToken, current = 1, size = 10, name = '', code = '', account = '', className = '', clazzId = '', clazzIds = [] } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildStudentPageBody({ current, size, name, code, account, className, clazzId, clazzIds }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/student/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/student`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 学期列表：/client/semester/page
-  async function fetchSemesterPage({ origin, aiToken, current = 1, size = 999 }) {
+  async function fetchSemesterPage(contextOptions) {
+    const { origin, aiToken, current = 1, size = 999 } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildSemesterPageBody({ current, size }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/semester/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/administration`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 教师详情：/client/teacher/detail
-  async function fetchTeacherDetail({ origin, aiToken, id }) {
+  async function fetchTeacherDetail(contextOptions) {
+    const { origin, aiToken, id } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildTeacherDetailBody({ id }) || { id: String(id) };
     return fetchClientJson(origin, '/huayun-ai/client/teacher/detail', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 年级/学段/班级树：/client/schoolDept/tree（semesterId 为空时不传）
-  async function fetchSchoolDeptTree({ origin, aiToken, semesterId = '' }) {
+  async function fetchSchoolDeptTree(contextOptions) {
+    const { origin, aiToken, semesterId = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildSchoolDeptTreeBody({ semesterId }) || {};
     return fetchClientJson(origin, '/huayun-ai/client/schoolDept/tree', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 班级对应教师：/client/schoolManageTeacher/listByClazz
-  async function fetchClassTeachers({ origin, aiToken, semesterId = '' }) {
+  async function fetchClassTeachers(contextOptions) {
+    const { origin, aiToken, semesterId = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildClazzTeacherListBody({ semesterId }) || {};
     return fetchClientJson(origin, '/huayun-ai/client/schoolManageTeacher/listByClazz', body, {
       referer: `${origin}/v2/tenant/teamManagement/administration`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 

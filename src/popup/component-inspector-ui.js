@@ -278,7 +278,7 @@
     if (busy) return;
     busy = true; toggleProgress = progress; revision++; render();
     try { await task(); }
-    catch (error) { ns.ui.toast(error.message, 'err'); }
+    catch (error) { if (visible) ns.ui.toast(error.message, 'err'); }
     finally {
       // 操作过程中的通知合并到最后一次读取。如果读到一半又切了标签页，重新读取当前页。
       do {
@@ -378,7 +378,7 @@
         if (recording || clickAction === currentAction) return;
         action(async () => {
           await saveSettings({ clickAction });
-          ns.ui.toast(`已切换为${actionLabels[clickAction]}`, 'ok');
+          if (visible) ns.ui.toast(`已切换为${actionLabels[clickAction]}`, 'ok');
         });
       });
     }
@@ -401,7 +401,7 @@
           await saveSettings({ origins: [...response.settings.origins, origin] });
           $('componentOriginInput').value = '';
           originMessage('');
-          ns.ui.toast('开发地址已添加', 'ok');
+          if (visible) ns.ui.toast('开发地址已添加', 'ok');
         } catch (error) { originMessage(error.message); }
       });
     });

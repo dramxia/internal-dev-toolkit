@@ -38,6 +38,7 @@ assert.deepEqual(
   workspaces.map((item) => item.shortLabel),
   ['后台', '关系', '高校', 'APP'],
 );
+assert.deepEqual(workspaces.filter((item) => item.usesProjectContext).map((item) => item.id), ['admin', 'relations']);
 assert.equal(workspaces[1].utilities.history, 'quick-history');
 assert.equal(workspaces[1].utilities.token, 'admin-token');
 assert.equal(workspaces[2].utilities.token, 'other-token');

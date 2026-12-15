@@ -30,7 +30,7 @@
     'teacherRefreshBtn', 'teacherNameSearch', 'teacherAccountSearch',
     'teacherList', 'teacherEmpty', 'teacherPager', 'teacherMatchStatus', 'studentSection',
     'studentSectionTitle', 'studentResultCount', 'studentRefreshBtn', 'teacherDuties', 'studentAppSiteUrl',
-    'studentAppSiteSettings', 'studentAppSiteSummary',
+    'studentAppSiteSettings', 'studentAppSiteSummary', 'studentAppSiteConfirm',
     'studentScopeFilters', 'studentScopeToggle', 'studentScopeCount',
     'studentSubjectFilter', 'studentStageFilter',
     'studentGradeFilter', 'studentClassFilter',
@@ -50,10 +50,36 @@
   let initialized = false;
   let activationPromise = null;
   let persistenceReady = false;
-  let persistenceTimer = 0;
+  let scheduledEpoch;
+  let writerId;
+  let writeNumber = 0;
+  let baseVersions = {};
   let lastPersistedSignature = '';
+  let editTimes = {};
+  let pendingFields = [];
   let adminSessionId = '';
   let sessionEpoch = 0;
+  let activeScope;
+  let cacheRevision = '';
+  let preferences = {};
+  let activePreferenceKey;
+  let dirtyPreferences = {};
+  let pendingSiteEdit = null;
+  let siteAt = 0;
+  let siteDraft = false;
+  let studentAction = null;
+  let pendingStudentApply = null;
+  let saveQueue = Promise.resolve();
+  let pendingSnapshot;
+
+  function context() {
+    return { scope: activeScope, adminSessionId, cacheRevision };
+  }
+
+  function isCurrent(epoch) {
+    return epoch === sessionEpoch && (!activeScope || ns.quickLoginStateStorage.sameScope(activeScope));
+  }
+
   let pendingLoginAction = null;
   const contactRequests = new Map();
   let recentRenderId = 0;
@@ -127,6 +153,7 @@
       loadingSession: false,
       relationRequestId: 0,
       relationLoading: false,
+      relationPending: false,
       relationError: '',
       relationMode: 'student',
       semesters: [],
@@ -161,7 +188,7 @@
     return (...args) => {
       clearTimeout(timer);
       const epoch = sessionEpoch;
-      timer = setTimeout(() => { if (epoch === sessionEpoch) fn(...args); }, ms);
+      timer = setTimeout(() => { if (isCurrent(epoch)) fn(...args); }, ms);
     };
   }
 
@@ -209,7 +236,8 @@
         row.dataset.rowKey = rowKey;
         row.dataset.rowSignature = signature;
       }
-      row.__item = item;
+      if (spec.bind) spec.bind(row, item);
+      else row.__item = item;
       if (spec.sync) spec.sync(row, item, index);
       ordered.push(row);
     });
@@ -271,7 +299,8 @@
   }
 
   function focusControl(id) {
-    requestAnimationFrame(() => $(id)?.focus({ preventScroll: true }));
+    const epoch = sessionEpoch;
+    requestAnimationFrame(() => { if (isCurrent(epoch)) $(id)?.focus({ preventScroll: true }); });
   }
 
   function renderAuthAvailability() {
@@ -372,6 +401,9 @@
     const s = source.student;
     return {
       adminSessionId,
+      recentRoleFilter: source.recentRoleFilter,
+      recentEnvFilter: source.recentEnvFilter,
+      recentExpanded: source.recentExpanded,
       mode: source.mode === 'student' ? 'student' : 'teacher',
       teacher: {
         activeStep: boundedStep(t.activeStep, 3),
@@ -391,6 +423,7 @@
         classIds: Array.isArray(t.classIds) ? t.classIds : [],
         classScopes: Array.isArray(t.classScopes) ? t.classScopes : [],
         scopeFilter: normalizeScopeFilter(t.scopeFilter),
+        scopeExpanded: t.scopeExpanded,
         studentNameKeyword: t.studentNameKeyword,
         studentCodeKeyword: t.studentCodeKeyword,
         studentPage: pageSnapshot(t.studentPage),
@@ -402,6 +435,7 @@
         keyword: s.keyword,
         accountPage: pageSnapshot(s.accountPage),
         selectedAccount: withoutRuntimeToken(s.selectedAccount),
+        editingRelationSelection: s.editingRelationSelection,
         relationMode: s.relationMode === 'class' ? 'class' : 'student',
         semesters: Array.isArray(s.semesters) ? s.semesters : [],
         semesterId: s.semesterId,
@@ -411,6 +445,7 @@
         matchedBy: s.matchedBy,
         selectedStudent: s.selectedStudent,
         selectedClassId: s.selectedClassId,
+        relationPending: Boolean(s.relationPending || s.relationLoading || (s.loadingSession && !s.selectedAccount?.session)),
         relationError: s.relationError,
       },
     };
@@ -418,6 +453,9 @@
 
   function restorePersistedState(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return false;
+    state.recentRoleFilter = snapshot.recentRoleFilter || '';
+    state.recentEnvFilter = snapshot.recentEnvFilter || '';
+    state.recentExpanded = Boolean(snapshot.recentExpanded);
     state.mode = snapshot.mode === 'student' ? 'student' : 'teacher';
     const t = snapshot.teacher;
     if (t && typeof t === 'object') {
@@ -439,10 +477,12 @@
       state.teacher.classScopes = Array.isArray(t.classScopes) ? t.classScopes : [];
       // 只恢复筛选形状；与教学范围对不上的选择由首次 resolveTeacherScope 收敛清空。
       state.teacher.scopeFilter = normalizeScopeFilter(t.scopeFilter);
+      state.teacher.scopeExpanded = Boolean(t.scopeExpanded);
       state.teacher.studentNameKeyword = typeof t.studentNameKeyword === 'string' ? t.studentNameKeyword : '';
       state.teacher.studentCodeKeyword = typeof t.studentCodeKeyword === 'string' ? t.studentCodeKeyword : '';
       state.teacher.studentPage = pageSnapshot(t.studentPage);
       state.teacher.studentQueryPending = Boolean(t.studentQueryPending);
+      validateTeacherSelection();
       state.teacher.activeStep = Number.isInteger(t.activeStep)
         ? boundedStep(t.activeStep, getTeacherReachableStep(state.teacher))
         : getTeacherReachableStep(state.teacher);
@@ -453,6 +493,7 @@
       state.student.keyword = typeof s.keyword === 'string' ? s.keyword : '';
       state.student.accountPage = pageSnapshot(s.accountPage);
       state.student.selectedAccount = withoutRuntimeToken(s.selectedAccount);
+      state.student.editingRelationSelection = Boolean(s.editingRelationSelection);
       state.student.relationMode = s.relationMode === 'class' ? 'class' : 'student';
       state.student.semesters = Array.isArray(s.semesters) ? s.semesters : [];
       state.student.semesterId = typeof s.semesterId === 'string' ? s.semesterId : '';
@@ -462,6 +503,7 @@
       state.student.matchedBy = typeof s.matchedBy === 'string' ? s.matchedBy : '';
       state.student.selectedStudent = s.selectedStudent && typeof s.selectedStudent === 'object' ? s.selectedStudent : null;
       state.student.selectedClassId = String(s.selectedClassId || '');
+      state.student.relationPending = Boolean(s.relationPending);
       state.student.relationError = typeof s.relationError === 'string' ? s.relationError : '';
       state.student.regularAccountsByTenant = s.regularAccountsByTenant && typeof s.regularAccountsByTenant === 'object'
         ? s.regularAccountsByTenant : {};
@@ -474,57 +516,114 @@
     return true;
   }
 
-  async function flushPersistedState() {
-    clearTimeout(persistenceTimer);
-    persistenceTimer = 0;
-    if (!persistenceReady || !ns.quickLoginStateStorage) return;
-    const snapshot = createPersistedState();
+  function queryChanges(snapshot) {
     const signature = JSON.stringify(snapshot);
     if (signature === lastPersistedSignature) return;
-    lastPersistedSignature = signature;
-    try {
-      await ns.quickLoginStateStorage.save(snapshot);
-    } catch (error) {
-      lastPersistedSignature = '';
-      console.warn('[一键登录] 查询状态保存失败:', error?.message || error);
+    const previous = JSON.parse(lastPersistedSignature || '{}');
+    return Object.keys(snapshot).filter(key => JSON.stringify(snapshot[key]) !== JSON.stringify(previous[key]));
+  }
+
+  async function flushPersistedState({ reload = false } = {}) {
+    scheduledEpoch = undefined;
+    const storage = ns.quickLoginStateStorage;
+    if (!persistenceReady || !storage) return saveQueue;
+    const epoch = sessionEpoch;
+    const snapshot = createPersistedState();
+    const signature = JSON.stringify(snapshot);
+    const updates = { ...dirtyPreferences };
+    const siteEdit = pendingSiteEdit;
+    // 上一次仍在写入时，用户可能已改回初始值。此时也要排队写入最后一次输入。
+    const changedFields = [...new Set([...pendingFields, ...(queryChanges(snapshot) || [])])];
+    if (!changedFields.length && !Object.keys(updates).length && !siteEdit) return saveQueue;
+    // 切换、重载和普通保存可以同时观察同一笔写入，包括它的失败结果。
+    const identity = JSON.stringify([updates, siteEdit, editTimes]);
+    if (pendingSnapshot?.signature === signature && pendingSnapshot.identity === identity) {
+      if (reload) pendingSnapshot.silent = true;
+      return pendingSnapshot.saving;
     }
+    pendingFields = changedFields;
+    writerId ||= crypto.randomUUID();
+    const saving = storage.save(changedFields.length ? snapshot : null, {
+      ...context(), changedFields, editTimes: { ...editTimes }, preferences: updates, siteEdit,
+      baseVersions, writerId, writeNumber: ++writeNumber,
+    }).then(result => {
+      if (!isCurrent(epoch)) return;
+      if (result === null) throw new Error('查询上下文已更新，请重试');
+      for (const [key, value] of Object.entries(updates)) {
+        if (dirtyPreferences[key] === value) delete dirtyPreferences[key];
+      }
+      if (siteEdit === pendingSiteEdit) pendingSiteEdit = null;
+      lastPersistedSignature = signature;
+    }).finally(() => {
+      if (pendingFields === changedFields) {
+        pendingFields = [];
+        pendingSnapshot = null;
+      }
+    });
+    pendingSnapshot = { identity, signature, saving, silent: reload };
+    saveQueue = saving.catch(() => {});
+    return saving;
+  }
+
+  function saveInBackground() {
+    const epoch = sessionEpoch;
+    const saving = flushPersistedState();
+    const request = pendingSnapshot;
+    const version = writeNumber;
+    saving.catch((error) => {
+      if (!request?.silent && version === writeNumber && isCurrent(epoch)) setStatus('查询或登录设置保存失败，请重试。' + error.message, 'err');
+    });
   }
 
   function persistStateSoon() {
     if (!persistenceReady || !ns.quickLoginStateStorage) return;
-    clearTimeout(persistenceTimer);
-    persistenceTimer = setTimeout(flushPersistedState, 250);
+    // 同一次渲染只提交一次。浏览器绘制结果前就排入所有窗口共用的环境锁。
+    const epoch = sessionEpoch;
+    if (scheduledEpoch === epoch) return;
+    scheduledEpoch = epoch;
+    queueMicrotask(() => {
+      if (scheduledEpoch === epoch && isCurrent(epoch)) saveInBackground();
+    });
   }
 
-  async function loadPersistedState() {
+  async function loadPersistedState(restoreQuery) {
     const epoch = sessionEpoch;
-    if (!ns.quickLoginStateStorage) {
-      persistenceReady = true;
-      return false;
+    const storage = ns.quickLoginStateStorage;
+    const [snapshot, saved, key] = await Promise.all([
+      restoreQuery && storage?.load({ ...context(), editTimes, baseVersions }), storage?.loadPreferences?.(context()),
+      storage?.preferenceKey?.(context()),
+    ]);
+    if (!isCurrent(epoch)) return;
+    activePreferenceKey = key;
+    preferences = saved || {};
+    restorePersistedState(snapshot);
+    // 查询里记录了最后一次选择。缺少目标的旧快照才需要借用摘要偏好。
+    for (const [user, role, scene] of [[state.teacher.selectedUser, 'teacher', 'teacherUserSummary'],
+      [state.student.selectedAccount, 'student', 'studentAccountSummary']]) {
+      if (!user) continue;
+      const identity = [String(user.tenantId), String(user.loginId || user.id), role];
+      const preferred = preferences[JSON.stringify([...identity, scene, ''])];
+      user.env = normalizeEnv(['online', 'local', 'dev'].includes(user.env) ? user.env : preferred?.env);
+      const port = preferences[JSON.stringify(identity)] || preferred?.localPort;
+      if (port) user.localPort = normalizePort(port);
     }
-    try {
-      const snapshot = await ns.quickLoginStateStorage.load();
-      const restored = epoch === sessionEpoch && restorePersistedState(snapshot);
-      persistenceReady = true;
-      return restored;
-    } catch (error) {
-      persistenceReady = true;
-      console.warn('[一键登录] 查询状态恢复失败:', error?.message || error);
-      return false;
-    }
+    lastPersistedSignature = JSON.stringify(createPersistedState());
+    persistenceReady = true;
   }
 
   function restoreFormValues() {
     const t = state.teacher;
     const s = state.student;
     const values = {
-      tenantSearch: t.selectedTenant?.tenantName || t.tenantKeyword,
+      tenantSearch: t.tenantKeyword,
       userSearch: t.userKeyword,
       teacherNameSearch: t.teacherNameKeyword,
       teacherAccountSearch: t.teacherAccountKeyword,
       studentNameSearch: t.studentNameKeyword,
       studentCodeSearch: t.studentCodeKeyword,
       accountSearch: s.keyword,
+      quickHistoryRoleFilter: state.recentRoleFilter,
+      quickHistoryEnvFilter: state.recentEnvFilter,
     };
     Object.entries(values).forEach(([id, value]) => {
       const input = $(id);
@@ -546,13 +645,14 @@
     const tasks = [];
     const t = state.teacher;
     if (t.selectedUser && !t.selectedUser.aiToken && t.selectedUser.id && t.selectedUser.tenantId) {
+      const requestId = ++t.sessionRequestId;
       t.loadingSession = true;
       tasks.push(request('RESOLVE_USER_SESSION', {
         tenantId: t.selectedUser.tenantId,
         id: t.selectedUser.id,
         industry: t.selectedUser.industry,
       }).then((result) => {
-        if (epoch !== sessionEpoch) return;
+        if (!isCurrent(epoch) || requestId !== t.sessionRequestId) return;
         t.selectedUser = Object.assign({}, t.selectedUser, {
           origin: result.origin,
           aiToken: result.aiToken,
@@ -561,19 +661,22 @@
         });
         t.sessionError = '';
       }).catch((error) => {
-        if (epoch !== sessionEpoch) return;
+        if (!isCurrent(epoch) || requestId !== t.sessionRequestId) return;
         t.sessionError = '查询结果已恢复，会话重建失败：' + error.message;
-      }).finally(() => { if (epoch === sessionEpoch) t.loadingSession = false; }));
+      }).finally(() => { if (isCurrent(epoch) && requestId === t.sessionRequestId) t.loadingSession = false; }));
     }
     const s = state.student;
-    if (s.selectedAccount?.session && !s.selectedAccount.session.aiToken && s.selectedAccount.loginId && s.selectedAccount.tenantId) {
+    if ((s.selectedAccount?.session || s.relationPending) && !s.selectedAccount?.session?.aiToken &&
+        s.selectedAccount?.loginId && s.selectedAccount.tenantId) {
+      const requestId = ++s.sessionRequestId;
       s.loadingSession = true;
       tasks.push(request('RESOLVE_USER_SESSION', {
         tenantId: s.selectedAccount.tenantId,
         id: s.selectedAccount.loginId,
         industry: s.selectedAccount.industry,
       }).then((result) => {
-        if (epoch !== sessionEpoch) return;
+        if (!isCurrent(epoch) || requestId !== s.sessionRequestId) return;
+        if (s.relationPending) s.activeStep = 1;
         s.selectedAccount = Object.assign({}, s.selectedAccount, {
           session: Object.assign({}, s.selectedAccount.session, {
             origin: result.origin,
@@ -581,12 +684,12 @@
           }),
         });
       }).catch((error) => {
-        if (epoch !== sessionEpoch) return;
+        if (!isCurrent(epoch) || requestId !== s.sessionRequestId) return;
         s.relationError = '查询结果已恢复，会话重建失败：' + error.message;
-      }).finally(() => { if (epoch === sessionEpoch) s.loadingSession = false; }));
+      }).finally(() => { if (isCurrent(epoch) && requestId === s.sessionRequestId) s.loadingSession = false; }));
     }
     await Promise.all(tasks);
-    persistStateSoon();
+    if (isCurrent(epoch)) persistStateSoon();
   }
 
   function normalizeEnv(env) {
@@ -654,6 +757,7 @@
       : null;
     s.selectedStudent = null;
     s.matchedStudents = [];
+    s.matchedBy = '';
     s.selectedClassId = '';
     s.semesters = [];
     s.semesterId = '';
@@ -667,23 +771,36 @@
     s.accountError = '';
     s.loadingSession = false;
     s.relationLoading = false;
+    s.relationPending = false;
     s.resolvingTeachers = false;
     s.relationError = '';
     s.editingRelationSelection = false;
   }
 
+  function cancelStudentApply() {
+    if (!pendingStudentApply) return;
+    state.student.accountRequestId++;
+    pendingStudentApply.finish();
+    setActionStatus('');
+  }
+
   function switchMode(mode) {
+    if (mode !== 'student') cancelStudentApply();
     if (state.loadingLogin) {
       setStatus('正在获取登录链接，请稍候再切换查询模式', '');
       return;
     }
     const next = mode === 'student' ? 'student' : 'teacher';
     if (next === state.mode) return;
+    const epoch = sessionEpoch;
     const update = () => {
+      if (!isCurrent(epoch)) return;
       state.mode = next;
       // 两种查询模式各自维护独立状态，切换时保留已选账号、分页和关联结果。
       updateModeUI();
-      if (next === 'teacher') resumeTeacherStudentQuery().catch((error) => setStatus(error.message, 'err'));
+      resumePendingQuery().catch((error) => {
+        if (isCurrent(epoch)) setStatus(error.message, 'err');
+      });
     };
     if (ns.ui?.transitionView) ns.ui.transitionView(update, 'quick');
     else update();
@@ -721,9 +838,14 @@
     const requestedStep = Number(index);
     if (!Number.isInteger(requestedStep) || requestedStep < 0 || requestedStep > maxStep) return;
     targetState.activeStep = requestedStep;
+    const epoch = sessionEpoch;
     const update = () => {
+      if (!isCurrent(epoch)) return;
       if (studentMode) renderStudentShell();
-      else renderTeacherShell();
+      else {
+        if (requestedStep === 0) restoreTenantSearch();
+        renderTeacherShell();
+      }
     };
     if (ns.ui?.transitionView) ns.ui.transitionView(update, 'quick');
     else update();
@@ -796,8 +918,9 @@
 
   async function hasAdminToken() {
     const epoch = sessionEpoch;
-    const tokenState = await ns.token.getToken();
-    if (epoch !== sessionEpoch) return false;
+    if (!isCurrent(epoch)) return false;
+    const tokenState = await ns.token.getToken(activeScope);
+    if (!isCurrent(epoch)) return false;
     state.adminTokenAvailable = Boolean(tokenState && tokenState.token);
     renderAuthAvailability();
     return state.adminTokenAvailable;
@@ -805,8 +928,13 @@
 
   async function request(type, payload) {
     const epoch = sessionEpoch;
-    const response = await messages.sendToBackground({ type, payload, adminSessionId });
-    if (epoch !== sessionEpoch) throw new Error('后台账号已切换，已忽略原账号的查询结果');
+    const owner = context();
+    if (!isCurrent(epoch)) throw new Error('后台环境已切换，请重新查询');
+    if (activeScope) payload = { ...payload, ...owner };
+    const response = await messages.sendToBackground({ type, payload, ...owner });
+    if (!isCurrent(epoch)) throw new Error('后台环境或账号已切换，请重新查询');
+    if (activeScope) await ns.quickLoginStateStorage.assertContext(owner);
+    if (!isCurrent(epoch)) throw new Error('后台环境或账号已切换，请重新查询');
     if (!response || !response.ok) throw new Error(response?.error || '请求失败');
     return response.res ?? response;
   }
@@ -861,17 +989,28 @@
 
   function cardOptions(options) {
     const meta = withKnownContact(options.meta || {});
+    const role = meta.role || 'teacher';
+    const identity = [String(meta.tenantId || ''), String(meta.id || ''), role];
+    const portKey = JSON.stringify(identity);
+    const preferenceKey = JSON.stringify([...identity, options.scene, options.recordEnv || '']);
+    const preferred = preferences[preferenceKey];
+    // 摘要跟随本次选择。列表与最近记录各自保留目标，初次使用时按用户补齐端口。
+    const selected = options.selected && meta.env;
+    const env = normalizeEnv(selected || preferred?.env || meta.env);
+    const localPort = normalizePort(preferences[portKey] || preferred?.localPort || meta.localPort);
     const pending = pendingLoginAction;
     const phone = tenant.resolveUserPhone({ phone: options.phone }, meta);
-    return Object.assign({ busy: state.loadingLogin, adminTokenAvailable: state.adminTokenAvailable }, options, {
-      pendingAction: pending && pending.id === meta.id && pending.tenantId === meta.tenantId && pending.role === (meta.role || 'teacher') ? pending.action : '',
+    const busy = state.loadingLogin || Boolean(pendingStudentApply && options.scene === 'recent');
+    return Object.assign({ busy, adminTokenAvailable: state.adminTokenAvailable }, options, {
+      preferenceKey, portKey,
+      pendingAction: pending && pending.env === env && pending.id === meta.id && pending.tenantId === meta.tenantId && pending.role === (meta.role || 'teacher') ? pending.action : '',
       phone,
       meta: {
         id: meta.id, tenantId: meta.tenantId, tenantName: meta.tenantName,
         domain: meta.domain, industry: meta.industry, userName: meta.userName,
         account: meta.account || '', phone,
         roleName: meta.roleName || options.roleLabel || '',
-        role: meta.role || 'teacher', env: normalizeEnv(meta.env), localPort: normalizePort(meta.localPort),
+        role, env, localPort,
       },
     });
   }
@@ -881,11 +1020,13 @@
     const id = String(meta.loginId || meta.id || '');
     const t = state.teacher;
     const s = state.student;
-    const candidates = [t.selectedUser, s.selectedAccount, ...s.accountPage.records,
+    const pool = meta.role === 'student' ? [s.selectedAccount, ...s.accountPage.records] : [t.selectedUser,
       ...(s.regularAccountsByTenant[tenantId] || []),
-      ...(String(t.selectedTenant?.tenantId || '') === tenantId
-        ? t.userPage.records.map((record) => ({ ...record, tenantId })) : []),
-    ].filter((record) => record && id && tenantId && String(record.loginId || record.id || '') === id && String(record.tenantId || '') === tenantId);
+      ...t.userPage.records.filter(record => String(record.id) === id)
+        .map(record => tenant.tenantUser(record, t.selectedTenant)),
+    ];
+    const candidates = pool.filter((record) => record && id && tenantId &&
+      String(record.loginId || record.id || '') === id && String(record.tenantId || '') === tenantId);
     return { ...meta, account: tenant.pickFirstString(meta.account, ...candidates.map((record) => record.account)), phone: tenant.resolveUserPhone(meta, ...candidates) };
   }
 
@@ -893,7 +1034,7 @@
     const known = withKnownContact(meta);
     if (known.phone || !(known.loginId || known.id) || !known.tenantId) return known;
     const id = String(known.loginId || known.id);
-    const key = [sessionEpoch, known.tenantId, id, known.role || 'teacher'].join('|');
+    const key = JSON.stringify([sessionEpoch, known.tenantId, id, known.role || 'teacher']);
     if (!contactRequests.has(key) && state.adminTokenAvailable !== true) return known;
     if (!contactRequests.has(key)) {
       contactRequests.set(key, (async () => {
@@ -903,8 +1044,9 @@
             ? await request('FETCH_ACCOUNT_USERS', { current, size: 100, username: known.userName || known.username || '', tenantName: known.tenantName || '', accountType: 1 })
             : await request('FETCH_USERS', { current, size: 100, tenantId: known.tenantId, keyword: known.userName || known.username || known.account || '' });
           const page = pageFrom(response);
-          const match = page.records.find((record) => String(record.id || '') === id &&
-            ((!record.tenantId && known.role !== 'student') || String(record.tenantId || '') === String(known.tenantId)));
+          const match = page.records.map(record => known.role === 'student'
+            ? tenant.normalizeAccount(record) : tenant.tenantUser(record, known))
+            .find(record => record.id === id && record.tenantId === String(known.tenantId));
           if (match) return { phone: tenant.resolveUserPhone(match), account: tenant.pickFirstString(match.account) };
           const payload = response?.data ?? response?.result ?? response;
           const pageSize = Number(payload?.size) || 100;
@@ -923,7 +1065,7 @@
       const selected = state[mode][field];
       if (!selected) return;
       const contact = await completeUserContact({ ...selected, role: mode });
-      if (epoch === sessionEpoch && state[mode][field] === selected) Object.assign(selected, { phone: contact.phone, account: contact.account });
+      if (isCurrent(epoch) && state[mode][field] === selected) Object.assign(selected, { phone: contact.phone, account: contact.account });
     }));
   }
 
@@ -936,7 +1078,7 @@
       delete container.dataset.cardSignature;
       return;
     }
-    userCard.render(container, cardOptions(Object.assign({ selected: true }, options)));
+    userCard.render(container, cardOptions(Object.assign({ selected: true, scene: id }, options)));
   }
 
   function extractTokenQuery(url) {
@@ -1003,14 +1145,28 @@
     } catch (_) {
       throw new Error('AI评价系统链接无效');
     }
-    if (!['http:', 'https:'].includes(target.protocol)) throw new Error('AI评价系统链接必须是 HTTP(S) 地址');
+    if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new Error('AI评价系统链接必须是 HTTP(S) 地址');
     target.searchParams.set('token', token);
     return buildDirectUrl(target.toString(), localPort);
   }
 
-  async function copyToClipboard(value) {
+  async function copyToClipboard(value, verify) {
     if (globalThis.navigator?.clipboard?.writeText) {
       try { await navigator.clipboard.writeText(value); return true; } catch (_) {}
+    }
+    if (verify) {
+      // 异步写入失败后再次核对原行，登录信息只交给本次复制事件。
+      await verify();
+      let written = false;
+      const copy = event => {
+        if (!event.clipboardData) return;
+        event.preventDefault();
+        event.clipboardData.setData('text/plain', value);
+        written = true;
+      };
+      document.addEventListener('copy', copy, { once: true, capture: true });
+      try { return document.execCommand('copy') && written; } catch (_) { return false; }
+      finally { document.removeEventListener('copy', copy, true); }
     }
     const previous = document.activeElement;
     const field = document.createElement('textarea');
@@ -1040,7 +1196,7 @@
 
   function normalizeAppSiteUrl(value) {
     const input = String(value || '').trim();
-    if (!input) return '';
+    if (!input || /[\\\s]/.test(input) || /^https?:(?!\/\/[^/])/i.test(input) || /:$/.test(input)) return '';
     const explicitScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(input);
     if (explicitScheme && !/^https?:\/\//i.test(input)) return '';
     try {
@@ -1048,6 +1204,7 @@
       if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password) {
         return '';
       }
+      if (/^(?:https?)$|^\.|\.$|\.\./i.test(parsed.hostname)) return '';
       return parsed.origin;
     } catch (_) {
       return '';
@@ -1083,8 +1240,9 @@
     const input = $('studentAppSiteUrl');
     const summary = $('studentAppSiteSummary');
     if (!input || !summary) return;
-    summary.textContent = normalizeAppSiteUrl(input.value) || '请设置';
-    summary.title = input.value.trim();
+    const url = normalizeAppSiteUrl(input.value);
+    summary.textContent = url ? (siteDraft ? '待确认 · ' : '') + url : '请设置';
+    summary.title = normalizeAppSiteUrl(input.value);
   }
 
   function validateStudentAppSiteInput(notify = false) {
@@ -1108,45 +1266,120 @@
   }
 
   async function loadStudentAppSiteUrl() {
+    const epoch = sessionEpoch;
     const input = $('studentAppSiteUrl');
     if (!input) return;
+    const initialValue = input.value;
+    const initialAt = siteAt;
     try {
-      const response = await messages.sendToBackground({ type: 'APP_GET_CREDENTIALS' });
-      const siteUrl = response?.ok ? normalizeAppSiteUrl(response.siteUrl) : '';
+      const response = await request('APP_GET_CREDENTIALS', { source: 'relations' });
+      if (!isCurrent(epoch)) return;
+      const siteUrl = normalizeAppSiteUrl(response.siteUrl);
+      if (siteAt !== initialAt || siteAt > 0 || pendingSiteEdit || input.value !== initialValue) return;
       if (siteUrl) input.value = siteUrl;
-    } catch (_) {}
+      siteAt = response.siteAt || 0;
+      siteDraft = Boolean(response.siteDraft);
+    } catch (error) {
+      if (!isCurrent(epoch)) return;
+      setActionStatus('学生 APP 站点读取失败。' + error.message, 'error');
+    }
     input.setAttribute('aria-invalid', String(!normalizeAppSiteUrl(input.value)));
     renderStudentAppSiteSummary();
-    if (!normalizeAppSiteUrl(input.value) && $('studentAppSiteSettings')) $('studentAppSiteSettings').open = true;
+    if ((siteDraft || !normalizeAppSiteUrl(input.value)) && $('studentAppSiteSettings')) $('studentAppSiteSettings').open = true;
   }
 
-  async function performStudentAppLogin(student, button, row) {
+  // 行的归属在渲染时确定。凭证仅留在内存中，旧按钮无法借用点击时的新会话。
+  const studentRows = new WeakMap();
+
+  function bindStudentRow(row, student) {
+    const t = state.teacher;
+    if (studentRows.get(row)?.student === student) return;
     const epoch = sessionEpoch;
-    if (state.loadingLogin || !button) return;
-    let payload;
+    const owner = context();
+    const tenantId = String(t.selectedTenant?.tenantId || '');
+    const teacherId = t.selectedTeacher?.id;
+    const userId = t.selectedUser?.id;
+    const requestId = t.studentRequestId;
+    const valid = () => isCurrent(epoch) && owner.adminSessionId === adminSessionId &&
+      owner.cacheRevision === cacheRevision && state.mode === 'teacher' && t.activeStep === 3 &&
+      tenantId && tenantId === String(t.selectedTenant?.tenantId) && tenantId === String(t.selectedUser?.tenantId) &&
+      t.selectedUser?.id === userId && t.selectedTeacher?.id === teacherId &&
+      t.studentRequestId === requestId && !t.loadingStudents && t.studentPage.records.includes(student) &&
+      row.isConnected && row.parentElement === $('studentList') && row.getClientRects().length > 0;
+    studentRows.set(row, { owner, student, valid });
+  }
+
+  async function verifyStudent(action) {
+    if (!action.valid()) throw new Error('学生列表已更新，请重新选择学生');
+    if (action.owner.scope) await ns.quickLoginStateStorage.assertContext(action.owner);
+    if (!action.valid()) throw new Error('学生列表已更新，请重新选择学生');
+  }
+
+  async function studentCredentials(action) {
+    await verifyStudent(action);
+    const { student } = action;
+    const t = state.teacher;
+    const tenantId = String(t.selectedTenant.tenantId);
+    const account = student.account || student.code;
+    const retry = '无法核实学生登录信息，请刷新学生列表后重试';
+    if (!account || (student.tenantId && student.tenantId !== tenantId) ||
+        (t.selectedTeacher?.tenantId && String(t.selectedTeacher.tenantId) !== tenantId)) throw new Error(retry);
+    // normalizeStudent 总会生成 password，即使接口没有设置初始密码。快照则会删除整个字段。
+    if (Object.hasOwn(student, 'password')) return student;
+    if (!student.id) throw new Error(retry);
+    if (activationPromise) await activationPromise;
+    await verifyStudent(action);
+    const user = t.selectedUser;
+    if (!user.aiToken || !user.origin) throw new Error('请重新选择教师，再刷新学生列表后重试');
+    let page;
     try {
-      payload = buildStudentAppLoginPayload(
-        student,
-        state.teacher.selectedTenant,
-        $('studentAppSiteUrl')?.value || '',
-      );
+      page = pageFrom(await request('FETCH_STUDENTS', {
+        origin: user.origin, aiToken: user.aiToken, current: 1, size: 100,
+        account: student.account, code: student.account ? '' : student.code, clazzId: student.classId,
+      }));
+    } catch (_) {
+      throw new Error(retry);
+    }
+    await verifyStudent(action);
+    const matches = page.records.map(tenant.normalizeStudent).filter(item =>
+      item.id === student.id && (item.account || item.code) === account &&
+      (!item.tenantId || item.tenantId === tenantId) && (!student.classId || item.classId === student.classId));
+    if (matches.length !== 1) throw new Error(retry);
+    return matches[0];
+  }
+
+  async function copyStudent(action) {
+    try {
+      const student = await studentCredentials(action);
+      await verifyStudent(action);
+      const credentials = buildStudentCredentialsText(student, state.teacher.selectedTenant.tenantName);
+      const copied = await copyToClipboard(credentials, () => verifyStudent(action));
+      await verifyStudent(action);
+      if (!copied) throw new Error('复制失败，请检查浏览器剪贴板权限');
+      setActionStatus('已复制学生登录信息', 'success');
+      setStatus('已复制学生登录信息', 'ok');
     } catch (error) {
-      validateStudentAppSiteInput(false);
+      if (!action.valid()) return;
       setActionStatus(error.message, 'error');
       setStatus(error.message, 'err');
-      if (/站点地址/.test(error.message)) {
-        if ($('studentAppSiteSettings')) $('studentAppSiteSettings').open = true;
-        focusControl('studentAppSiteUrl');
-      }
+    }
+  }
+
+  async function performStudentAppLogin(action, button, row) {
+    const epoch = sessionEpoch;
+    try { await verifyStudent(action); } catch (_) { return; }
+    if (state.loadingLogin || button.disabled) return;
+    const input = $('studentAppSiteUrl');
+    const siteUrl = validateStudentAppSiteInput(true);
+    if (!siteUrl || siteDraft) {
+      if (siteUrl) setStatus('请核对 APP 站点，点击“确认地址”后重试', 'err');
+      if ($('studentAppSiteSettings')) $('studentAppSiteSettings').open = true;
+      focusControl('studentAppSiteUrl');
       return;
     }
-
-    const input = $('studentAppSiteUrl');
-    if (input) {
-      input.value = payload.siteUrl;
-      input.setAttribute('aria-invalid', 'false');
-      renderStudentAppSiteSummary();
-    }
+    const at = siteAt;
+    const valid = action.valid;
+    action.valid = () => valid() && at === siteAt && !siteDraft && siteUrl === normalizeAppSiteUrl(input.value);
     const originalHtml = button.innerHTML;
     const originalAriaLabel = button.getAttribute('aria-label');
     state.loadingLogin = true;
@@ -1158,18 +1391,26 @@
     row?.setAttribute('aria-busy', 'true');
     setActionStatus('');
     try {
-      const response = await messages.sendToBackground({ type: 'APP_LOGIN', payload });
-      if (!response?.ok) throw new Error(response?.error || '登录失败');
-      if (epoch !== sessionEpoch) return;
+      if (pendingSiteEdit) await flushPersistedState();
+      const student = await studentCredentials(action);
+      await verifyStudent(action);
+      const payload = buildStudentAppLoginPayload(student, state.teacher.selectedTenant, siteUrl);
+      if (activeScope) {
+        studentAction = { id: crypto.randomUUID(), valid: action.valid };
+        Object.assign(payload, { actionId: studentAction.id, siteAt: at, studentId: student.id });
+      }
+      await request('APP_LOGIN', { ...payload, source: 'relations' });
+      if (!action.valid()) return;
       setActionStatus('已登录学生 APP', 'success');
       setStatus('已登录学生 APP', 'ok');
     } catch (error) {
-      if (epoch !== sessionEpoch) return;
+      if (!action.valid()) return;
       const message = formatAppLoginError(error);
       setActionStatus(message, 'error');
       setStatus(message, 'err');
     } finally {
-      if (epoch !== sessionEpoch) return;
+      if (!isCurrent(epoch)) return;
+      studentAction = null;
       state.loadingLogin = false;
       row?.removeAttribute('aria-busy');
       button.disabled = false;
@@ -1183,7 +1424,7 @@
 
   // ── 教师查学生 ──
 
-  async function loadTenants(reset = true) {
+  async function loadTenants(reset = true, current = reset ? 1 : state.teacher.tenantPage.current) {
     if (state.mode !== 'teacher') return;
     const t = state.teacher;
     const keyword = t.tenantKeyword.trim();
@@ -1207,10 +1448,12 @@
     renderTeacherShell();
     try {
       if (!(await hasAdminToken())) throw new Error('请先在「后台账号」获取后台 Token');
-      const response = await request('FETCH_TENANTS', { current: t.tenantPage.current, size: t.tenantPage.size, keyword });
+      if (requestId !== t.tenantRequestId) return;
+      const response = await request('FETCH_TENANTS', { current, size: t.tenantPage.size, keyword });
       if (requestId !== t.tenantRequestId) return;
       setInlineStatus('tenantSearchStatus', '');
       const page = pageFrom(response);
+      t.tenantPage.current = current;
       t.tenantPage.total = page.total || 0;
       renderTenantList(page.records || []);
     } catch (error) {
@@ -1227,6 +1470,14 @@
     }
   }
 
+  // 摘要展示已选学校，展开时继续用原搜索词和对应页的结果。
+  function restoreTenantSearch() {
+    const t = state.teacher;
+    if (t.loadingTenants || (!t.tenantKeyword && !t.tenantRecords.length)) return;
+    $('tenantSearch').value = t.tenantKeyword;
+    renderTenantList(t.tenantRecords);
+  }
+
   function renderTenantList(records) {
     records = Array.isArray(records) ? records : [];
     state.teacher.tenantRecords = records;
@@ -1235,8 +1486,7 @@
     const empty = $('tenantEmpty');
     if (!list || !empty) return;
     buildPagerUI($('tenantPager'), state.teacher.tenantPage, (current) => {
-      state.teacher.tenantPage.current = current;
-      loadTenants(false);
+      loadTenants(false, current);
     });
     if (!records.length) {
       list.innerHTML = '';
@@ -1281,11 +1531,11 @@
     t.userPage = resetPage();
     resetTeacherDepartments();
     clearTeacherSession();
-    $('tenantSearch').value = item.tenantName || '';
-    $('tenantList').classList.add('hidden');
-    $('userSearch').value = '';
-    $('teacherNameSearch').value = '';
-    $('teacherAccountSearch').value = '';
+    t.teacherNameKeyword = '';
+    t.teacherAccountKeyword = '';
+    t.studentNameKeyword = '';
+    t.studentCodeKeyword = '';
+    restoreFormValues();
     renderTeacherShell();
     focusControl('userSearch');
     await Promise.all([loadTeacherDepartments(), loadTeacherUsers(true)]);
@@ -1401,6 +1651,7 @@
       const page = pageFrom(response);
       t.userPage.total = page.total || 0;
       t.userPage.records = page.records || [];
+      validateTeacherSelection();
       setInlineStatus('teacherSessionStatus', '');
       renderTeacherUsers();
     } catch (error) {
@@ -1427,7 +1678,7 @@
     const list = getEl('userList');
     list?.classList.add('quick-user-card-list');
     const empty = getEl('userEmpty');
-    const normalized = (t.userPage.records || []).map(tenant.normalizeUser);
+    const normalized = (t.userPage.records || []).map(record => tenant.tenantUser(record, t.selectedTenant));
     if (!list || !empty) return;
     if (!t.selectedTenant) {
       list.innerHTML = '';
@@ -1453,15 +1704,17 @@
     const doc = d.document || document;
     reconcileList(list, normalized, {
       document: doc,
-      key: (user) => user.id,
+      key: (user) => JSON.stringify([user.tenantId, user.id]),
       // 选中态不入签名：换选中项时所有行原样复用，只走下面的 sync 改 class。
       signature: (user) => [
         user.id, user.userName, user.account, user.phone, user.userId, user.roleName,
-        t.selectedTenant.tenantId, t.selectedTenant.tenantName, t.selectedTenant.domain, t.selectedTenant.industry,
+        user.tenantId, user.tenantName, user.domain, user.industry, t.selectedTenant.tenantId,
         t.loadingSession, state.adminTokenAvailable,
       ],
       create: (user) => {
         const row = userCard.create(cardOptions({
+          scene: 'teacherList',
+          details: user.tenantId !== t.selectedTenant.tenantId ? user.tenantName || '租户 ' + user.tenantId : '',
           className: 'quick-tenant-user-row',
           name: user.userName,
           account: user.account || user.userId,
@@ -1471,13 +1724,7 @@
           selectionDisabled: t.loadingSession,
           disabled: t.loadingSession,
           meta: {
-            id: user.id,
-            tenantId: t.selectedTenant.tenantId,
-            tenantName: t.selectedTenant.tenantName,
-            domain: t.selectedTenant.domain,
-            industry: t.selectedTenant.industry,
-            userName: user.userName,
-            account: user.account, phone: user.phone, roleName: user.roleName,
+            ...user,
             role: 'teacher',
             env: 'online',
             localPort: DEFAULT_DEV_PORT,
@@ -1489,7 +1736,7 @@
         return row;
       },
       sync: (row, user) => {
-        const selected = t.selectedUser?.id === user.id;
+        const selected = sameTeacherUser(t, user);
         userCard.setSelected(row, selected);
       },
     });
@@ -1504,10 +1751,36 @@
     }
   }
 
+  // 分页时已选账号可能不在当前页。只在有明确冲突时撤下旧摘要和下游查询。
+  function validateTeacherSelection() {
+    const t = state.teacher;
+    const owner = t.selectedTenant?.tenantId;
+    const user = t.selectedUser;
+    if (!owner || !user) return;
+    const rows = t.userPage.records.filter(item => String(item.id) === String(user.id));
+    if ((user.tenantId && user.tenantId !== owner) || (t.selectedTeacher?.tenantId && t.selectedTeacher.tenantId !== owner) ||
+        (rows.length && !rows.some(item => tenant.tenantUser(item, t.selectedTenant).tenantId === owner))) {
+      clearTeacherSession();
+      t.sessionError = '账号租户已变化，请重新查询';
+    } else user.tenantId = owner;
+  }
+
+  function sameTeacherUser(t, user) {
+    return t.selectedUser?.id === user.id && (t.selectedUser.tenantId || t.selectedTenant.tenantId) === user.tenantId;
+  }
+
   async function selectTeacherUser(user, row) {
     const t = state.teacher;
-    if (t.loadingSession || !t.selectedTenant || !user.id) return false;
-    if (t.selectedUser?.id === user.id) {
+    if (t.loadingSession || !t.selectedTenant || !user.id || !userCard.validateTarget(row)) return false;
+    if (row?.__item && row.isConnected === false) return false;
+    user = tenant.tenantUser(user, t.selectedTenant);
+    if (!user.tenantId || user.tenantId !== t.selectedTenant.tenantId) {
+      setStatus('账号属于其他租户，请选择对应租户后重新查询', 'err');
+      return false;
+    }
+    if (sameTeacherUser(t, user)) {
+      t.selectedUser.env = normalizeEnv(row.dataset.env);
+      t.selectedUser.localPort = normalizePort(row.dataset.localPort);
       navigateToStep('teacher', t.selectedTeacher ? 3 : 2);
       return true;
     }
@@ -1518,22 +1791,13 @@
     renderTeacherShell();
     try {
       const result = await request('RESOLVE_USER_SESSION', {
-        tenantId: t.selectedTenant.tenantId,
-        id: user.id,
-        industry: t.selectedTenant.industry,
+        tenantId: user.tenantId, id: user.id, industry: user.industry,
       });
       if (requestId !== t.sessionRequestId) return;
       t.selectedUser = {
-        id: user.id,
-        userId: user.userId,
-        userName: user.userName,
-        account: user.account || '',
-        phone: user.phone || '',
-        roleName: user.roleName || '',
-        tenantId: t.selectedTenant.tenantId,
-        tenantName: t.selectedTenant.tenantName,
-        domain: t.selectedTenant.domain,
-        industry: t.selectedTenant.industry,
+        id: user.id, userId: user.userId, userName: user.userName,
+        account: user.account, phone: user.phone, roleName: user.roleName,
+        tenantId: user.tenantId, tenantName: user.tenantName, domain: user.domain, industry: user.industry,
         origin: result.origin,
         aiToken: result.aiToken,
         env: normalizeEnv(row?.dataset.env),
@@ -1613,7 +1877,8 @@
       t.teacherPage.total = page.total || 0;
       t.teacherPage.records = (page.records || []).map(tenant.normalizeTeacher);
       if (previousTeacher && t.selectedTeacher?.id === previousTeacher.id) {
-        const updated = t.teacherPage.records.find((item) => item.id === previousTeacher.id);
+        const updated = t.teacherPage.records.find((item) => item.id === previousTeacher.id &&
+          (!item.tenantId || item.tenantId === t.selectedUser.tenantId));
         if (updated) t.selectedTeacher = Object.assign({}, previousTeacher, updated);
         else {
           t.selectedTeacher = null;
@@ -1671,8 +1936,8 @@
     empty.classList.add('hidden');
     list.classList.remove('hidden');
     reconcileList(list, t.teacherPage.records, {
-      key: (teacherItem) => teacherItem.id,
-      signature: (teacherItem) => [teacherItem.id, teacherItem.name, teacherItem.account, teacherItem.statusText, teacherItem.statusOn],
+      key: (teacherItem) => JSON.stringify([teacherItem.tenantId, teacherItem.id]),
+      signature: (teacherItem) => [teacherItem.tenantId, teacherItem.id, teacherItem.name, teacherItem.account, teacherItem.statusText, teacherItem.statusOn],
       create: (teacherItem) => {
         const row = document.createElement('button');
         row.type = 'button';
@@ -1689,11 +1954,12 @@
           '<span class="teacher-item-name">' + escapeHtml(teacherItem.name || '(未命名)') + '</span>' +
           status + '</span><span class="teacher-item-account">' +
           escapeHtml(teacherItem.account || '') + '</span></span>';
-        row.addEventListener('click', () => selectTeacher(row.__item));
+        row.addEventListener('click', () => row.isConnected && selectTeacher(row.__item));
         return row;
       },
       sync: (row, teacherItem) => {
-        const selected = t.selectedTeacher?.id === teacherItem.id;
+        const selected = t.selectedTeacher?.id === teacherItem.id &&
+          (!teacherItem.tenantId || teacherItem.tenantId === t.selectedUser?.tenantId);
         row.classList.toggle('selected', selected);
         row.setAttribute('aria-pressed', String(selected));
       },
@@ -1707,6 +1973,10 @@
   async function selectTeacher(teacherItem) {
     const t = state.teacher;
     if (!t.selectedUser) return;
+    if (teacherItem.tenantId && teacherItem.tenantId !== t.selectedUser.tenantId) {
+      setStatus('教师属于其他租户，请重新查询', 'err');
+      return;
+    }
     if (t.selectedTeacher?.id === teacherItem.id) {
       navigateToStep('teacher', 3);
       return;
@@ -1720,8 +1990,9 @@
     t.studentPage = resetPage();
     resetTeacherScope(t);
     renderTeacherShell();
+    const epoch = sessionEpoch;
     await loadTeacherRelations(teacherItem);
-    focusControl('studentNameSearch');
+    if (isCurrent(epoch)) focusControl('studentNameSearch');
   }
 
   async function loadTeacherRelations(teacherItem) {
@@ -1782,6 +2053,10 @@
     }
   }
 
+  function studentKey(item) {
+    return JSON.stringify([item.tenantId, item.id || [item.code, item.name, item.classId]]);
+  }
+
   // 某些 client/student/page 版本会忽略多班级筛选字段，或只返回第一页。
   // 发生这种情况时扫描分页后再按教师详情中的 classIds 过滤，避免把无关学生展示出来，
   // 也避免跨页的相关学生被漏掉。
@@ -1804,7 +2079,7 @@
       }));
       const page = pageFrom(response);
       const normalized = (page.records || []).map(tenant.normalizeStudent);
-      const pageKey = normalized.map((item) => item.id || [item.tenantId, item.code, item.name, item.classId].join('|')).join('¦');
+      const pageKey = JSON.stringify(normalized.map(studentKey));
       if (current > 1 && pageKey && seen.has(pageKey)) break;
       if (pageKey) seen.add(pageKey);
       records.push(...normalized);
@@ -1818,7 +2093,7 @@
     }
     const deduped = new Map();
     records.forEach((item) => {
-      const key = item.id || [item.tenantId, item.code, item.name, item.classId].join('|');
+      const key = studentKey(item);
       if (!deduped.has(key)) deduped.set(key, item);
     });
     return { stale: false, records: [...deduped.values()] };
@@ -1977,6 +2252,7 @@
     const t = state.teacher;
     if (!Array.isArray(t.classScopes) || !t.classScopes.length) return;
     t.scopeExpanded = !t.scopeExpanded;
+    persistStateSoon();
     renderTeacherScopeFilters();
   }
 
@@ -2013,6 +2289,7 @@
     const scopedClassIds = getTeacherStudentClassIds().map((id) => String(id));
     const classIds = new Set(scopedClassIds);
     const isRelated = (student) => {
+      if (student.tenantId && student.tenantId !== t.selectedUser.tenantId) return false;
       const raw = student.raw && typeof student.raw === 'object' ? student.raw : {};
       const values = [student.classId, raw.classId, raw.clazzId, raw.deptId, raw.schoolDeptId]
         .concat(Array.isArray(raw.classIds) ? raw.classIds : [])
@@ -2059,7 +2336,7 @@
       let scannedAll = false;
       if (needsFullScan) {
         const scanned = await fetchAllTeacherStudentPages(requestPayload, requestId, detailRequestId);
-        if (scanned.stale) return;
+        if (scanned.stale || requestId !== t.studentRequestId || detailRequestId !== t.teacherDetailRequestId) return;
         normalized = scanned.records;
         scannedAll = true;
       }
@@ -2137,9 +2414,11 @@
     empty.classList.add('hidden');
     list.classList.remove('hidden');
     reconcileList(list, t.studentPage.records, {
-      key: (student) => student.id,
+      key: studentKey,
+      bind: bindStudentRow,
       signature: (student) => [
-        student.id, student.name, student.code, student.account, student.className,
+        sessionEpoch, t.studentRequestId,
+        student.tenantId, student.id, student.name, student.code, student.account, student.className,
         student.statusText, student.statusOn, t.selectedTenant?.tenantId,
       ],
       create: (student) => {
@@ -2158,22 +2437,6 @@
           icons.login + '<span>登录 APP</span></button>' +
           '<button class="action-btn quick-action-btn student-copy-btn" type="button" title="复制学生登录信息" aria-label="复制学生登录信息">' +
           icons.copy + '</button></div>';
-        row.querySelector('.student-app-login-btn')?.addEventListener('click', (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          performStudentAppLogin(row.__item, event.currentTarget, row);
-        });
-        row.querySelector('.student-copy-btn')?.addEventListener('click', async () => {
-          const credentials = buildStudentCredentialsText(row.__item, t.selectedTenant?.tenantName);
-          const copied = await copyToClipboard(credentials);
-          if (!copied) {
-            setActionStatus('复制失败，请检查浏览器剪贴板权限', 'error');
-            setStatus('复制学生登录信息失败', 'err');
-            return;
-          }
-          setActionStatus('已复制学生登录信息', 'success');
-          setStatus('已复制学生登录信息', 'ok');
-        });
         return row;
       },
     });
@@ -2256,6 +2519,12 @@
 
   // ── 学生查教师 ──
 
+  function isStudentAccount(item) {
+    const types = [item.accountType, item.type].filter(Boolean);
+    if (types.some(value => /^(0|4|teacher|outside)$|教师|校外/i.test(value))) return false;
+    return !types.length || types.includes('1') || /学生|student/i.test(item.type);
+  }
+
   async function loadAccountUsers() {
     if (state.mode !== 'student') return;
     const s = state.student;
@@ -2276,18 +2545,14 @@
     renderStudentShell();
     try {
       if (!(await hasAdminToken())) throw new Error('请先在「后台账号」获取后台 Token');
+      if (requestId !== s.accountRequestId) return;
       const payload = { current: s.accountPage.current, size: s.accountPage.size, accountType: 1 };
       payload[s.field] = keyword;
       const response = await request('FETCH_ACCOUNT_USERS', payload);
       if (requestId !== s.accountRequestId) return;
       const page = pageFrom(response);
       s.accountPage.total = page.total || 0;
-      s.accountPage.records = (page.records || []).map(tenant.normalizeAccount).filter((item) => {
-        const typeText = String(item.type || '').toLowerCase();
-        const explicitTypes = [item.accountType, item.type].filter(Boolean);
-        if (explicitTypes.some((value) => value === '0' || value === '4')) return false;
-        return !explicitTypes.length || explicitTypes.some((value) => value === '1') || /学生|student/i.test(typeText);
-      });
+      s.accountPage.records = (page.records || []).map(tenant.normalizeAccount).filter(isStudentAccount);
       renderAccountUsers();
     } catch (error) {
       if (requestId === s.accountRequestId) {
@@ -2325,15 +2590,16 @@
     empty.classList.add('hidden');
     list.classList.remove('hidden');
     reconcileList(list, s.accountPage.records, {
-      key: (account) => account.id,
+      key: (account) => JSON.stringify([account.tenantId, account.loginId]),
       signature: (account) => [
         account.id, account.loginId, account.username, account.account, account.phone, account.tenantId,
-        account.tenantName, account.type, account.accountType, account.env, account.localPort,
+        account.tenantName, account.domain, account.industry, account.type, account.accountType, account.env, account.localPort,
         s.loadingSession, state.adminTokenAvailable,
       ],
       create: (account) => {
         const typeText = account.type === '1' || account.accountType === '1' || /学生|student/i.test(String(account.type || '')) ? '学生' : '账号';
         const row = userCard.create(cardOptions({
+          scene: 'studentList',
           name: account.username,
           account: account.account || '无账号',
           details: account.tenantName || account.tenantId || '未知租户',
@@ -2347,11 +2613,11 @@
             role: 'student',
           }),
         }));
-        row.querySelector('.quick-row-select')?.addEventListener('click', () => selectStudentAccount(row.__item, row));
+        row.querySelector('.quick-row-select')?.addEventListener('click', () => row.isConnected && selectStudentAccount(row.__item, row));
         return row;
       },
       sync: (row, account) => {
-        const selected = s.selectedAccount?.id === account.id;
+        const selected = s.selectedAccount?.tenantId === account.tenantId && s.selectedAccount?.loginId === account.loginId;
         userCard.setSelected(row, selected);
       },
     });
@@ -2363,12 +2629,17 @@
 
   async function selectStudentAccount(account, row) {
     const s = state.student;
-    if (s.loadingSession || !account.loginId || !account.tenantId) return;
-    if (s.selectedAccount?.id === account.id && s.selectedAccount?.session) {
-      changeStudentAccount();
+    const recent = Boolean(row?.dataset.recordEnv);
+    if ((!recent && s.loadingSession) || !account.loginId || !account.tenantId || !userCard.validateTarget(row)) return;
+    if (!recent) cancelStudentApply();
+    if (!recent && s.selectedAccount?.tenantId === account.tenantId && s.selectedAccount.loginId === account.loginId &&
+        s.selectedAccount.session?.aiToken) {
+      s.selectedAccount.env = normalizeEnv(row.dataset.env);
+      s.selectedAccount.localPort = normalizePort(row.dataset.localPort);
+      navigateToStep('student', 1);
       return;
     }
-    clearStudentSession();
+    clearStudentSession(false);
     const env = normalizeEnv(row?.dataset.env);
     const localPort = normalizePort(row?.dataset.localPort);
     const requestId = ++s.sessionRequestId;
@@ -2383,9 +2654,8 @@
         industry: account.industry,
       });
       if (requestId !== s.sessionRequestId) return;
-      s.selectedAccount = Object.assign({}, account, {
-        env,
-        localPort,
+      if (!result.origin || !result.aiToken) throw new Error('学生会话建立失败，请重试');
+      s.selectedAccount = Object.assign({}, s.selectedAccount, {
         session: {
           origin: result.origin,
           aiToken: result.aiToken,
@@ -2395,8 +2665,9 @@
       s.editingRelationSelection = false;
       s.loadingSession = false;
       renderStudentShell();
-      await loadStudentRelationData();
-      focusControl('lookupByStudentBtn');
+      if (state.mode === 'student') await loadStudentRelationData();
+      else s.relationPending = true;
+      if (requestId === s.sessionRequestId && state.mode === 'student') focusControl('lookupByStudentBtn');
     } catch (error) {
       if (requestId === s.sessionRequestId) {
         s.relationError = error.message;
@@ -2498,9 +2769,9 @@
     empty.classList.add('hidden');
     list.classList.remove('hidden');
     reconcileList(list, s.matchedStudents, {
-      key: (student) => student.id,
+      key: studentKey,
       signature: (student) => [
-        student.id, student.name, student.code, student.account, student.classId, student.className,
+        student.tenantId, student.id, student.name, student.code, student.account, student.classId, student.className,
         tenant.findStudentClass(student, s.classes)?.label,
       ],
       create: (student) => {
@@ -2539,6 +2810,7 @@
   }
 
   function renderStudentRelationShell() {
+    persistStateSoon();
     const s = state.student;
     const panel = $('studentRelationPanel');
     if (!panel) return;
@@ -2662,7 +2934,7 @@
       }
       if (requestId !== state.student.relationRequestId) return { matches: [], matchedBy: '' };
       records.forEach((item) => {
-        const key = item.id || [item.tenantId, item.code, item.name, item.classId].join('|');
+        const key = studentKey(item);
         if (!collected.has(key)) collected.set(key, item);
       });
     }
@@ -2679,7 +2951,7 @@
       throw error;
     }
     fallback.forEach((item) => {
-      const key = item.id || [item.tenantId, item.code, item.name, item.classId].join('|');
+      const key = studentKey(item);
       if (!collected.has(key)) collected.set(key, item);
     });
     candidates = tenant.matchStudentCandidates(account, [...collected.values()]);
@@ -2694,6 +2966,7 @@
     if (!account || !session?.origin || !session?.aiToken) return;
     const preferredSemesterId = s.semesterId;
     const requestId = ++s.relationRequestId;
+    s.relationPending = false;
     s.relationLoading = true;
     invalidateRelationTeacherResolution();
     s.relationError = '';
@@ -2819,7 +3092,7 @@
       });
       const page = pageFrom(response);
       const rows = (page.records || []).map(tenant.normalizeAccount);
-      const pageKey = rows.map((item) => item.loginId || [item.tenantId, item.account, item.username].join('|')).join('¦');
+      const pageKey = JSON.stringify(rows.map(item => [item.tenantId, item.loginId || [item.account, item.username]]));
       if (current > 1 && pageKey && seenPages.has(pageKey)) break;
       if (pageKey) seenPages.add(pageKey);
       records.push(...rows.filter((item) => {
@@ -2843,15 +3116,17 @@
       if (!deduped.has(recordKey)) deduped.set(recordKey, item);
     });
     const result = [...deduped.values()];
+    if (requestId !== state.student.relationRequestId) return [];
     state.student.regularAccountsByTenant[key] = result;
     return result;
   }
 
   function relationCacheKey(relation, tenantId) {
-    return [tenantId, relation?.tmbId, relation?.userId, relation?.name, relation?.account].map((v) => String(v || '')).join('|');
+    return JSON.stringify([tenantId, relation.id, relation.tmbId, relation.userId, relation.name, relation.account]);
   }
 
   function resolveRelationAccount(relation, accounts, tenantId) {
+    accounts = accounts.filter(item => !item.tenantId || item.tenantId === tenantId);
     const exact = (value, field) => value && accounts.find((item) => String(item[field] || '') === String(value));
     // 关系接口通常给 tmbId/userId；兼容少数版本把关系里的 id 直接返回为账号分页主键。
     const byTmb = relation.tmbId && accounts.find((item) =>
@@ -2865,22 +3140,25 @@
     return byTmb || byUser || byRelationId || byAccount || (byName.length === 1 ? byName[0] : null);
   }
 
+  function relationOwner(relation, account, session) {
+    if (relation.tenantId && relation.tenantId !== account?.tenantId) return { tenantId: relation.tenantId };
+    return { tenantId: account?.tenantId, tenantName: account?.tenantName, domain: session?.origin, industry: account?.industry };
+  }
+
   async function resolveRelationTeachers(teachers, account, session, requestId) {
     const accounts = await loadRegularAccounts(account.tenantId, account.tenantName, requestId);
     if (requestId !== state.student.relationRequestId) return [];
     return teachers.map((relation) => {
+      if (relation.tenantId && relation.tenantId !== account.tenantId) return { ...relation, loginId: '' };
       const cacheKey = relationCacheKey(relation, account.tenantId);
       const cached = state.student.relationTeacherCache[cacheKey];
-      const matched = cached || resolveRelationAccount(relation, accounts, account.tenantId);
+      const matched = cached?.tenantId === account.tenantId ? cached : resolveRelationAccount(relation, accounts, account.tenantId);
       const result = Object.assign({}, relation, {
         loginId: matched?.loginId || '',
         loginName: matched?.loginName || matched?.username || relation.name || '',
         loginAccount: matched?.loginAccount || matched?.account || relation.account || '',
         phone: tenant.resolveUserPhone(matched, relation),
-        tenantId: account.tenantId,
-        tenantName: account.tenantName,
-        domain: session.origin,
-        industry: account.industry,
+        ...relationOwner(relation, account, session),
       });
       state.student.relationTeacherCache[cacheKey] = result.loginId ? result : null;
       return result;
@@ -2892,7 +3170,9 @@
     const s = state.student;
     // renderStudentShell 只要有选中班级就会调用这里，于是学生模式下任何无关点击都会把
     // 已渲染好的教师列表拆掉重放一遍。班级与学生都没变、列表也已填充时直接跳过。
-    const renderKey = JSON.stringify([String(classId), s.selectedStudent?.id || '', s.relationRequestId]);
+    const rawTeachers = s.classTeacherMap[String(classId)] || [];
+    const renderKey = JSON.stringify([s.selectedAccount?.tenantId, s.selectedAccount?.loginId, String(classId),
+      s.selectedStudent?.id, s.relationRequestId, rawTeachers.map(item => [item.tenantId, item.id])]);
     const resultList = $('lookupTeacherList');
     if (!options.force && !s.resolvingTeachers &&
         resultList?.dataset.relationRenderKey === renderKey && resultList.children.length) {
@@ -2906,7 +3186,6 @@
       clearRelationTeacherResult('未找到对应班级');
       return;
     }
-    const rawTeachers = s.classTeacherMap[String(classId)] || [];
     const head = $('lookupTeacherResultHead');
     const title = $('lookupTeacherResultTitle');
     const count = $('lookupTeacherResultCount');
@@ -2939,7 +3218,7 @@
     // 只禁用登录相关操作，避免用户误以为班级没有教师或丢失关系上下文。
     const renderRows = (teachers, note) => {
       reconcileList(list, teachers, {
-        key: (teacherItem, index) => teacherItem.loginId || teacherItem.tmbId || teacherItem.userId || `idx-${index}`,
+        key: (item, index) => JSON.stringify([item.tenantId, item.loginId || item.tmbId || item.userId || index]),
         signature: (teacherItem) => [
           teacherItem.loginId, teacherItem.loginName, teacherItem.name, teacherItem.loginAccount,
           teacherItem.account, teacherItem.phone, teacherItem.userId, teacherItem.tenantId, teacherItem.tenantName,
@@ -2948,8 +3227,10 @@
         ],
         create: (teacherItem) => {
           const accountText = teacherItem.loginAccount || teacherItem.account || teacherItem.userId || '未解析后台账号';
-          const unresolvedText = !teacherItem.loginId ? '关系字段未反查到后台账号' : '';
+          const unresolvedText = teacherItem.tenantId && teacherItem.tenantId !== s.selectedAccount?.tenantId
+            ? '教师属于其他租户，请核对后重新查询' : !teacherItem.loginId ? '关系字段未反查到后台账号' : '';
           return userCard.create(cardOptions({
+            scene: 'relationTeacher',
             className: 'lookup-teacher-item' + (!teacherItem.loginId ? ' relation-disabled' : ''),
             name: teacherItem.loginName || teacherItem.name,
             account: accountText,
@@ -2980,14 +3261,12 @@
     } catch (error) {
       if (relationRequestId !== s.relationRequestId || teacherResolveRequestId !== s.teacherResolveRequestId || s.selectedClassId !== String(classId)) return;
       const message = error?.message || '后台账号反查失败';
-      const unresolved = rawTeachers.map((relation) => Object.assign({}, relation, {
+      const unresolved = rawTeachers.map((relation) => ({
+        ...relation,
+        ...relationOwner(relation, s.selectedAccount, getStudentSession()),
         loginId: '',
         loginName: relation.name || relation.username || relation.account || relation.userId || '未命名教师',
         loginAccount: relation.account || relation.userId || relation.tmbId || '',
-        tenantId: s.selectedAccount?.tenantId || '',
-        tenantName: s.selectedAccount?.tenantName || '',
-        domain: getStudentSession()?.origin || '',
-        industry: s.selectedAccount?.industry || '',
       }));
       renderRows(unresolved, message);
       setStatus(message, 'err');
@@ -3012,6 +3291,7 @@
   }
 
   function resetStudentSelectionForSearch() {
+    cancelStudentApply();
     // 字段/关键词变化时，无论是否已经选中账号，都要使旧的后台分页请求失效。
     // 否则慢响应可能覆盖新的姓名/账号/租户筛选结果。
     const s = state.student;
@@ -3044,6 +3324,7 @@
   }
 
   function changeStudentAccount() {
+    cancelStudentApply();
     navigateToStep('student', 0);
   }
 
@@ -3076,7 +3357,72 @@
   function restoreLoginButtons(disabledStates) {
     disabledStates.forEach((wasDisabled, button) => { button.disabled = wasDisabled; });
     // 在途查询可能新增卡片，恢复时也处理这些新节点，并保留各自的禁用原因。
-    document.querySelectorAll('.quick-user-card').forEach((card) => userCard.setBusy(card, false));
+    document.querySelectorAll('.quick-user-card').forEach(card => userCard.setBusy(card, Boolean(pendingStudentApply && card.dataset.recordEnv)));
+  }
+
+  function tabOptions(meta, selection, result) {
+    const { tenantId, env, localPort } = meta;
+    const selectedTenantId = selection?.tenantId || '';
+    const sameTenant = selectedTenantId && String(selectedTenantId) === String(tenantId);
+    const loginOrigin = tenant.parseVirtualLoginUrl(result.url).origin;
+    if (!loginOrigin) throw new Error('登录地址无效，请使用 HTTP(S) 地址');
+    if (result.tenantId && String(result.tenantId) !== String(tenantId)) throw new Error('登录链接与租户不匹配');
+    // 以当前查询路径选中的租户为准，历史卡片的域名和评价网站均不作为复用依据。
+    const domain = String(selection?.domain || '').trim();
+    const teacher = state.teacher.selectedUser;
+    const session = state.mode === 'student' ? selection?.session :
+      String(teacher?.tenantId) === String(selectedTenantId) ? teacher : null;
+    const site = domain || (session?.aiToken && session.origin);
+    let tenantOrigin = '';
+    if (sameTenant && site && !/[\s\\]/.test(site)) {
+      // 租户资料中的裸域名按 HTTPS 处理，登录目标不参与推断。
+      const address = /^[^/:?#@]+(?::\d+)?(?:\/.*)?$/.test(site) ? 'https://' + site : site;
+      if (/^https?:\/\/[^/]/i.test(address)) tenantOrigin = tenant.parseVirtualLoginUrl(address).origin;
+    }
+    return { tenantId, selectedTenantId, tenantOrigin, env, localPort };
+  }
+
+  // 整个登录期间只在发起侧栏的内存中保留原页地址。即使切走又回来，也视为页面已变化。
+  async function watchLoginPage(valid) {
+    const actionId = crypto.randomUUID();
+    let original;
+    let changed = false;
+    let windowId;
+    const activated = info => {
+      if (windowId == null || info.windowId === windowId) changed = true;
+    };
+    const updated = (id, change) => {
+      if (id === original?.id && (change.url || change.status === 'loading')) changed = true;
+    };
+    const check = (message, sender, reply) => {
+      if (message.type !== 'CHECK_LOGIN_ACTION' || message.actionId !== actionId) return;
+      reply({ valid: valid(), page: changed ? null : original });
+    };
+    const dispose = () => {
+      chrome.tabs.onActivated.removeListener(activated);
+      chrome.tabs.onUpdated.removeListener(updated);
+      chrome.runtime.onMessage.removeListener(check);
+    };
+    chrome.tabs.onActivated.addListener(activated);
+    chrome.tabs.onUpdated.addListener(updated);
+    chrome.runtime.onMessage.addListener(check);
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      windowId = tab?.windowId;
+      if (tab?.id && tab.url && !tab.pendingUrl) {
+        original = { id: tab.id, url: tab.url, windowId };
+        const frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
+        if (frame?.documentId && frame.url === tab.url) original.documentId = frame.documentId;
+      }
+    } catch (_) { changed = true; }
+    if (!Number.isInteger(windowId) || windowId < 0) {
+      try { windowId = (await chrome.windows.getCurrent()).id; } catch (_) {}
+      if (!Number.isInteger(windowId) || windowId < 0) {
+        dispose();
+        throw new Error('无法确认操作窗口，请重新打开侧栏');
+      }
+    }
+    return { actionId, windowId, dispose };
   }
 
   async function performLoginAction(meta, action, button, row) {
@@ -3085,8 +3431,9 @@
     const allActions = [...document.querySelectorAll('#quickLoginBody .action-btn, #recentList .action-btn, .quick-user-extra-btn')];
     const disabledStates = new Map(allActions.map((item) => [item, item.disabled]));
     let refreshRecentAfter = false;
+    let navigation;
     state.loadingLogin = true;
-    pendingLoginAction = { id: meta.id, tenantId: meta.tenantId, role: meta.role || 'teacher', action };
+    pendingLoginAction = { id: meta.id, tenantId: meta.tenantId, role: meta.role || 'teacher', env: meta.env, action };
     allActions.forEach((item) => { item.disabled = true; });
     document.querySelectorAll('.quick-user-card').forEach((card) => userCard.setBusy(card, true));
     if (row) row.setAttribute('aria-busy', 'true');
@@ -3102,18 +3449,24 @@
         const result = await request('RESOLVE_USER_SESSION', {
           tenantId: meta.tenantId,
           id: meta.id,
-          industry: meta.industry,
+          industry: meta.industry, env, localPort: savedLocalPort, role: meta.role,
         });
         url = result.url;
         const query = extractTokenQuery(url);
         if (!query) throw new Error('URL 中未找到 token query');
         const copied = await copyToClipboard(query);
-        if (epoch !== sessionEpoch) return;
+        if (!isCurrent(epoch)) return;
         if (!copied) throw new Error('复制失败，请检查浏览器剪贴板权限');
         setActionStatus('已复制 Token', 'success');
         setStatus('已复制 ?token=…', 'ok');
         return;
       }
+      const mode = state.mode;
+      const selected = () => mode === 'student' ? state.student.selectedAccount : state.teacher.selectedTenant;
+      const selection = selected();
+      const valid = () => isCurrent(epoch) && state.mode === mode && selected() === selection && row?.isConnected !== false;
+      navigation = await watchLoginPage(valid);
+      if (!valid()) return;
       const result = await request('QUICK_LOGIN', Object.assign({}, meta, { env, localPort: savedLocalPort }));
       url = result.url;
       if (!url || typeof url !== 'string') throw new Error('virtualLogin 未返回有效 URL');
@@ -3126,22 +3479,26 @@
         const apps = await request('FETCH_OTHER_APPS', { origin: session.origin, aiToken: session.token });
         target = buildAiReviewUrl(url, apps, targetLocalPort);
       } else target = buildDirectUrl(url, targetLocalPort);
-      // 「打开 AI 平台」允许复用当前标签页：目标与当前标签页同源（线上域名一致，或本地端口一致）
-      // 时原地跳转，否则新开标签页。评价类入口是附加页面，始终新开标签页。
-      const opened = await request('OPEN_LOGIN_URL', { url: target, reuseCurrentTab: action === 'open' });
+      if (!valid()) throw new Error('租户选择已更改，请重新打开');
+      const opened = await request('OPEN_LOGIN_URL', {
+        url: target, reuseCurrentTab: action === 'open',
+        actionId: navigation.actionId, windowId: navigation.windowId,
+        ...tabOptions(meta, selection, result),
+      });
       const successText = action === 'open'
         ? (opened?.reused ? '已在当前标签页打开 AI 平台' : '已打开 AI 平台')
         : '已打开 ' + appName;
-      const feedback = successText + ' · ' + meta.userName + ' · ' + (env === 'local' ? '本地 :' + targetLocalPort : '线上');
+      const feedback = successText + ' · ' + meta.userName + ' · ' + (env === 'local' ? '本地服务 :' + targetLocalPort : '租户网站');
       setActionStatus(feedback, 'success');
       setStatus(feedback, 'ok');
       refreshRecentAfter = true;
     } catch (error) {
-      if (epoch !== sessionEpoch) return;
+      if (!isCurrent(epoch)) return;
       setActionStatus(error.message, 'error');
       setStatus(error.message, 'err');
     } finally {
-      if (epoch !== sessionEpoch) return;
+      navigation?.dispose();
+      if (!isCurrent(epoch)) return;
       state.loadingLogin = false;
       pendingLoginAction = null;
       restoreLoginButtons(disabledStates);
@@ -3158,7 +3515,21 @@
     if (!button) return;
     event.preventDefault();
     event.stopPropagation();
-    if (button.disabled) return;
+    if (!button.isConnected || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
+    const row = button.closest('.student-item');
+    if (row) {
+      const binding = studentRows.get(row);
+      if (!binding?.valid() || state.loadingLogin) return;
+      const login = button.classList.contains('student-app-login-btn');
+      const selector = login ? '.student-app-login-btn' : '.student-copy-btn';
+      const action = { ...binding, valid: () => binding.valid() && studentRows.get(row) === binding &&
+        row.querySelector(selector) === button && (login || !button.disabled) &&
+        button.getAttribute('aria-disabled') !== 'true' };
+      if (!action.valid()) return;
+      if (login) performStudentAppLogin(action, button, row);
+      else copyStudent(action);
+      return;
+    }
     if (!userCard.validateTarget(button.closest('.quick-user-card'))) return;
     performLoginAction(
       actionMeta(button),
@@ -3173,7 +3544,14 @@
   }
 
   function persistSummaryTarget(container) {
-    if (container?.closest('#teacherUserSummary')) {
+    if (!container) return;
+    const { preferenceKey, portKey, env, localPort } = container.dataset;
+    if (preferenceKey && portKey && userCard.validPort(localPort)) {
+      const value = { env: normalizeEnv(env) };
+      preferences[preferenceKey] = dirtyPreferences[preferenceKey] = value;
+      persistStateSoon();
+    }
+    if (container.closest('#teacherUserSummary')) {
       const t = state.teacher;
       if (!t.selectedUser) return;
       t.selectedUser = Object.assign({}, t.selectedUser, {
@@ -3183,7 +3561,7 @@
       persistStateSoon();
       return;
     }
-    if (container?.closest('#studentAccountSummary')) {
+    if (container.closest('#studentAccountSummary')) {
       const s = state.student;
       if (!s.selectedAccount) return;
       s.selectedAccount = Object.assign({}, s.selectedAccount, {
@@ -3199,12 +3577,14 @@
     if (!select) return;
     event.stopPropagation();
     const container = select.closest('.quick-target-container');
-    const input = container?.querySelector('.quick-user-port');
-    syncActionTarget(container, select.value, input?.value || container?.dataset.localPort);
+    // 切换只记录当前卡片的目标，隐藏输入框可能仍是上次渲染的默认值。
+    const port = preferences[container?.dataset.portKey] || container?.dataset.validLocalPort;
+    syncActionTarget(container, select.value, port || DEFAULT_DEV_PORT);
     persistSummaryTarget(container);
   }
 
   async function onUserPhoneCopy(event) {
+    const epoch = sessionEpoch;
     const button = event.target.closest('.quick-user-phone-copy');
     if (!button || button.disabled) return;
     event.preventDefault();
@@ -3213,6 +3593,7 @@
     if (!phone) return;
     button.disabled = true;
     const copied = await copyToClipboard(phone);
+    if (!isCurrent(epoch)) return;
     button.disabled = false;
     userCard.markPhoneCopied(button, copied);
     if (copied) {
@@ -3224,17 +3605,38 @@
     }
   }
 
+  function syncUserPort(portKey, port, source) {
+    preferences[portKey] = port;
+    for (const [item, role] of [[state.teacher.selectedUser, 'teacher'], [state.student.selectedAccount, 'student']]) {
+      if (item && JSON.stringify([String(item.tenantId), String(item.loginId || item.id), role]) === portKey) {
+        item.localPort = port;
+      }
+    }
+    for (const card of document.querySelectorAll('.quick-user-card')) {
+      if (card === source || card.dataset.portKey !== portKey) continue;
+      const input = card.querySelector('.quick-user-port');
+      if (input && input === document.activeElement) continue;
+      syncActionTarget(card, card.dataset.env, port);
+    }
+  }
+
   function onActionTargetPortInput(event, commit) {
     const input = event.target.closest('.quick-user-port');
     if (!input) return;
     const container = input.closest('.quick-target-container');
-    if (!container) return;
+    if (!container || container.dataset.env !== 'local') return;
     event.stopPropagation();
     syncActionTarget(container, container.dataset.env, input.value, false);
-    if (commit && userCard.validateTarget(container)) persistSummaryTarget(container);
+    if (commit ? !userCard.validateTarget(container) : !userCard.validPort(input.value)) return;
+    const { portKey, localPort } = container.dataset;
+    if (portKey) {
+      dirtyPreferences[portKey] = localPort;
+      syncUserPort(portKey, localPort, container);
+    }
+    persistSummaryTarget(container);
   }
 
-  async function renderRecent() {
+  async function renderRecent({ lookupContacts = true } = {}) {
     const epoch = sessionEpoch;
     const renderId = ++recentRenderId;
     const list = $('recentList');
@@ -3247,17 +3649,17 @@
     try {
       const response = await request('GET_QUICK_LOGIN_RECENT');
       records = Array.isArray(response.records) ? response.records : (Array.isArray(response) ? response : []);
-      records = await Promise.all(records.slice(0, 30).map(completeUserContact));
+      if (lookupContacts) records = await Promise.all(records.slice(0, 60).map(completeUserContact));
     } catch (error) {
-      if (epoch !== sessionEpoch || renderId !== recentRenderId) return;
+      if (!isCurrent(epoch) || renderId !== recentRenderId) return;
       list.innerHTML = '<div class="recent-empty">' + escapeHtml(error.message || '最近登录读取失败') + '</div>';
       if (count) count.textContent = '读取失败';
       list.removeAttribute('aria-busy');
       return;
     }
-    if (epoch !== sessionEpoch || renderId !== recentRenderId) return;
+    if (!isCurrent(epoch) || renderId !== recentRenderId) return;
     list.innerHTML = '';
-    const allRecords = records.slice(0, 30);
+    const allRecords = records.slice(0, 60);
     records = allRecords.filter((record) => {
       if (state.recentRoleFilter && record.role !== state.recentRoleFilter) return false;
       if (state.recentEnvFilter && normalizeEnv(record.env) !== state.recentEnvFilter) return false;
@@ -3280,19 +3682,22 @@
     }
     const shown = state.recentExpanded ? records : records.slice(0, DEFAULT_RECENT_VISIBLE);
     shown.forEach((record) => {
+      const recordEnv = normalizeEnv(record.env);
+      const recordLabel = recordEnv === 'local' ? '本地服务' : '租户网站';
       const row = userCard.create(cardOptions({
+        scene: 'recent', recordEnv,
         className: 'quick-recent-row',
         name: record.userName || record.id,
         details: record.account ? '' : record.tenantName || '(未知租户)',
         roleLabel: record.role === 'student' ? '学生' : '教师',
-        time: record.at ? new Date(record.at).toLocaleString() : '',
+        time: [recordLabel, record.at ? new Date(record.at).toLocaleString() : ''].filter(Boolean).join(' · '),
         meta: record,
         extraActions: [
           {
-            action: 'apply', label: '应用', icon: 'apply', ariaLabel: '应用到教师查学生',
-            disabled: !record.id || !record.tenantId || record.role !== 'teacher' || state.adminTokenAvailable === false,
+            action: 'apply', label: '应用', icon: 'apply', ariaLabel: record.role === 'student' ? '应用到学生查教师' : '应用到教师查学生',
+            disabled: state.adminTokenAvailable === false,
           },
-          { action: 'delete', label: '删除', icon: 'delete', ariaLabel: '删除记录', danger: true, disabled: !record.id || !record.tenantId },
+          { action: 'delete', label: '删除', icon: 'delete', ariaLabel: '删除' + recordLabel + '记录', danger: true, disabled: !record.id || !record.tenantId },
         ],
       }));
       list.appendChild(row);
@@ -3305,6 +3710,7 @@
       more.textContent = state.recentExpanded ? '收起' : '显示更多 (' + (records.length - shown.length) + ' 条)';
       more.addEventListener('click', () => {
         state.recentExpanded = !state.recentExpanded;
+        persistStateSoon();
         renderRecent();
       });
       list.appendChild(more);
@@ -3312,98 +3718,152 @@
     list.removeAttribute('aria-busy');
   }
 
-  async function applyRecentToTeacherLookup(meta, button, row) {
+  async function applyRecentToStudentLookup(meta, row) {
+    const s = state.student;
+    const requestId = ++s.accountRequestId;
+    s.loadingAccounts = false;
+    const size = 100;
+    const filter = meta.account ? { account: meta.account } : { username: meta.userName, tenantName: meta.tenantName };
+    // 姓名只用于缩小搜索范围，登录必须核对接口返回的租户、学生身份和租户用户主键。
+    for (let current = 1; current <= 50; current++) {
+      const response = await request('FETCH_ACCOUNT_USERS', { ...filter, accountType: 1, current, size });
+      if (requestId !== s.accountRequestId) return;
+      const page = pageFrom(response);
+      const account = page.records.map(tenant.normalizeAccount).find(item =>
+        item.tenantId === meta.tenantId && item.loginId === meta.id && isStudentAccount(item) &&
+        (!meta.account || item.account === meta.account));
+      if (account) {
+        s.relationMode = 'student';
+        s.field = account.account ? 'account' : 'username';
+        s.keyword = account.account || account.username;
+        s.accountPage = { ...resetPage(), total: 1, records: [account] };
+        $('accountSearchField').value = s.field;
+        $('accountSearch').value = s.keyword;
+        $('accountSearch').placeholder = account.account ? '输入学生账号' : '输入学生姓名';
+        const selecting = selectStudentAccount(account, row);
+        const session = s.sessionRequestId;
+        await selecting;
+        if (session !== s.sessionRequestId) return;
+        if (s.relationError) throw new Error(s.relationError);
+        if (!s.selectedAccount?.session?.aiToken) throw new Error('学生会话建立失败，请重新应用');
+        return '已应用学生账号，请选择学生或班级查看教师';
+      }
+      const payload = response.data ?? response.result ?? response;
+      const pageSize = Number(payload.size) || size;
+      if (!page.records.length || (Number(payload.total) > 0
+        ? current * pageSize >= Number(payload.total) : page.records.length < pageSize)) break;
+    }
+    throw new Error('未找到该租户下的学生账号，请重新搜索学生或重试');
+  }
+
+  async function applyRecentToTeacherLookup(meta, row) {
     const epoch = sessionEpoch;
-    let selection;
-    try {
-      selection = buildRecentTeacherSelection(meta);
-    } catch (error) {
-      setActionStatus(error.message, 'error');
-      setStatus(error.message, 'err');
+    const selection = buildRecentTeacherSelection(meta);
+    const t = state.teacher;
+    clearTeacherSession();
+    resetTeacherDepartments();
+    // 最近记录可恢复查询条件，旧域名没有经过本次租户查询核实。
+    selection.selectedTenant.domain = '';
+    t.selectedTenant = selection.selectedTenant;
+    t.tenantKeyword = selection.selectedTenant.tenantName;
+    t.tenantPage = { ...resetPage(), total: 1 };
+    t.tenantRecords = [selection.selectedTenant];
+    t.userKeyword = selection.selectedUser.userName;
+    t.userPage = resetPage();
+    t.userPage.total = 1;
+    t.userPage.records = [selection.selectedUser];
+    t.teacherNameKeyword = '';
+    t.teacherAccountKeyword = '';
+    t.studentNameKeyword = '';
+    t.studentCodeKeyword = '';
+    $('tenantSearch').value = selection.selectedTenant.tenantName;
+    $('tenantList').classList.add('hidden');
+    $('userSearch').value = selection.selectedUser.userName;
+    $('teacherNameSearch').value = '';
+    $('teacherAccountSearch').value = '';
+    $('studentNameSearch').value = '';
+    $('studentCodeSearch').value = '';
+    renderTeacherShell();
+    $('teacherModePanel')?.scrollIntoView({ block: 'start' });
+
+    const session = t.sessionRequestId;
+    await loadTeacherDepartments();
+    if (!isCurrent(epoch) || session !== t.sessionRequestId) return;
+    const selecting = selectTeacherUser(selection.selectedUser, row);
+    const requestId = t.sessionRequestId;
+    const selected = await selecting;
+    if (!isCurrent(epoch) || t.sessionRequestId !== requestId) return;
+    if (!selected) throw new Error(t.sessionError || '最近登录账号应用失败');
+    if (!t.selectedTeacher) {
+      if (t.teacherPage.records.length && !t.teacherError) {
+        setActionStatus('账号已应用，请核对并选择教师', '');
+        setStatus('账号已应用，请核对并选择教师', '');
+        return;
+      }
+      throw new Error(t.teacherError || '未找到与该账号对应的 AI 教师');
+    }
+    if (t.studentError) throw new Error(t.studentError);
+    return '已应用并查询相关学生';
+  }
+
+  async function applyRecent(meta, button, row) {
+    if (pendingStudentApply || state.loadingLogin || state.adminTokenAvailable === false) return;
+    if (!String(meta.tenantId).trim() || !String(meta.id).trim()) {
+      const error = '最近记录缺少租户或账号编号，请重新搜索账号';
+      setActionStatus(error, 'error');
+      setStatus(error, 'err');
       return;
     }
-    if (state.loadingLogin) return;
-
-    switchMode('teacher');
-    const allActions = [...document.querySelectorAll('#quickLoginBody .action-btn, #recentList .action-btn, .quick-user-extra-btn')];
-    const disabledStates = new Map(allActions.map((item) => [item, item.disabled]));
-    const original = button?.innerHTML || '';
-    const originalLabel = button?.getAttribute('aria-label') || '';
-    state.loadingLogin = true;
-    allActions.forEach((item) => { item.disabled = true; });
-    document.querySelectorAll('.quick-user-card').forEach((card) => userCard.setBusy(card, true));
-    row?.setAttribute('aria-busy', 'true');
-    if (button) {
-      button.disabled = true;
-      button.classList.add('is-loading');
-      button.setAttribute('aria-busy', 'true');
-      button.setAttribute('aria-label', '正在应用到教师查学生');
-      button.innerHTML = '<span class="spinner" aria-hidden="true"></span>';
-    }
-    setActionStatus('正在应用最近登录信息...');
-
-    try {
-      const t = state.teacher;
-      clearTeacherSession();
-      resetTeacherDepartments();
-      t.selectedTenant = selection.selectedTenant;
-      t.tenantKeyword = selection.selectedTenant.tenantName;
-      t.tenantRecords = [
-        selection.selectedTenant,
-        ...(t.tenantRecords || []).filter((item) => item.tenantId !== selection.selectedTenant.tenantId),
-      ];
-      t.userKeyword = selection.selectedUser.userName;
-      t.userPage = resetPage();
-      t.userPage.total = 1;
-      t.userPage.records = [selection.selectedUser];
-      t.teacherNameKeyword = '';
-      t.teacherAccountKeyword = '';
-      t.studentNameKeyword = '';
-      t.studentCodeKeyword = '';
-      $('tenantSearch').value = selection.selectedTenant.tenantName;
-      $('tenantList').classList.add('hidden');
-      $('userSearch').value = selection.selectedUser.userName;
-      $('teacherNameSearch').value = '';
-      $('teacherAccountSearch').value = '';
-      $('studentNameSearch').value = '';
-      $('studentCodeSearch').value = '';
-      renderTeacherShell();
-      $('teacherModePanel')?.scrollIntoView({ block: 'start' });
-
-      await loadTeacherDepartments();
-      if (epoch !== sessionEpoch) return;
-      const selected = await selectTeacherUser(selection.selectedUser, {
-        dataset: { env: selection.env, localPort: selection.localPort },
-      });
-      if (epoch !== sessionEpoch) return;
-      if (!selected) throw new Error(t.sessionError || '最近登录账号应用失败');
-      if (!t.selectedTeacher) {
-        if (t.teacherPage.records.length && !t.teacherError) {
-          setActionStatus('账号已应用，请核对并选择教师', '');
-          setStatus('账号已应用，请核对并选择教师', '');
-          return;
-        }
-        throw new Error(t.teacherError || '未找到与该账号对应的 AI 教师');
-      }
-      if (t.studentError) throw new Error(t.studentError);
-      setActionStatus('已应用最近登录信息', 'success');
-      setStatus('已应用并查询相关学生', 'ok');
-    } catch (error) {
-      if (epoch !== sessionEpoch) return;
-      setActionStatus(error.message, 'error');
-      setStatus(error.message, 'err');
-    } finally {
-      if (epoch !== sessionEpoch) return;
-      state.loadingLogin = false;
-      restoreLoginButtons(disabledStates);
-      row?.removeAttribute('aria-busy');
-      if (button) {
+    const epoch = sessionEpoch;
+    const student = meta.role === 'student';
+    // 最近记录的点击发生在查询区外，显式记录两个窗口之间的操作先后。
+    editTimes.mode = editTimes[meta.role] = performance.timeOrigin + performance.now();
+    // 同一窗口可能仍显示原方向，而另一窗口已保存了不同的方向。
+    pendingFields = [...new Set([...pendingFields, 'mode'])];
+    switchMode(meta.role);
+    persistStateSoon();
+    const original = button.innerHTML;
+    const originalLabel = button.getAttribute('aria-label');
+    // 校验学生时仍允许在查询区改选账号。最近列表重绘后同样防止重复应用。
+    const cards = student ? '#recentList .quick-user-card' : '.quick-user-card';
+    const operation = {
+      finish() {
+        if (student) pendingStudentApply = null;
+        else state.loadingLogin = false;
+        document.querySelectorAll(cards).forEach(card => userCard.setBusy(card, state.loadingLogin));
+        row.removeAttribute('aria-busy');
         button.classList.remove('is-loading');
         button.removeAttribute('aria-busy');
         button.innerHTML = original;
-        if (originalLabel) button.setAttribute('aria-label', originalLabel);
+        button.setAttribute('aria-label', originalLabel);
+      },
+    };
+    if (student) pendingStudentApply = operation;
+    else state.loadingLogin = true;
+    const current = () => isCurrent(epoch) && (!student || pendingStudentApply === operation);
+    document.querySelectorAll(cards).forEach(card => userCard.setBusy(card, true));
+    row.setAttribute('aria-busy', 'true');
+    button.classList.add('is-loading');
+    button.setAttribute('aria-busy', 'true');
+    button.setAttribute('aria-label', student ? '正在应用到学生查教师' : '正在应用到教师查学生');
+    button.innerHTML = '<span class="spinner" aria-hidden="true"></span>';
+    setActionStatus(student ? '正在核对学生账号并查询关联数据…' : '正在应用最近登录信息...');
+
+    try {
+      const message = student ? await applyRecentToStudentLookup(meta, row) : await applyRecentToTeacherLookup(meta, row);
+      if (!message || !current()) return;
+      setActionStatus('已应用最近登录信息', 'success');
+      setStatus(message, 'ok');
+    } catch (error) {
+      if (!current()) return;
+      setActionStatus(error.message, 'error');
+      setStatus(error.message, 'err');
+    } finally {
+      if (current()) {
+        operation.finish();
+        if (student) renderStudentShell();
+        else renderTeacherShell();
       }
-      renderTeacherShell();
     }
   }
 
@@ -3412,17 +3872,20 @@
     if (!button) return;
     event.preventDefault();
     event.stopPropagation();
-    if (state.loadingLogin || button.disabled) return;
+    if (state.loadingLogin || button.disabled || button.isConnected === false) return;
     userCard.closeMenu(button.closest('.quick-user-card'));
     const action = button.dataset.cardAction;
     if (action === 'changeTeacherUser') return changeTeacherUser();
     if (action === 'changeStudentAccount') return changeStudentAccount();
-    const meta = actionMeta(button);
     if (action === 'apply') {
-      await applyRecentToTeacherLookup(meta, button, button.closest('.quick-user-card'));
+      const row = button.closest('.quick-user-card');
+      if (!userCard.validateTarget(row)) return;
+      await applyRecent(actionMeta(button), button, row);
       return;
     }
+    const meta = actionMeta(button);
     if (action === 'delete') {
+      const epoch = sessionEpoch;
       const row = button.closest('.quick-user-card');
       row?.setAttribute('aria-busy', 'true');
       button.disabled = true;
@@ -3432,11 +3895,14 @@
           tenantId: meta.tenantId,
           id: meta.id,
           role: meta.role,
+          env: normalizeEnv(row?.dataset.recordEnv),
         });
+        if (!isCurrent(epoch)) return;
         setActionStatus('已删除最近登录记录', 'success');
         setStatus('已删除最近登录记录', 'ok');
         await renderRecent();
       } catch (error) {
+        if (!isCurrent(epoch)) return;
         button.disabled = false;
         row?.removeAttribute('aria-busy');
         setActionStatus(error.message, 'error');
@@ -3615,8 +4081,8 @@
       persistStateSoon();
     });
     const accountSearch = $('accountSearch');
-    const scheduleAccountSearch = debounce(() => {
-      if (state.mode !== 'student') return;
+    const scheduleAccountSearch = debounce(requestId => {
+      if (state.mode !== 'student' || requestId !== state.student.accountRequestId) return;
       state.student.keyword = accountSearch.value.trim();
       state.student.accountPage.current = 1;
       loadAccountUsers();
@@ -3629,7 +4095,7 @@
       state.student.accountPage.current = 1;
       clearList('accountList', 'accountEmpty', state.student.keyword ? '等待搜索…' : '请输入学生姓名、账号或租户');
       persistStateSoon();
-      scheduleAccountSearch();
+      scheduleAccountSearch(state.student.accountRequestId);
     });
     $('changeTeacherTenantBtn')?.addEventListener('click', changeTeacherTenant);
     $('changeTeacherIdentityBtn')?.addEventListener('click', changeTeacherIdentity);
@@ -3655,8 +4121,30 @@
       renderRelationClasses();
       renderStudentRelationShell();
     });
-    $('studentAppSiteUrl')?.addEventListener('change', () => validateStudentAppSiteInput(true));
-    $('studentAppSiteUrl')?.addEventListener('input', renderStudentAppSiteSummary);
+    const siteInput = $('studentAppSiteUrl');
+    function editSite(confirmed) {
+      const url = confirmed ? validateStudentAppSiteInput(true) : normalizeAppSiteUrl(siteInput.value);
+      if (!confirmed) {
+        siteInput.setAttribute('aria-invalid', String(!url));
+      }
+      if (!activeScope || !persistenceReady || !isCurrent(sessionEpoch)) return;
+      if (!confirmed || !siteAt) siteAt = Math.max(siteAt + 0.01, performance.timeOrigin + performance.now());
+      siteDraft = !confirmed || !url;
+      renderStudentAppSiteSummary();
+      pendingSiteEdit = { url, at: siteAt, confirmed: !siteDraft };
+      saveInBackground();
+    }
+    siteInput?.addEventListener('input', () => editSite(false));
+    siteInput?.addEventListener('change', () => validateStudentAppSiteInput(true));
+    $('studentAppSiteConfirm')?.addEventListener('click', () => editSite(true));
+    siteInput?.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || (event.key === 'Tab' && siteDraft)) editSite(true);
+    });
+    if (typeof chrome !== 'undefined') chrome.runtime?.onMessage?.addListener((message, sender, reply) => {
+      if (message.type === 'CHECK_STUDENT_ACTION' && studentAction && studentAction.id === message.actionId) {
+        reply(studentAction.valid());
+      }
+    });
     // 最近登录会被工作台移到独立页面，两处入口使用同一组卡片事件。
     for (const id of ['quickLoginBody', 'recentList']) {
       $(id)?.addEventListener('click', onActionClick);
@@ -3665,29 +4153,90 @@
       $(id)?.addEventListener('click', onUserCardExtraClick);
       $(id)?.addEventListener('input', (event) => onActionTargetPortInput(event, false));
       $(id)?.addEventListener('change', (event) => onActionTargetPortInput(event, true));
+      // 另一窗口更新端口时保留当前输入，失焦后再同步未被编辑的旧值。
+      $(id)?.addEventListener('focusout', event => {
+        const input = event.target.closest('.quick-user-port');
+        const card = input?.closest('.quick-user-card');
+        const port = preferences[card?.dataset.portKey];
+        if (card && port && userCard.validPort(input.value) && card.dataset.localPort !== port) {
+          syncActionTarget(card, card.dataset.env, port);
+        }
+      });
     }
     $('quickHistoryRoleFilter')?.addEventListener('change', (event) => {
       state.recentRoleFilter = event.target.value || '';
       state.recentExpanded = false;
+      persistStateSoon();
       renderRecent();
     });
     $('quickHistoryEnvFilter')?.addEventListener('change', (event) => {
       state.recentEnvFilter = event.target.value || '';
       state.recentExpanded = false;
+      persistStateSoon();
       renderRecent();
     });
-    window.addEventListener('pagehide', () => { flushPersistedState(); });
+    // 在事件结束时一并记录编辑顺序和本次操作引起的重绘。
+    function saveEdit(event) {
+      if (!persistenceReady || event.target === siteInput) return;
+      if (event.type === 'click' && !event.target.closest('button, .quick-row-select')) return;
+      if (event.target.closest('.action-btn, .quick-user-more-btn, .quick-user-phone-copy')) return;
+      const now = performance.timeOrigin + performance.now();
+      if (event.currentTarget.id !== 'quickLoginBody') {
+        if (event.target.id === 'quickHistoryRoleFilter') editTimes.recentRoleFilter = now;
+        if (event.target.id === 'quickHistoryEnvFilter') editTimes.recentEnvFilter = now;
+        if (event.target.matches('.load-more, #quickHistoryRoleFilter, #quickHistoryEnvFilter')) editTimes.recentExpanded = now;
+      } else {
+        const cardSetting = event.target.matches('.quick-user-env-select, .quick-user-port');
+        const summary = event.target.closest('#teacherUserSummary, #studentAccountSummary');
+        if (!cardSetting) editTimes.mode = now;
+        if (!event.target.closest('.quick-mode-switcher') && (!cardSetting || summary)) editTimes[state.mode] = now;
+      }
+      saveInBackground();
+    }
+    for (const event of ['input', 'change', 'click']) {
+      $('quickLoginBody')?.addEventListener(event, saveEdit);
+      $('recentList')?.addEventListener(event, saveEdit);
+      $('quickHistoryRoleFilter')?.addEventListener(event, saveEdit);
+      $('quickHistoryEnvFilter')?.addEventListener(event, saveEdit);
+    }
+    // 文档销毁后本页的异步读取会中断。立即把最后的改动交给后台核对版本并落盘。
+    window.addEventListener('pagehide', () => {
+      if (!persistenceReady || !activeScope || !isCurrent(sessionEpoch)) return;
+      const snapshot = createPersistedState();
+      const changedFields = [...new Set([...pendingFields, ...(queryChanges(snapshot) || [])])];
+      const changed = changedFields.length > 0;
+      if (!changed && !Object.keys(dirtyPreferences).length && !pendingSiteEdit) return;
+      writerId ||= crypto.randomUUID();
+      const payload = { ...context(), changedFields, editTimes, preferences: dirtyPreferences, siteEdit: pendingSiteEdit,
+        baseVersions, writerId, writeNumber: ++writeNumber };
+      if (changed) payload.snapshot = ns.quickLoginStateStorage.sanitizeValue(snapshot);
+      chrome.runtime.sendMessage({ type: 'SAVE_CLOSING_QUERY', payload }).catch(() => {});
+    });
   }
 
-  async function resetForAdminSession(session, tokenAvailable = null) {
+  function resetState(session, tokenAvailable = null) {
+    persistenceReady = false;
+    activeScope = ns.adminEnvironment?.current();
+    preferences = {};
+    activePreferenceKey = undefined;
+    dirtyPreferences = {};
+    pendingSiteEdit = null;
+    siteAt = 0;
+    siteDraft = false;
+    studentAction = null;
+    pendingStudentApply = null;
     sessionEpoch += 1;
     contactRequests.clear();
     pendingLoginAction = null;
     adminSessionId = session?.id || '';
     activationPromise = null;
-    clearTimeout(persistenceTimer);
-    persistenceTimer = 0;
+    scheduledEpoch = undefined;
     lastPersistedSignature = '';
+    saveQueue = Promise.resolve();
+    pendingSnapshot = null;
+    baseVersions = {};
+    editTimes = {};
+    pendingFields = [];
     renderSignatures.clear();
     const fresh = JSON.parse(initialState);
     // 请求计数只递增，令已经在途的所有查询回调失效。
@@ -3699,10 +4248,21 @@
     }
     Object.assign(state, { ...fresh, teacher: state.teacher, student: state.student, adminTokenAvailable: tokenAvailable });
     if (!initialized) return;
-    // 初始化完成前只清状态，不触碰 DOM：否则未初始化的 renderRecent 会给出失败/空内容，
-    // 后续 init 内嵌 renderRecent 与之竞态，可能被其错误结果覆盖。
     document.querySelectorAll('#panel-quick [data-render-signature], #quickHistorySection [data-render-signature]')
       .forEach((element) => { delete element.dataset.renderSignature; });
+    ns.ui?.closeActionMenu?.(false);
+    userCard.closeMenu();
+    clearRelationTeacherResult('');
+    for (const id of ['teacherTenantSummaryTitle', 'teacherTenantSummaryMeta', 'teacherIdentitySummaryTitle',
+      'teacherIdentitySummaryMeta', 'relationSelectionSummaryTitle', 'relationSelectionSummaryMeta', 'studentSectionTitle']) {
+      if ($(id)) $(id).textContent = '';
+    }
+    setInlineStatus('tenantSearchStatus', '');
+    $('tenantPager')?.classList.add('hidden');
+    if ($('recentList')) $('recentList').innerHTML = '';
+    if ($('quickRecentCount')) $('quickRecentCount').textContent = '';
+    if ($('studentAppSiteUrl')) $('studentAppSiteUrl').value = '';
+    renderStudentAppSiteSummary();
     restoreFormValues();
     updateModeUI();
     renderAuthAvailability();
@@ -3713,81 +4273,154 @@
     setActionStatus('');
     setInlineStatus('teacherSessionStatus', '');
     setInlineStatus('accountSessionStatus', '');
-    $('quickHistoryRoleFilter').value = '';
-    $('quickHistoryEnvFilter').value = '';
-    // 按当前项目、后台账号和 API 地址读取最近记录，重新登录后继续保留。
-    await renderRecent();
+  }
+
+  async function resetForAdminSession(session, tokenAvailable = null) {
+    resetState(session, tokenAvailable);
+    if (initialized) await restoreContext(false);
   }
 
   function bindAdminSessionChanges() {
     if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
-      const projectId = ns.currentProject.getCachedProjectId();
-      const sessionChange = changes[`adminSession:${projectId}`];
-      const tokenChange = changes[`adminToken:${projectId}`];
-      if (!sessionChange && !tokenChange) return;
-      if (sessionChange || tokenChange?.oldValue?.token !== tokenChange?.newValue?.token) {
-        const resetResult = resetForAdminSession(sessionChange?.newValue || { id: adminSessionId }, Boolean(tokenChange?.newValue?.token));
-        resetResult?.catch?.(() => {});
-        if (!sessionChange) ns.quickLoginStateStorage?.clear().catch(() => {});
+      const key = (name) => activeScope ? ns.adminEnvironment.key(name, activeScope)
+        : name + ':' + ns.currentProject.getCachedProjectId();
+      const siteChange = changes[key('relations:appLoginSite')]?.newValue;
+      const input = $('studentAppSiteUrl');
+      if (siteChange && (siteChange.at > siteAt ||
+          (siteChange.at === siteAt && siteDraft && !siteChange.draft && siteChange.siteUrl &&
+           siteChange.siteUrl === normalizeAppSiteUrl(input?.value))) &&
+          input && isCurrent(sessionEpoch)) {
+        siteAt = siteChange.at;
+        pendingSiteEdit = null;
+        siteDraft = Boolean(siteChange.draft);
+        input.value = siteChange.draft || siteChange.siteUrl || input.value;
+        input.setAttribute('aria-invalid', String(!normalizeAppSiteUrl(input.value)));
+        renderStudentAppSiteSummary();
       }
-      hasAdminToken().catch(() => {});
+      const saved = activePreferenceKey && changes[activePreferenceKey];
+      if (saved?.newValue && isCurrent(sessionEpoch)) {
+        for (const [portKey, port] of Object.entries(saved.newValue)) {
+          if (typeof port !== 'string' || !userCard.validPort(port) || dirtyPreferences[portKey] ||
+              saved.oldValue?.[portKey] === port || preferences[portKey] === port) continue;
+          syncUserPort(portKey, normalizePort(port));
+        }
+      }
+      const session = changes[key('adminSession')];
+      const token = changes[key('adminToken')];
+      const cleared = changes.pluginCacheRevision;
+      if (!cleared && !session && token?.oldValue?.token === token?.newValue?.token) return;
+      const previous = context();
+      const edits = dirtyPreferences;
+      const site = pendingSiteEdit;
+      // 换账号后可能紧接着撤下凭证。异步恢复前也要保留新会话编号，供下一次清理核对。
+      resetState(session ? session.newValue : { id: previous.adminSessionId }, token && !token.newValue?.token ? false : null);
+      const epoch = sessionEpoch;
+      const reset = async () => {
+        if (cleared && !session) {
+          if (Object.keys(edits).length) await ns.quickLoginStateStorage.savePreferences(previous, edits);
+          if (site) await ns.quickLoginStateStorage.saveRelationSite(previous, site);
+        }
+        // 单独改 Token 仍撤掉原查询。迁移一次提交新会话和快照，按持久化会话及清理版本重读，
+        // 不依赖另一个窗口何时收到环境切换通知。普通登录同时写入空快照。
+        if (token && !session) await ns.quickLoginStateStorage?.clear(previous.scope, previous.adminSessionId, token);
+        if (isCurrent(epoch)) await restoreContext(!cleared);
+      };
+      reset().catch((error) => {
+        if (isCurrent(epoch)) setStatus('关系页更新失败。' + error.message, 'err');
+      });
     });
+  }
+
+  async function restoreContext(restoreQuery) {
+    const epoch = sessionEpoch;
+    const storage = ns.quickLoginStateStorage;
+    const [session, revision] = await Promise.all([
+      ns.adminLoginHistory?.getSession(activeScope), storage?.getCacheRevision?.(),
+    ]);
+    if (!isCurrent(epoch)) return;
+    adminSessionId = session?.id || '';
+    cacheRevision = revision ?? '';
+    await loadPersistedState(restoreQuery);
+    if (!isCurrent(epoch)) return;
+    restoreFormValues();
+    updateModeUI();
+    await Promise.all([loadStudentAppSiteUrl(), hasAdminToken()]);
+    if (!isCurrent(epoch)) return;
+    await completeSelectedContacts();
+    if (!isCurrent(epoch)) return;
+    if (state.teacher.activeStep === 0) restoreTenantSearch();
+    renderTeacherShell();
+    renderTeacherStudents();
+    renderStudentShell();
+    await renderRecent({ lookupContacts: restoreQuery });
+  }
+
+  async function reloadContext() {
+    if (!initialized) return;
+    resetState();
+    const epoch = sessionEpoch;
+    await restoreContext(true);
+    if (isCurrent(epoch)) await activate();
   }
 
   async function init() {
     if (initialized) return;
     initialized = true;
+    activeScope = ns.adminEnvironment?.current();
     bindAdminSessionChanges();
-    const epoch = sessionEpoch;
-    const session = await ns.adminLoginHistory?.getSession();
-    if (epoch === sessionEpoch) adminSessionId = session?.id || '';
-    await loadPersistedState();
     renderShell();
     bindEvents();
-    await loadStudentAppSiteUrl();
-    const section = $('quickLoginSection');
     state.expanded = true;
-    section?.classList.add('expanded');
+    $('quickLoginSection')?.classList.add('expanded');
     $('quickLoginHeader')?.setAttribute('aria-expanded', 'true');
-    restoreFormValues();
-    updateModeUI();
-    await hasAdminToken();
-    await completeSelectedContacts();
-    if (!state.teacher.selectedTenant && state.teacher.tenantKeyword) {
-      renderTenantList(state.teacher.tenantRecords);
+    const epoch = sessionEpoch;
+    try {
+      await restoreContext(true);
+    } catch (error) {
+      if (isCurrent(epoch)) setStatus('关系页读取失败。' + error.message, 'err');
     }
-    renderTeacherShell();
-    renderTeacherStudents();
-    renderStudentShell();
-    await renderRecent();
   }
 
-  async function resumeTeacherStudentQuery() {
+  async function resumePendingQuery() {
+    if (state.mode === 'student') {
+      if (state.student.relationPending && !state.student.relationLoading) await loadStudentRelationData();
+      return;
+    }
     const t = state.teacher;
-    if (!t.studentQueryPending || state.mode !== 'teacher' || !t.selectedTeacher || !t.selectedUser?.aiToken) return;
+    if (!t.studentQueryPending || !t.selectedTeacher || !t.selectedUser?.aiToken) return;
     if (!t.classIds.length) return loadTeacherRelations(t.selectedTeacher);
     return loadTeacherStudents(false, t.teacherDetailRequestId);
   }
 
   function activate() {
     if (activationPromise) return activationPromise;
+    const epoch = sessionEpoch;
     activationPromise = (async () => {
+      if (initialized && !persistenceReady) {
+        await restoreContext(true);
+        if (!isCurrent(epoch)) return;
+      }
       await hasAdminToken();
+      if (!isCurrent(epoch)) return;
       if (state.teacher.selectedTenant && !state.teacher.deptLoaded) await loadTeacherDepartments();
+      if (!isCurrent(epoch)) return;
       await rehydratePersistedSessions();
-      await resumeTeacherStudentQuery();
+      if (!isCurrent(epoch)) return;
+      await resumePendingQuery();
+      if (!isCurrent(epoch)) return;
       await completeSelectedContacts();
+      if (!isCurrent(epoch)) return;
       renderTeacherShell();
       renderTeacherStudents();
       renderStudentShell();
       await renderRecent();
-    })().finally(() => { activationPromise = null; });
+    })().finally(() => { if (epoch === sessionEpoch) activationPromise = null; });
     return activationPromise;
   }
 
-  const quickLoginUi = { init, activate, resetForAdminSession };
+  const quickLoginUi = { get writeNumber() { return writeNumber; }, init, activate, deactivate: saveInBackground, resetForAdminSession, flushPersistedState, reloadContext };
   ns.quickLoginUi = quickLoginUi;
   /* 截图/冒烟测试用：以假数据直渲染租户用户列表（不触网、不绑选择事件） */
   ns.quickLoginUiDebug = {
@@ -3802,7 +4435,8 @@
   };
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-      actionMeta,
+      actionMeta, cardOptions, onActionTargetChange, onActionTargetPortInput, onUserCardExtraClick,
+      performLoginAction, loadAccountUsers, selectStudentAccount,
       buildAiReviewUrl,
       buildRecentTeacherSelection,
       buildStudentCredentialsText,

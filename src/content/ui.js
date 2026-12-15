@@ -2,25 +2,30 @@
 (() => {
   'use strict';
 
-  const ns = globalThis.InternalDevToolkit || (globalThis.InternalDevToolkit = {});
-
-  const TOAST_ID = 'idt-toast';
-
-  function toast(message, { duration = 2200 } = {}) {
-    let el = document.getElementById(TOAST_ID);
-    if (!el) {
-      el = document.createElement('div');
-      el.id = TOAST_ID;
-      el.className = 'idt-toast';
-      document.body.appendChild(el);
-    }
-    el.textContent = message;
-    el.classList.add('idt-toast--show');
-    clearTimeout(el._idtTimer);
-    el._idtTimer = setTimeout(() => {
-      el.classList.remove('idt-toast--show');
-    }, duration);
+  const ns = globalThis.InternalDevToolkit;
+  ns.ui?.toast?.clear?.();
+  // 扩展重载后旧脚本可能已经失效，只回收插件上次注入的提示。
+  for (const host of document.querySelectorAll('[data-idt-toast-host]')) {
+    if (host.shadowRoot?.getElementById('idt-toast')) host.remove();
   }
 
+  const show = ns.toast.create(() => {
+    const parent = document.body || document.documentElement;
+    if (!parent) return null;
+    const host = document.createElement('div');
+    host.setAttribute('data-idt-toast-host', '');
+    const element = document.createElement('div');
+    element.id = 'idt-toast';
+    host.attachShadow({ mode: 'open' }).append(element);
+    parent.append(host);
+    return element;
+  }, (element) => element.getRootNode().host?.remove());
+
+  // 兼容原网页调用 toast(message, { duration })。
+  function toast(message, kind, options) {
+    if (kind && typeof kind === 'object') return show(message, kind.kind, kind);
+    return show(message, kind, options);
+  }
+  toast.clear = show.clear;
   ns.ui = { toast };
 })();

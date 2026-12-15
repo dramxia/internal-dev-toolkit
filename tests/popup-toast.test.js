@@ -1,65 +1,98 @@
-const assert = require('assert');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 
 const classes = new Set();
-const toastEl = {
-  textContent: '',
+const element = {
+  isConnected: true,
+  getRootNode: () => document,
+  setAttribute() {},
   classList: {
-    add(...names) {
-      names.forEach((name) => classes.add(name));
-    },
-    remove(...names) {
-      names.forEach((name) => classes.delete(name));
-    },
+    add: (...names) => names.forEach(name => classes.add(name)),
+    remove: (...names) => names.forEach(name => classes.delete(name)),
   },
 };
-
-let nextTimerId = 1;
-let timeoutCallCount = 0;
-let scheduledTimer = null;
-const clearedTimers = [];
-
-globalThis.document = {
-  getElementById(id) {
-    return id === 'globalToast' ? toastEl : null;
+const document = {
+  adoptedStyleSheets: [],
+  getElementById: id => id === 'globalToast' ? element : null,
+};
+const timers = [];
+const context = vm.createContext({
+  document, window: new EventTarget(),
+  CSSStyleSheet: class { replaceSync() {} },
+  setTimeout(callback, duration) {
+    const timer = { callback, duration };
+    timers.push(timer);
+    return timer;
   },
-};
-globalThis.setTimeout = (callback, duration) => {
-  timeoutCallCount += 1;
-  scheduledTimer = { id: nextTimerId, callback, duration };
-  nextTimerId += 1;
-  return scheduledTimer.id;
-};
-globalThis.clearTimeout = (timerId) => {
-  clearedTimers.push(timerId);
-};
-globalThis.InternalDevToolkit = {};
+  clearTimeout(timer) { timer.cleared = true; },
+});
+function load() {
+  for (const file of ['src/common/toast.js', 'src/popup/ui.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context, { filename: file });
+  }
+  return context.InternalDevToolkit.ui.toast;
+}
+const toast = load();
+function assertHidden() {
+  assert.equal(element.textContent, '');
+  for (const name of ['show', 'ok', 'err']) assert.equal(classes.has(name), false);
+}
 
-const modulePath = require.resolve('../src/popup/ui.js');
-delete require.cache[modulePath];
-require(modulePath);
+for (const [kind, expected] of [['err', 3200], ['ok', 1800], [undefined, 2200], ['unknown', 2200]]) {
+  toast('登录结果', kind);
+  assert.equal(element.textContent, '登录结果');
+  assert.ok(classes.has('show'));
+  assert.equal(classes.has('ok'), kind === 'ok');
+  assert.equal(classes.has('err'), kind === 'err');
+  assert.equal(timers.at(-1).duration, expected);
+  timers.at(-1).callback();
+  assertHidden();
+}
 
-const { toast } = globalThis.InternalDevToolkit.ui;
+toast('登录失败', 'err');
+const first = timers.at(-1);
+toast('登录失败', 'err');
+const second = timers.at(-1);
+assert.notEqual(second, first);
+assert.ok(first.cleared);
+first.callback();
+assert.equal(element.textContent, '登录失败');
+toast('已登录', 'ok');
+assert.ok(second.cleared);
+second.callback();
+assert.equal(element.textContent, '已登录');
+assert.ok(classes.has('ok') && !classes.has('err'));
+assert.equal(timers.at(-1).duration, 1800);
 
-toast('登录失败：账号或密码错误', 'err', { duration: 3200 });
-assert.equal(toastEl.textContent, '登录失败：账号或密码错误');
-assert.equal(classes.has('show'), true);
-assert.equal(classes.has('err'), true);
-assert.equal(scheduledTimer.duration, 3200, 'App 错误提示应使用调用方指定的关闭时间');
+for (const duration of [0, -1, 0.1, Infinity, NaN, 2 ** 31, '100', true, null, {}, Symbol()]) {
+  toast('登录失败', 'err', { duration });
+  assert.equal(timers.at(-1).duration, 3200);
+}
+toast('稍后再试', 'err', { duration: 900 });
+assert.equal(timers.at(-1).duration, 900);
+for (const empty of ['', ' \n ', null, undefined]) {
+  const count = timers.length;
+  const old = timers.at(-1);
+  toast(empty);
+  assert.ok(old.cleared);
+  assert.equal(timers.length, count);
+  assertHidden();
+  toast('下一条', 'info', null);
+  old.callback();
+  assert.equal(element.textContent, '下一条');
+}
 
-scheduledTimer.callback();
-assert.equal(toastEl.textContent, '');
-assert.equal(classes.has('show'), false, '定时结束后应隐藏错误提示');
-assert.equal(classes.has('err'), false);
-
-const timeoutCallsBeforePersistentError = timeoutCallCount;
-toast('需要持续展示的全局错误', 'err');
-assert.equal(toastEl.textContent, '需要持续展示的全局错误');
-assert.equal(classes.has('show'), true);
-assert.equal(timeoutCallCount, timeoutCallsBeforePersistentError, '未指定 duration 时不应创建错误关闭定时器');
-
-toast('', '');
-assert.equal(toastEl.textContent, '');
-assert.equal(classes.has('show'), false, '空提示应立即清理当前 toast');
-assert.ok(clearedTimers.length >= 3, '每次更新提示前都应清理旧定时器');
+const old = timers.at(-1);
+const reloaded = load();
+assert.ok(old.cleared);
+reloaded('重新加载后');
+old.callback();
+assert.equal(element.textContent, '重新加载后');
+assert.equal(document.adoptedStyleSheets.length, 1);
+context.window.dispatchEvent(new Event('pagehide'));
+assert.ok(timers.at(-1).cleared);
+assertHidden();
 
 console.log('popup toast duration tests passed');

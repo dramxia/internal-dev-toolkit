@@ -647,38 +647,6 @@
     .btn-full { width: 100%; margin-top: 10px; }
 
     /* ────────────────────────────────────────
-       FLOATING TOAST — 晨露胶囊
-    ──────────────────────────────────────── */
-    .toast {
-      position: fixed;
-      top: 12px;
-      left: 50%;
-      transform: translateX(-50%) translateY(-12px) scale(.97);
-      z-index: 1000;
-      max-width: calc(100% - 24px);
-      padding: 9px 16px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 500;
-      line-height: 1.4;
-      text-align: center;
-      background: rgba(253, 254, 252, .92);
-      color: var(--text-2);
-      border: 1px solid var(--border);
-      box-shadow: var(--shadow-md);
-      backdrop-filter: blur(12px);
-      opacity: 0;
-      pointer-events: none;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      transition: opacity var(--dur-med) var(--ease-breathe), transform var(--dur-med) var(--ease-spring);
-    }
-    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
-    .toast.ok  { background: rgba(240, 245, 238, .94); color: var(--success); border-color: rgba(74, 124, 89, .26); }
-    .toast.err { background: rgba(253, 245, 241, .94); color: var(--error);   border-color: rgba(176, 85, 47, .26); }
-
-    /* ────────────────────────────────────────
        TOKEN BOX — 晨露凭证卡
     ──────────────────────────────────────── */
     .token-shell {
@@ -1813,8 +1781,7 @@
       .quick-step-progress-track::after,
       .quick-progress-step,
       .quick-progress-step::before,
-      .quick-action-btn,
-      .toast { animation: none; transition: none; }
+      .quick-action-btn { animation: none; transition: none; }
     }
 
     /* Chrome 侧边栏可由用户拖动宽度，窄宽度下保持表单可读且不横向溢出。 */
@@ -2451,7 +2418,7 @@
     .quick-app-settings-edit { color: var(--sage-700); }
     .quick-app-settings[open] .quick-app-settings-edit { font-size: 0; }
     .quick-app-settings[open] .quick-app-settings-edit::after { content: '收起'; font-size: 11px; }
-    .quick-app-settings .quick-app-site-field { margin-bottom: 6px; }
+    .quick-app-settings .quick-app-site-field { margin-bottom: 6px; grid-template-columns: minmax(0, 1fr) auto; }
     #studentSection .student-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; }
     #studentSection .student-item-info { display: contents; }
     #studentSection .student-item-name { grid-column: 1; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2873,12 +2840,70 @@
     .hidden { display: none !important; }
 
     /* 动态列表直接更新；视图级过渡由 View Transition 统一处理。 */
+    .workspace-project:empty, .utility-open #startupStatus { display: none; }
+    #globalToast:empty { position: absolute; }
+    .admin-environment:not([hidden]) {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+      color: var(--sage-700);
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .admin-environment[data-environment="production"] { color: #994322; }
+    .admin-environment [role="group"]:not([hidden]) { display: flex; gap: 4px; margin-left: auto; }
+    .admin-environment .btn { padding: 6px 12px; min-height: 32px; }
+    .admin-environment [aria-pressed="true"] { color: white; background: var(--sage-600); }
+    .admin-environment [aria-pressed="true"][data-environment="production"] { background: #994322; }
+    .admin-environment [hidden] { display: none; }
+    .relations-pending :is(#panel-quick, #utility-quick-history),
+    .environment-pending :is(#panel-admin, #panel-quick, #utility-admin-history, #utility-admin-token, #utility-quick-history) {
+      visibility: hidden;
+    }
+    .settings-item, #startupStatus {
+      padding: 16px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--panel);
+    }
+    .settings-item + .settings-item { margin-top: 16px; }
+    #legacyRecovery { margin: 8px 12px; }
+    #legacyRecovery summary { cursor: pointer; padding: 10px; font-weight: 600; color: var(--sage-700); }
+    #legacyRecovery .workspace-note { display: block; margin: 8px 0; }
+    .settings-item h2 { font-size: 15px; }
+    .settings-item p, .cache-scope, #startupStatus {
+      color: var(--text-2);
+      line-height: 1.7;
+      font-size: 13px;
+      margin-top: 8px;
+      overflow-wrap: anywhere;
+    }
+    #clearCacheDialog[open] { display: flex; flex-direction: column; }
+    .cache-scope { overflow-y: auto; }
+    .cache-scope dt { margin-top: 12px; font-weight: 600; color: var(--text-1); }
+    .cache-scope dd + dd { margin-top: 6px; }
+    @media (max-width: 480px) {
+      .workspace-project { display: none; }
+      .workspace-header { column-gap: 8px; }
+      .workspace-header-actions { gap: 2px; }
+      .workspace-title-row { gap: 4px; }
+    }
+    @media (max-width: 376px) {
+      .workspace-header-actions { grid-row: 1; }
+      .workspace-heading, .workspace-title-row { display: contents; }
+      .workspace-title { grid-column: 2; grid-row: 1; font-size: 16px; }
+      .workspace-status { grid-column: 3; grid-row: 2; justify-self: end; }
+      .workspace-path { grid-row: 2; }
+    }
   </style>
 </head>
 <body>
 
   <!-- 统一悬浮提示（不占内容空间） -->
-  <div class="toast" id="globalToast"></div>
+  <div class="toast" id="globalToast" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <!-- ═══════════ TASK WORKSPACE HEADER ═══════════ -->
   <header class="workspace-header">
@@ -2899,14 +2924,40 @@
       <button class="workspace-icon-btn" id="workspaceTokenBtn" type="button" title="Token" aria-label="Token" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l4 4M14 6l4 4"/></svg>
       </button>
+      <button class="workspace-icon-btn" id="workspaceSettingsBtn" type="button" title="设置" aria-label="设置" data-utility-id="settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.6 2.6 2.1 1.2 2.5-.8 2 3.5-1.9 1.9v3.2l1.9 1.9-2 3.5-2.5-.8-2.1 1.2L14 22h-4l-.6-2.6-2.1-1.2-2.5.8-2-3.5 1.9-1.9v-3.2L2.8 8.5l2-3.5 2.5.8 2.1-1.2Z"/><circle cx="12" cy="12" r="3.4"/></svg>
+      </button>
+    </div>
+    <div class="admin-environment" id="adminEnvironmentBar" hidden>
+      <span id="adminEnvironmentLabel" role="status"></span>
+      <div id="adminEnvironmentOptions" role="group" aria-label="切换后台环境" hidden>
+        <button class="btn btn-ghost" type="button" data-environment="test" aria-pressed="false">测试</button>
+        <button class="btn btn-ghost" type="button" data-environment="production" aria-pressed="false">生产</button>
+      </div>
+      <button class="btn btn-ghost" id="retryEnvironmentBtn" type="button" hidden>重试</button>
     </div>
   </header>
 
   <main class="workspace-main" id="workspaceMain">
+    <p id="startupStatus" role="status" hidden>正在连接后台… 如长时间没有响应，可在设置中重新加载扩展。</p>
     <div class="panels">
 
     <!-- ── PANEL A : Admin ── -->
     <div class="panel active" id="panel-admin">
+
+      <details class="section-block" id="legacyRecovery" hidden>
+        <summary>恢复旧版数据</summary>
+        <div class="section-content">
+          <p class="workspace-note">先在上方选择原后台环境，再填写旧版使用的完整接口地址。已有账号优先保留，其他账号可从登录历史应用。</p>
+          <label class="field-label" for="legacyAddress">原后台地址</label>
+          <div class="field"><input class="field-input" id="legacyAddress" type="url" autocomplete="off" list="legacyAddresses" placeholder="https://…"></div>
+          <datalist id="legacyAddresses"></datalist>
+          <label class="field-label" for="legacyAccount">原后台账号（只手填 Token 时留空）</label>
+          <div class="field"><input class="field-input" id="legacyAccount" type="text" autocomplete="off"></div>
+          <label class="workspace-note"><input type="checkbox" id="legacyUnknown"> 我确认缺少来源的旧记录都属于上述环境、地址和账号。账号留空表示只手填 Token</label>
+          <button type="button" class="btn btn-primary btn-full" id="recoverLegacyBtn">恢复到当前环境</button>
+        </div>
+      </details>
 
       <!-- Section: credentials + login -->
       <div class="section-block expanded" id="adminPanelSection">
@@ -3007,7 +3058,7 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>
             </button>
             <div class="token-box empty" id="domainValue" contenteditable="true" role="textbox" aria-multiline="true"
-              data-placeholder="点击此处输入域名，如 https://gpt-admin-pre.hwzxs.com"></div>
+              data-placeholder="输入当前环境的 API 地址"></div>
             <div class="token-meta"    id="domainUpdated"></div>
           </div>
 
@@ -3018,7 +3069,7 @@
 
           <div class="callout">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4M6.6 6.6l2.1 2.1M15.3 15.3l2.1 2.1M6.6 17.4l2.1-2.1M15.3 8.7l2.1-2.1"/></svg> 修改后端域名后，API 登录与师生查询都将使用该地址。
-            留空则恢复项目默认域名
+            留空则恢复当前环境默认域名
             <code id="domainDefaultHint"></code>
           </div>
 
@@ -3074,11 +3125,11 @@
                   <option value="teacher">教师</option>
                   <option value="student">学生</option>
                 </select>
-                <label class="quick-sr-only" for="quickHistoryEnvFilter">按环境筛选</label>
+                <label class="quick-sr-only" for="quickHistoryEnvFilter">按登录目标筛选</label>
                 <select class="field-input" id="quickHistoryEnvFilter">
-                  <option value="">全部环境</option>
-                  <option value="online">线上</option>
-                  <option value="local">本地</option>
+                  <option value="">全部目标</option>
+                  <option value="online">租户网站</option>
+                  <option value="local">本地服务</option>
                 </select>
               </div>
               <div class="recent-list quick-recent-list" id="recentList" aria-live="polite">
@@ -3221,6 +3272,7 @@
                       <label class="quick-sr-only" for="studentAppSiteUrl">APP 站点地址</label>
                       <input class="field-input" id="studentAppSiteUrl" type="text" autocomplete="off"
                         placeholder="http://localhost:5173" aria-invalid="false">
+                      <button type="button" class="btn btn-ghost quick-secondary-btn" id="studentAppSiteConfirm">确认地址</button>
                     </div>
                   </details>
                   <div class="list hidden" id="studentList" role="list"></div>
@@ -3620,10 +3672,45 @@
       </section>
     </div><!-- /panel-component -->
     </div><!-- /panels -->
-    <div class="utility-host" id="utilityHost"></div>
+    <div class="utility-host" id="utilityHost">
+      <section class="utility-screen" id="utility-settings" data-utility-id="settings" aria-label="设置" hidden>
+        <div class="settings-item">
+          <h2>重新加载扩展</h2>
+          <p>等待所有已打开的侧栏保存查询进度和设置。若侧栏关闭，点击浏览器工具栏中的扩展图标即可重新打开。</p>
+          <button class="btn btn-primary btn-full" type="button" id="reloadExtensionBtn">重新加载</button>
+          <div id="reloadWarning" hidden>
+            <p id="reloadWarningText" role="alert"></p>
+            <button class="btn btn-danger btn-full" type="button" id="continueReloadBtn">仍然重新加载</button>
+          </div>
+        </div>
+        <div class="settings-item">
+          <h2>清除插件缓存</h2>
+          <p>同时清理测试和生产环境，以及高校、APP、组件定位和接口模拟的临时数据。确认前可查看明细。</p>
+          <button class="btn btn-danger btn-full" type="button" id="clearPluginCacheBtn" aria-haspopup="dialog">清除缓存</button>
+        </div>
+      </section>
+    </div>
   </main>
 
   <nav class="workspace-dock" id="workspaceDock" aria-label="工具任务"></nav>
+
+  <dialog class="admin-verification-dialog" id="clearCacheDialog" aria-labelledby="clearCacheTitle" aria-describedby="cacheScope">
+    <h2 id="clearCacheTitle">清除所有插件缓存？</h2>
+    <dl class="cache-scope" id="cacheScope" tabindex="0">
+      <dt>将清除</dt>
+      <dd>测试和生产两个环境下，所有项目、账号和登录目标的师生查询条件、已选项、分页、结果、快照、反查记录及临时会话，包括旧版和未归类的查询缓存。</dd>
+      <dd>高校教师列表、APP 学校列表及临时查询状态。</dd>
+      <dd>所有标签页和开发者工具的接口捕获日志，以及组件定位的源码缓存、文档索引和临时快照。</dd>
+      <dt>将保留</dt>
+      <dd>账号密码、登录状态和历史、最近使用、站点、端口、偏好、定位开关和编辑器设置。</dd>
+      <dd>手动保存或导入的接口模拟规则和各项开关。已启用的功能可继续使用。</dd>
+      <dd>网站数据、浏览器缓存及其他扩展保持原状。</dd>
+    </dl>
+    <div class="btn-row">
+      <button class="btn btn-ghost" id="cancelClearCacheBtn" type="button" autofocus>取消</button>
+      <button class="btn btn-danger" id="confirmClearCacheBtn" type="button">确认清除</button>
+    </div>
+  </dialog>
 
   <dialog class="admin-verification-dialog" id="adminVerificationDialog" aria-labelledby="adminVerificationTitle" aria-describedby="adminVerificationHint">
     <form id="adminVerificationForm" novalidate>

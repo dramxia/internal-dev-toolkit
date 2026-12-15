@@ -98,11 +98,11 @@
       (options.roleLabel ? '<span class="list-item-role">' + escapeHtml(options.roleLabel) + '</span>' : '') +
       '<span class="quick-user-selected"' + (options.selected ? '' : ' hidden') + '>' + icons.check + '</span></span>' +
       (details ? '<span class="list-item-meta" title="' + escapeHtml(details) + '">' + escapeHtml(details) + '</span>' : '') + '</span></' + tag + '>' +
-      '<label class="quick-user-env-field"><select class="quick-user-env-select" aria-label="' + escapeHtml(name) + '的登录环境" data-card-disabled="' + Boolean(unavailable) + '"' + disabledAttr(unavailable || options.busy) + '>' +
-      '<option value="online">线上环境</option><option value="local">本地环境</option></select><span class="quick-user-env-chevron">' + icons.chevronDown + '</span></label>' +
+      '<label class="quick-user-env-field"><select class="quick-user-env-select" aria-label="' + escapeHtml(name) + '的登录目标" data-card-disabled="' + Boolean(unavailable) + '"' + disabledAttr(unavailable || options.busy) + '>' +
+      '<option value="online">租户网站</option><option value="local">本地服务</option></select><span class="quick-user-env-chevron">' + icons.chevronDown + '</span></label>' +
       '<div class="quick-user-phone-row">' + (phone ? '<span class="quick-user-phone">' + escapeHtml(phone) + '</span>' +
       '<button class="quick-user-phone-copy" type="button" data-phone="' + escapeHtml(phone) + '" data-copied="false" aria-label="复制' + escapeHtml(name) + '的手机号" title="复制手机号">' + icons.clipboard + '</button>' : '<span class="quick-user-phone-missing">未提供手机号</span>') + '</div>' +
-      '<label class="quick-user-port-field hidden" title="本地端口"><span>端口</span><input class="quick-user-port" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="' + escapeHtml(name) + '的本地端口" data-card-disabled="' + Boolean(unavailable) + '"' + disabledAttr(unavailable || options.busy) + '></label></div>' +
+      '<label class="quick-user-port-field hidden" title="本地服务端口"><span>端口</span><input class="quick-user-port" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="' + escapeHtml(name) + '的本地服务端口" data-card-disabled="' + Boolean(unavailable) + '"' + disabledAttr(unavailable || options.busy) + '></label></div>' +
       (options.duties?.length ? '<div class="quick-user-duties">' + options.duties.map(escapeHtml).join(' · ') + '</div>' : '') +
       (options.time ? '<div class="quick-user-time">' + escapeHtml(options.time) + '</div>' : '') +
       (options.note ? '<div class="quick-user-note">' + escapeHtml(options.note) + '</div>' : '') +
@@ -150,6 +150,8 @@
     if (!state || !menu || trigger?.disabled) return;
     if (state.card === card) { closeMenu(card); return; }
     closeMenu(null, false, doc);
+    if (!card.isConnected || !trigger?.isConnected) return;
+    ns.ui?.closeActionMenu?.(false);
     state.card = card; state.menu = menu; state.trigger = trigger;
     menu.hidden = false;
     if (typeof menu.showPopover === 'function') menu.showPopover();
@@ -162,6 +164,13 @@
     if (!doc?.addEventListener || documents.has(doc)) return;
     const state = { card: null, menu: null, trigger: null };
     documents.set(doc, state);
+    if (doc.defaultView?.MutationObserver) {
+      const observer = new doc.defaultView.MutationObserver(() => {
+        if (state.card && (!state.card.contains(state.trigger) || !state.card.contains(state.menu) ||
+            !state.trigger.isConnected || !state.trigger.getClientRects().length)) closeMenu(null, false, doc);
+      });
+      observer.observe(doc.body, { childList: true, subtree: true, attributeFilter: ['hidden', 'class'] });
+    }
     doc.addEventListener('click', (event) => {
       const trigger = event.target.closest?.('.quick-user-more-btn');
       if (trigger) {
@@ -206,6 +215,7 @@
     const port = validPort(rawPort) ? normalizePort(rawPort) : rawPort;
     container.dataset.env = normalizedEnv;
     container.dataset.localPort = port;
+    if (validPort(port)) container.dataset.validLocalPort = port;
     const select = container.querySelector('.quick-user-env-select');
     if (select) select.value = normalizedEnv;
     container.querySelector('.quick-user-port-field')?.classList.toggle('hidden', normalizedEnv !== 'local');
@@ -219,7 +229,7 @@
       container.querySelectorAll(selector).forEach((button) => {
         button.dataset.env = normalizedEnv;
         button.dataset.localPort = port;
-        if (selector === '.action-btn') button.setAttribute('aria-label', button.dataset.baseLabel + '（' + (normalizedEnv === 'local' ? '本地端口 ' + port : '线上') + '）');
+        if (selector === '.action-btn') button.setAttribute('aria-label', button.dataset.baseLabel + '（' + (normalizedEnv === 'local' ? '本地服务端口 ' + port : '租户网站') + '）');
       });
     }
     const state = container.ownerDocument && stateFor(container.ownerDocument);
@@ -283,11 +293,19 @@
     if (!container) return;
     installEvents(doc);
     container.classList.add('list-item', 'quick-user-card', 'quick-action-row', 'quick-target-container');
+    if (options.preferenceKey) {
+      container.dataset.preferenceKey = options.preferenceKey;
+      container.dataset.portKey = options.portKey;
+    }
+    if (options.recordEnv) container.dataset.recordEnv = options.recordEnv;
     const signature = JSON.stringify(Object.assign({}, options, { busy: undefined, pendingAction: undefined }));
     if (container.dataset.cardSignature !== signature) {
       closeMenu(container);
       container.dataset.cardSignature = signature;
       container.innerHTML = content(options);
+      syncTarget(container, options.meta?.env, normalizePort(options.meta?.localPort));
+    } else if (options.selected && container.dataset.env !== normalizeEnv(options.meta?.env)) {
+      // 手动改过摘要后，再从列表选回原目标时渲染签名可能与上次相同。
       syncTarget(container, options.meta?.env, normalizePort(options.meta?.localPort));
     }
     setBusy(container, options.busy);
@@ -300,7 +318,7 @@
     render(container, options, doc);
     return container;
   }
-  const userCard = { create, render, syncTarget, validateTarget, setSelected, setBusy, setActionPending, toggleMenu, closeMenu, markPhoneCopied, normalizeEnv, normalizePort, icons, DEFAULT_DEV_PORT };
+  const userCard = { create, render, syncTarget, validateTarget, setSelected, setBusy, setActionPending, toggleMenu, closeMenu, markPhoneCopied, normalizeEnv, normalizePort, validPort, icons, DEFAULT_DEV_PORT };
   ns.userCard = userCard;
   if (typeof module !== 'undefined' && module.exports) module.exports = userCard;
 })();

@@ -10,6 +10,19 @@
   const projectChecks = new Map();
   const htmlIndexes = new Map();
   const vueIndexes = new Map();
+  let cacheGeneration = 0;
+  ns.clearComponentCache = () => {
+    cacheGeneration++;
+    snapshots.clear();
+    htmlIndexes.clear();
+    vueIndexes.clear();
+    projectChecks.clear();
+    ns.componentRuntime?.clearCache?.();
+    IDTComponentSources.clearSourceCache();
+  };
+  function checkCache(generation) {
+    if (generation !== cacheGeneration) throw new Error('定位缓存已清除，请重新选择组件');
+  }
   const MAX_HTML_BYTES = 8 * 1024 * 1024;
   const CHECK_INTERVAL = 15000;
   const retryDelay = (failures) => Math.min(1000 * 2 ** Math.min(Math.max(0, failures - 1), 4), CHECK_INTERVAL);
@@ -209,6 +222,7 @@
   }
 
   async function startTab(tabId, origin, explicit, previous = {}) {
+    const started = cacheGeneration;
     if (uninstalling) throw new Error('辅助程序正在卸载，请稍候');
     const { tab, settings } = await assertTarget(tabId, origin, explicit);
     if (!await originEnabled(origin)) return readState(tabId);
@@ -246,7 +260,7 @@
             if (sources.size < 12) sources.set(JSON.stringify(source), { source, scripts: result.scripts });
           }
         }
-        const resolved = await withTimeout(Promise.allSettled([...sources.values()].map(({ source, scripts }) => IDTComponentSources.resolveComponentSource(source, origin, scripts))), 8000, '组件源码读取超时，请点击「检查连接」重试');
+        const resolved = started !== cacheGeneration ? [] : await withTimeout(Promise.allSettled([...sources.values()].map(({ source, scripts }) => IDTComponentSources.resolveComponentSource(source, origin, scripts))), 8000, '组件源码读取超时，请点击「检查连接」重试');
         for (const result of resolved) if (result.status === 'fulfilled' && result.value?.file) hints.add(result.value.file);
         try {
           ({ project } = await nativeRequest('identifyProject', {
@@ -257,7 +271,7 @@
           if (!frameworks.length && error.code === 'COMPONENT_HTML_NOT_FOUND' && !origin.startsWith('file:')) return waitForPage();
           throw error;
         }
-        projectChecks.set(projectCheckKey(origin, project.html), { projectId: project.id, project, promise: Promise.resolve({ project }), checkedAt: Date.now(), nextAt: Date.now() + CHECK_INTERVAL, failures: 0 });
+        if (started === cacheGeneration) projectChecks.set(projectCheckKey(origin, project.html), { projectId: project.id, project, promise: Promise.resolve({ project }), checkedAt: Date.now(), nextAt: Date.now() + CHECK_INTERVAL, failures: 0 });
       }
       if (uninstalling) throw new Error('辅助程序正在卸载，请稍候');
       const state = { ...initial, status: 'on', project, frameworks, retryAt: 0, retryCount: 0 };
@@ -324,7 +338,13 @@
           const restored = await writeState(tabId, { ...state, status: 'on', retryAt: 0, retryCount: 0, error: '' });
           return sender?.frameId > 0 ? {} : watchState(restored);
         }
-      } catch (error) { await pause(tabId, error.message); throw error; }
+      } catch (error) {
+        // 旧文档的检查可能在刷新提交后才报错。保留原项目，由排队中的导航事件核对服务。
+        const current = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+        if (current?.documentId !== frame.documentId) return {};
+        await pause(tabId, error.message);
+        throw error;
+      }
       return sender?.frameId > 0 ? {} : watchState(state);
     }
     if (sender?.frameId > 0) return {};
@@ -337,9 +357,10 @@
     return (await chrome.tabs.query({})).filter((tab) => policy.pageKey(tab.pendingUrl || tab.url) === origin);
   }
 
-  async function setOriginEnabled(tabId, origin, enabled) {
+  async function setOriginEnabled(tabId, origin, enabled, saved) {
     await assertTarget(tabId, origin, true);
     await chrome.storage.local.set({ [policy.ORIGIN_PREFIX + origin]: enabled });
+    saved();
     if (!enabled) {
       projectChecks.delete(origin);
       projectChecks.delete(projectCheckKey(origin, true));
@@ -361,7 +382,7 @@
     return current?.value || {};
   }
 
-  function toggleOrigin(tabId, origin, enabled) {
+  function toggleOrigin(tabId, origin, enabled, saved) {
     return lock(`origin:${origin}`, async () => {
       const toggle = { enabled };
       originToggles.set(origin, toggle);
@@ -369,7 +390,7 @@
       notify();
       try {
         toggle.previousEnabled = await originEnabled(origin);
-        return await setOriginEnabled(tabId, origin, enabled);
+        return await setOriginEnabled(tabId, origin, enabled, saved);
       } finally {
         originToggles.delete(origin);
         notify();
@@ -390,15 +411,20 @@
   }
 
   async function resolvePageSource(source, state, scripts) {
+    const started = cacheGeneration;
     if (source?.vueElement?.length && !source.line) {
       const request = { origin: state.origin, projectId: state.project.id, file: source.file };
       const key = `${state.project.id}:${source.file}`;
       const previous = vueIndexes.get(key);
-      const fallback = () => IDTComponentSources.resolveComponentSource(source, state.origin, scripts);
+      const fallback = () => {
+        checkCache(started);
+        return IDTComponentSources.resolveComponentSource(source, state.origin, scripts);
+      };
       let part;
       try { part = await nativeRequest('readVueSource', { ...request, revision: previous?.revision }); }
       catch (_) { return fallback(); /* 某一层依赖缺少原始 .vue 文件时，仍可使用其他组件的位置。 */ }
       const { file, revision, size } = part;
+      checkCache(started);
       vueIndexes.delete(key);
       if (size > MAX_HTML_BYTES) return fallback();
       let index = previous?.revision === revision ? previous.index : null;
@@ -416,6 +442,7 @@
         try { index = IDTVueSource.indexVueTemplate(code); }
         catch (_) { return fallback(); }
       }
+      checkCache(started);
       let bytes = [...vueIndexes.values()].reduce((sum, entry) => sum + entry.size, 0);
       while (vueIndexes.size && (vueIndexes.size >= 8 || bytes + size > MAX_HTML_BYTES)) {
         const oldest = vueIndexes.keys().next().value;
@@ -436,6 +463,7 @@
       throw error;
     }
     const { file, revision, size } = part;
+    checkCache(started);
     htmlIndexes.delete(source.htmlUrl);
     let index = previous?.file === file && previous.revision === revision && previous.encoding === source.encoding ? previous.index : null;
     if (!index && size <= MAX_HTML_BYTES) {
@@ -453,6 +481,7 @@
       index = IDTHtmlSource.indexHtml(html);
     }
     if (index) {
+      checkCache(started);
       let cachedBytes = [...htmlIndexes.values()].reduce((sum, entry) => sum + entry.size, 0);
       while (htmlIndexes.size >= 4 || cachedBytes + size > MAX_HTML_BYTES) {
         const oldest = htmlIndexes.keys().next().value;
@@ -466,6 +495,7 @@
   }
 
   async function inspect(sender, payload) {
+    const started = cacheGeneration;
     const tabId = sender.tab?.id;
     const state = await readState(tabId);
     if (state.status !== 'on' || state.generation !== payload.generation || !policy.matchesPage(state.origin, sender.url)) throw new Error('当前页面的组件定位已停止');
@@ -487,6 +517,7 @@
       }
     }
     const id = token();
+    checkCache(started);
     let entries = snapshots.get(tabId);
     if (!entries) { entries = new Map(); snapshots.set(tabId, entries); }
     const entry = { generation: state.generation, documentId: sender.documentId, frameId: sender.frameId || 0, created: Date.now(), rawComponents: result.components, scripts: result.scripts };
@@ -503,6 +534,7 @@
   }
 
   async function useSnapshot(sender, payload, action) {
+    const started = cacheGeneration;
     const tabId = sender.tab?.id;
     const state = await readState(tabId);
     const entry = snapshots.get(tabId)?.get(payload.snapshotId);
@@ -519,6 +551,7 @@
     try {
       assertHostReady(await readyHost());
       let result;
+      checkCache(started);
       if (action === 'agentSource') entry.agentAttempted = true;
       try { result = await nativeRequest(action, { origin: state.origin, projectId: state.project.id, source, ...taskOptions }); }
       catch (error) {
@@ -532,6 +565,7 @@
         if (openingState.status !== 'on') throw Object.assign(new Error('正在等待开发服务恢复，恢复后会自动启用定位。'), { code: 'COMPONENT_SERVER_OFFLINE' });
         const frame = await chrome.webNavigation.getFrame({ tabId, frameId: sender.frameId || 0 });
         if (entry.documentId && entry.documentId !== frame?.documentId) throw new Error('页面已经切换，请重新选择组件');
+        checkCache(started);
         const rawSource = entry.rawComponents?.[payload.index]?.source;
         const refreshedSource = rawSource ? await resolvePageSource(rawSource, openingState, entry.scripts) : source;
         if (!refreshedSource?.file) throw new Error('此组件尚未提供源码位置');
@@ -563,7 +597,7 @@
     }
   }
 
-  async function handle(msg, sender) {
+  async function handle(msg, sender, saved = () => {}) {
     const payload = msg.payload || {};
     if (msg.type === 'COMPONENT_DOCUMENT_READY') {
       if (!sender.tab?.id) return {};
@@ -635,6 +669,7 @@
       case 'COMPONENT_CLEAR_EDITOR': {
         assertHostReady(await readyHost());
         const result = await nativeRequest('clearEditor');
+        saved();
         if ((await policy.getSettings()).clickAction === 'open') await pauseAll('请先选择编辑器，再启动当前页面');
         return result;
       }
@@ -642,6 +677,7 @@
         const previousSettings = await policy.getSettings();
         const settings = policy.normalizeSettings(payload);
         await chrome.storage.local.set({ [policy.SETTINGS_KEY]: settings });
+        saved();
         // 编辑器和发送偏好由后台在提交时读取，保存时保留页面中的草稿。
         if (['clickAction', 'origins', 'openShortcut', 'menuShortcut'].every((key) => JSON.stringify(previousSettings[key]) === JSON.stringify(settings[key]))) return { settings };
         const all = await chrome.storage.session.get(null);
@@ -661,15 +697,22 @@
         }
         return { settings };
       }
-      case 'COMPONENT_START': return toggleOrigin(payload.tabId, payload.origin, true);
-      case 'COMPONENT_STOP': return toggleOrigin(payload.tabId, payload.origin, false);
+      case 'COMPONENT_START': return toggleOrigin(payload.tabId, payload.origin, true, saved);
+      case 'COMPONENT_STOP': return toggleOrigin(payload.tabId, payload.origin, false, saved);
       default: throw new Error('未知组件定位操作');
     }
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     if (!msg?.type?.startsWith('COMPONENT_') || msg.type === 'COMPONENT_STATE_CHANGED') return false;
-    handle(msg, sender).then((result) => respond({ ...result, ok: true })).catch((error) => respond({ ok: false, error: error.message }));
+    // 开关和设置落盘后，识别项目、安装脚本仍可能失败。界面继续显示运行错误。
+    let persisted = false;
+    const run = () => handle(msg, sender, () => { persisted = true; });
+    const key = ['COMPONENT_CHOOSE_EDITOR', 'COMPONENT_CLEAR_EDITOR'].includes(msg.type) ? 'editor'
+      : msg.type === 'COMPONENT_SAVE_SETTINGS' ? policy.SETTINGS_KEY : '';
+    const operation = key ? lock(key, run) : run();
+    operation.then(result => respond({ ...result, ok: true }))
+      .catch(error => respond({ ok: false, error: error.message, persisted }));
     return true;
   });
   chrome.tabs.onRemoved.addListener((tabId) => { snapshots.delete(tabId); chrome.storage.session.remove(tabKey(tabId)).catch(() => {}); });

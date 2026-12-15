@@ -38,9 +38,23 @@
       account: String(value.account ?? ''),
       deptId: String(value.deptId ?? ''),
       deptName: String(value.deptName ?? ''),
-      tenantId: String(value.tenantId ?? ''),
+      tenantId: pickFirstString(value.tenantId, value.user?.tenantId),
       accessKey: String(value.accessKey ?? ''),
       roleName: String(value.roleName ?? '') || (Array.isArray(value.roleNameList) ? value.roleNameList.join('、') : ''),
+    };
+  }
+
+  // 只有按租户查询的用户列表允许用查询条件补足缺失编号。
+  function tenantUser(value, selected) {
+    const user = normalizeUser(value);
+    const selectedId = pickFirstString(selected?.tenantId);
+    const tenantId = user.tenantId || selectedId;
+    const owner = tenantId && tenantId === selectedId ? selected : {};
+    return {
+      ...user, tenantId,
+      tenantName: pickFirstString(owner.tenantName, value.tenantName),
+      domain: pickFirstString(owner.domain, value.domain, value.tenantDomain),
+      industry: owner.industry === '' ? value.industry ?? '' : owner.industry ?? value.industry ?? '',
     };
   }
 
@@ -56,7 +70,7 @@
       userId: pickFirstString(value.userId),
       username: pickFirstString(value.username, value.userName, value.name),
       account: pickFirstString(value.account, value.phone, value.mobile),
-      tenantId: pickFirstString(value.tenantId),
+      tenantId: pickFirstString(value.tenantId, value.user?.tenantId),
       tenantName: pickFirstString(value.tenantName),
       domain: pickFirstString(value.domain, value.tenantDomain),
       phone: resolveUserPhone(value),
@@ -71,7 +85,7 @@
 
   function normalizeTenant(value = {}) {
     return {
-      tenantId: String(value.tenantId ?? value.id ?? ''),
+      tenantId: pickFirstString(value.tenantId, value.id),
       tenantName: String(value.tenantName ?? value.name ?? ''),
       domain: String(value.domain ?? ''),
       contactName: String(value.contactName ?? ''),
@@ -255,7 +269,7 @@
       id: pickFirstString(value.id, value.teacherId, value.userId, nestedUser?.userId, nestedUser?.id),
       tmbId: pickFirstString(value.tmbId),
       userId: pickFirstString(value.userId, nestedUser?.userId),
-      tenantId: pickFirstString(value.tenantId),
+      tenantId: pickFirstString(value.tenantId, value.user?.tenantId),
       name: pickFirstString(value.name, value.teacherName, value.realName, nestedUser?.name, nestedUser?.username, value.username, value.userName, value.nickName),
       account: pickFirstString(value.account, value.phone, value.mobile, value.userAccount, value.loginAccount, nestedUser?.phone, nestedUser?.mobile, nestedUser?.account),
       phone: resolveUserPhone(value),
@@ -275,7 +289,7 @@
           : (value.schoolDept && typeof value.schoolDept === 'object' ? value.schoolDept : null));
     return {
       id: pickFirstString(value.id, value.studentId, value.userId),
-      tenantId: pickFirstString(value.tenantId),
+      tenantId: pickFirstString(value.tenantId, value.user?.tenantId),
       tenantName: pickFirstString(value.tenantName, value.schoolName),
       name: pickFirstString(value.name, value.studentName, value.realName, value.username, value.userName),
       code: pickFirstString(value.code, value.studentCode, value.studentNo, value.account, value.userAccount),
@@ -305,6 +319,9 @@
     if (!raw) return { url: '', origin: '', token: '' };
     try {
       const parsed = new URL(raw);
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+        return { url: raw, origin: '', token: '' };
+      }
       let token = parsed.searchParams.get('token') || '';
       token = token.replace(/^Bearer\s+/i, '').trim();
       return { url: raw, origin: parsed.origin, token };
@@ -620,13 +637,13 @@
   // 返回全部候选，不替调用方擅自选择同名/同账号记录。
   function matchStudentCandidates(account, students = []) {
     const a = account && typeof account === 'object' ? account : {};
-    const accountTenant = normalizeClassText(a.tenantId);
+    const accountTenant = pickFirstString(a.tenantId);
     const username = normalizeClassText(a.username);
     const loginAccount = normalizeClassText(a.account);
     const source = Array.isArray(students) ? students : [];
     const tenantScoped = accountTenant
       ? source.filter((student) => {
-          const tenantId = normalizeClassText(student?.tenantId);
+          const tenantId = pickFirstString(student?.tenantId);
           return tenantId === accountTenant;
         })
       : source;
@@ -709,12 +726,14 @@
           if (!user || typeof user !== 'object') continue;
           const tmbId = pickFirstString(user.tmbId, user.id);
           const userId = pickFirstString(user.userId);
-          const key = tmbId || userId;
-          if (!key) continue;
+          const id = tmbId || userId;
+          if (!id) continue;
+          const tenantId = pickFirstString(user.tenantId, assignment.tenantId, row.tenantId);
+          const key = JSON.stringify([tenantId, id]);
           let teacher = teachers.get(key);
           if (!teacher) {
             teacher = {
-              id: key,
+              id, tenantId,
               tmbId,
               userId,
               name: pickFirstString(user.userName, user.name, user.teacherName, user.realName),
@@ -840,6 +859,7 @@
     resolveUserPhone,
     normalizeTenant,
     normalizeUser,
+    tenantUser,
     normalizeAccount,
     normalizeDept,
     flattenDeptOptions,

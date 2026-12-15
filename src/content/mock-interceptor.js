@@ -12,9 +12,21 @@
   // 存储 mock 规则和接口记录
   let mockRules = [];
   let requestLog = [];
+  let clearedAt = 0;
   let disabledKeys = new Set(); // 被禁监的接口 key（method + ' ' + 无 query/hash 的 url）
   let mockEnabled = true; // 接口 Mock 总开关：关闭后页面 hook 不拦截、不上报
   const MAX_LOG_SIZE = 100; // 最多保留 100 条记录
+
+  function applyClear(time) {
+    if (!(time > clearedAt)) return;
+    clearedAt = time;
+    requestLog = requestLog.filter(record => record.startedAt > time);
+  }
+
+  async function syncClearTime() {
+    const data = await chrome.storage.local.get('pluginLogClearedAt');
+    applyClear(data.pluginLogClearedAt);
+  }
 
   function syncMockRulesToPage() {
     // 接口 Mock 总开关关闭：页面 hook 未注入或已停用，不再向页面广播任何规则
@@ -72,15 +84,33 @@
 
     // 1) 接收页面上下文上报的请求记录（hook 注入后由页面主上下文 postMessage 上报）。
     //    hook 尚未注入时此监听器空转，不产生开销。
-    window.addEventListener('message', (event) => {
+    // 后退/前进恢复时，pageshow、第一条捕获、面板读取的先后顺序并不固定。
+    let restoring;
+    const restore = () => {
+      restoring = syncClearTime().then(() => true, () => false);
+    };
+    if (chrome.storage?.local) {
+      restore();
+      window.addEventListener('pagehide', event => { if (event.persisted) restoring = null; });
+      window.addEventListener('pageshow', event => { if (event.persisted) restore(); });
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local') applyClear(changes.pluginLogClearedAt?.newValue);
+      });
+    }
+    window.addEventListener('message', async (event) => {
       if (event.source !== window) return;
 
       if (event.data.type === 'IDT_REQUEST_LOGGED') {
+        if (chrome.storage?.local) {
+          if (!restoring) restore();
+          if (!await restoring) { restoring = null; return; }
+        }
+        if (clearedAt && !(event.data.startedAt > clearedAt)) return;
         let record = event.data.record;
         console.log('[Mock Interceptor] Received request from page context:', record.method, record.url);
 
         const key = requestKey(record.method, record.url);
-        record = { ...record, key };
+        record = { ...record, key, startedAt: event.data.startedAt };
         // 命中禁监池：不接收、不上报面板（与 hook 双保险）
         if (disabledKeys.size > 0 && disabledKeys.has(key)) return;
 
@@ -121,16 +151,18 @@
       }
 
       if (msg.type === 'GET_REQUEST_LOG') {
-        console.log('[Mock Interceptor] GET_REQUEST_LOG requested, returning', requestLog.length, 'records');
-        // 过滤掉已禁监的接口，使其不出现在捕获列表
-        const visible = disabledKeys.size > 0
-          ? requestLog.filter(r => !disabledKeys.has(requestKey(r.method, r.url)))
-          : requestLog;
-        sendResponse({ ok: true, requests: visible });
+        const respond = () => {
+          const visible = requestLog.filter(r => !disabledKeys.has(requestKey(r.method, r.url)));
+          sendResponse({ ok: true, requests: visible });
+        };
+        if (chrome.storage?.local) {
+          syncClearTime().then(respond, () => sendResponse({ ok: false, requests: [], error: '读取日志清理时间失败' }));
+        } else respond();
         return true;
       }
 
       if (msg.type === 'CLEAR_REQUEST_LOG') {
+        clearedAt = Date.now();
         requestLog = [];
         console.log('[Mock Interceptor] Request log cleared');
         sendResponse({ ok: true });

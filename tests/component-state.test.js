@@ -182,8 +182,23 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
   assert.equal(nativeCalls.filter((call) => call.action === 'identifyProject').length, beforeRoute, '切路由沿用已识别的项目');
   const beforeReloadProject = (await bg.readState(1)).project.id;
   const beforeReloadDetections = injections.filter((call) => call.world === 'MAIN').length;
+  // 旧文档的存活检查尚未返回时，新文档已提交；浏览器拒绝向已销毁的文档执行脚本。
+  const execute = chrome.scripting.executeScript;
+  const checking = Promise.withResolvers(), obsolete = Promise.withResolvers();
+  chrome.scripting.executeScript = options => {
+    if (!options.target.documentIds?.includes('d1')) return execute(options);
+    checking.resolve();
+    return obsolete.promise;
+  };
+  const oldCheck = bg.handle({ type: 'COMPONENT_DOCUMENT_READY' },
+    { tab: tabs.get(1), frameId: 0, documentId: 'd1', url: tabs.get(1).url });
+  await checking.promise;
   documents.set(1, 'd1-reload');
-  chrome.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, documentId: 'd1-reload', url: tabs.get(1).url, transitionType: 'reload' }); await settle();
+  chrome.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, documentId: 'd1-reload', url: tabs.get(1).url, transitionType: 'reload' });
+  chrome.scripting.executeScript = execute;
+  obsolete.reject(new Error('No document with id d1'));
+  await oldCheck;
+  await settle();
   assert.equal((await bg.readState(1)).status, 'restoring');
   assert.equal((await bg.readState(1)).project.id, beforeReloadProject, '刷新开始时应保留项目目录');
   await bg.handle({ type: 'COMPONENT_DOCUMENT_READY' }, { tab: tabs.get(1), frameId: 0, documentId: 'd1', url: tabs.get(1).url });

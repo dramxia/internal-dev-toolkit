@@ -21,25 +21,14 @@ function harness() {
   const injections = [];
   let recent;
   let failWrite = false;
-  let cachedBaseUrl = domainA;
   let handler;
   let resolveUiRequest;
-  const project = { id: projectId, enabledFeatures: ['adminPanel', 'quickLogin'], authPath: '/auth', cookieKeys: [], tenantApiPaths: { tenantPage: '/tenant/page' } };
+  const project = { id: projectId, name: '测试项目', baseUrl: domainA, adminEnvironments: { test: domainA }, enabledFeatures: ['adminPanel', 'quickLogin'], authPath: '/auth', cookieKeys: [], tenantApiPaths: { tenantPage: '/tenant/page' } };
   const context = vm.createContext({
     URL, TextEncoder, atob, crypto: webcrypto, console, setTimeout, clearTimeout,
     module: { exports: {} },
     InternalDevToolkit: {
-      projects: { getById: (id) => id === projectId ? project : null },
-      currentProject: {
-        getCachedProjectId: () => projectId,
-        getCurrentProjectId: async () => projectId,
-        getBaseUrl: () => cachedBaseUrl,
-        getAuthPath: () => project.authPath,
-        getCookieKeys: () => [],
-        getTenantApiPaths: () => project.tenantApiPaths,
-        loadCurrentProject: async () => {}, migrateOldStorageKeys: async () => {}, getName: () => projectId,
-      },
-      customDomain: { setCachedOverride: (value) => { cachedBaseUrl = value; } },
+      projects: { PROJECTS: [project], DEFAULT_PROJECT_ID: projectId, getById: id => id === projectId ? project : null },
       messages: { sendToBackground: () => new Promise((resolve) => { resolveUiRequest = resolve; }) },
     },
     InternalDevToolkitBg: {
@@ -49,9 +38,10 @@ function harness() {
     chrome: {
       runtime: { lastError: null, onMessage: { addListener: (fn) => { handler = fn; } } },
       storage: { local: {
-        get(key, cb) { const result = { [key]: structuredClone(storage[key]) }; if (cb) cb(result); else return Promise.resolve(result); },
-        set(values, cb) {
+        async get(key, cb) { cb?.(structuredClone(storage)); return structuredClone(storage); },
+        async set(values, cb) {
           if (failWrite) {
+            if (!cb) throw new Error('test write failure');
             context.chrome.runtime.lastError = { message: 'test write failure' };
             cb?.();
             context.chrome.runtime.lastError = null;
@@ -60,7 +50,7 @@ function harness() {
           Object.assign(storage, structuredClone(values));
           cb?.();
         },
-        remove(key, cb) { delete storage[key]; cb?.(); },
+        remove(key, cb) { [].concat(key).forEach(id => delete storage[id]); cb?.(); },
       } },
     },
     fetch: async (url, options) => {
@@ -73,6 +63,7 @@ function harness() {
   });
   const load = (file) => vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
   for (const file of [
+    'src/common/current-project.js', 'src/common/admin-environment.js', 'src/common/custom-domain.js', 'src/common/credentials.js',
     'src/common/admin-login-history.js', 'src/common/token.js', 'src/common/tenant.js',
     'src/common/quick-login-state.js', 'src/background/api.js', 'src/background/tenant-api.js', 'src/background/quick-login.js',
     'src/background/index.js', 'src/popup/user-card.js', 'src/popup/quick-login-ui.js',
@@ -81,7 +72,8 @@ function harness() {
     if (file === 'src/background/quick-login.js') recent = context.module.exports;
   }
   return {
-    storage, requests, responses, injections, recent,
+    storage, requests, responses, injections, recent, ns: context.InternalDevToolkit,
+    ready: context.InternalDevToolkitBg.ready,
     api: context.InternalDevToolkitBg.api,
     tenantApi: context.InternalDevToolkitBg.tenantApi,
     history: context.InternalDevToolkit.adminLoginHistory,
@@ -94,7 +86,7 @@ function harness() {
 }
 
 const record = (overrides = {}) => ({ account: 'same-account', password: 'test-password', token: validToken, baseUrl: domainA, userInfo: { userId: 'user-1' }, ...overrides });
-const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredentials:alpha'], token: h.storage['adminToken:alpha'], domain: h.storage['customBaseUrl:alpha'], session: h.storage['adminSession:alpha'] });
+const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredentials:alpha:test'], token: h.storage['adminToken:alpha:test'], domain: h.storage['customBaseUrl:alpha:test'], session: h.storage['adminSession:alpha:test'] });
 
 (async () => {
   const h = harness();
@@ -115,18 +107,17 @@ const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredenti
   await h.history.activate(record({ password: 'updated-password' }));
   assert.equal((await h.history.getRecords()).length, 2, '同一账号和域名更新原记录');
 
-  h.storage['quickLoginQueryState:alpha'] = { state: { teacher: { selectedUser: { id: 'old-user' } } } };
-  h.storage['quickLoginRecent:alpha'] = [{ id: 'old-user' }];
+  h.storage['quickLoginQueryState:alpha:test'] = { state: { teacher: { selectedUser: { id: 'old-user' } } } };
+  h.storage[(await h.history.getRecentContext()).key] = [{ id: 'old-user' }];
   const applied = await h.api.applyHistory({ id: entries[0].id, projectId });
   assert.equal(applied.reused, true);
   assert.equal(h.requests.length, 0, '有效 JWT 应直接应用，不调用登录接口');
-  assert.equal(h.storage['adminCredentials:alpha'].password, 'beta-password');
-  assert.equal(h.storage['adminToken:alpha'].token, betaToken);
-  assert.equal(h.storage['adminToken:alpha'].origin, domainB);
-  assert.equal(h.storage['adminToken:alpha'].userInfo.userId, 'user-1');
-  assert.equal(h.storage['customBaseUrl:alpha'].baseUrl, domainB);
-  assert.equal(h.storage['quickLoginQueryState:alpha'], null);
-  assert.equal(h.storage['quickLoginRecent:alpha'], null, '旧记录应迁移到切换前的账号和地址');
+  assert.equal(h.storage['adminCredentials:alpha:test'].password, 'beta-password');
+  assert.equal(h.storage['adminToken:alpha:test'].token, betaToken);
+  assert.equal(h.storage['adminToken:alpha:test'].origin, domainB);
+  assert.equal(h.storage['adminToken:alpha:test'].userInfo.userId, 'user-1');
+  assert.equal(h.storage['customBaseUrl:alpha:test'].baseUrl, domainB);
+  assert.equal(h.storage['quickLoginQueryState:alpha:test'], null);
   assert.equal((await h.recent.getRecent()).length, 0, '新环境单独保存最近使用记录');
   await h.history.activate(record());
   assert.equal((await h.recent.getRecent())[0].id, 'old-user', '切回原环境应恢复最近使用记录');
@@ -163,6 +154,8 @@ const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredenti
   assert.equal(h.injections.at(-1).userInfo.userId, 'renewed-user');
 
   const direct = harness();
+  await direct.ready;
+  await direct.ns.customDomain.saveDomain(domainB);
   direct.responses.push(
     { data: { code: 200, data: { ticket: 'ticket' } } },
     { data: { code: 200, data: { token: validToken, userId: 'direct-user' } } },
@@ -221,9 +214,9 @@ const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredenti
   assert.equal(reset.quickUi.state.student.keyword, '');
   assert.equal(Object.keys(reset.quickUi.state.student.relationTeacherCache).length, 0);
   assert.equal(await reset.queryStorage.save(snapshot), null, '旧账号的延迟保存不得恢复旧查询信息');
-  reset.storage['quickLoginQueryState:alpha'] = { version: 1, state: snapshot };
+  reset.storage['quickLoginQueryState:alpha:test'] = { version: 1, state: snapshot };
   assert.equal(await reset.queryStorage.load(), null, '重新打开侧栏时也不能恢复其他账号的查询快照');
-  const staleMessage = await reset.send({ type: 'FETCH_TENANTS', payload: {}, adminSessionId: oldSession.id });
+  const staleMessage = await reset.send({ type: 'FETCH_TENANTS', payload: { scope: reset.ns.adminEnvironment.current(), adminSessionId: oldSession.id }, adminSessionId: oldSession.id });
   assert.equal(staleMessage.ok, false);
   assert.match(staleMessage.error, /账号已切换/);
   assert.equal(reset.requests.length, 0, '旧账号排队中的请求不能用新 Token 发送');
@@ -232,11 +225,13 @@ const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredenti
   const legacyKey = 'quickLoginRecent:alpha';
   const teacher = { tenantId: 'tenant-1', id: 'user-1', userName: '教师甲', role: 'teacher', env: 'local', localPort: '5173', at: 200 };
   const student = { ...teacher, role: 'student', userName: '学生甲', env: 'online', at: 100 };
-  await recent.history.activate(record());
+  await recent.ready;
+  recent.storage['adminSession:alpha'] = { id: 'previous', account: 'same-account', baseUrl: domainA };
   recent.storage[legacyKey] = [{ ...teacher, token: 'old-secret', loginUrl: `${domainA}?token=old` }, student];
+  await recent.ns.currentProject.migrateOldStorageKeys();
   const beforeSwitch = JSON.stringify(await recent.recent.getRecent());
   const contextA = await recent.history.getRecentContext();
-  assert.equal(recent.storage[legacyKey], null, '首次读取应自动迁移旧记录');
+  assert.equal(recent.storage[legacyKey], undefined, '启动时应迁移旧记录');
   assert.equal(recent.storage[contextA.key][0].token, undefined, '迁移后继续清理旧凭据');
 
   await recent.history.activate(record({ baseUrl: domainB }));
@@ -265,19 +260,20 @@ const activeInfo = (h) => JSON.stringify({ credentials: h.storage['adminCredenti
   assert.equal((await recent.recent.getRecent()).length, 0, '同一地址下的不同后台账号分别保存记录');
   await recent.history.activate(record({ baseUrl: domainB }));
   assert.equal(JSON.stringify(await recent.recent.getRecent()), recordsB);
-  await recent.history.activate(record({ baseUrl: domainB }), 'another-project');
-  assert.equal(recent.storage[(await recent.history.getRecentContext('another-project')).key], undefined, '各项目分别保存记录');
+  await assert.rejects(recent.history.getRecentContext('another-project'), /环境/);
   assert.equal(JSON.stringify(await recent.recent.getRecent()), recordsB);
 
   // 从更早版本升级时，使用已保存的账号和 API 地址确定旧记录归属。
   const upgrade = harness();
+  await upgrade.ready;
   upgrade.storage['adminCredentials:alpha'] = { account: 'legacy-account', password: 'legacy-password' };
   upgrade.storage['customBaseUrl:alpha'] = { baseUrl: domainA };
   upgrade.storage[legacyKey] = [teacher, student];
   upgrade.failWrite = true;
-  await assert.rejects(upgrade.history.activate(record({ baseUrl: domainB })), /write failure/);
+  await assert.rejects(upgrade.ns.currentProject.migrateOldStorageKeys(), /write failure/);
   assert.deepEqual(upgrade.storage[legacyKey], [teacher, student], '切换失败时保留尚未迁移的旧记录');
   upgrade.failWrite = false;
+  await upgrade.ns.currentProject.migrateOldStorageKeys();
   await upgrade.history.activate(record({ baseUrl: domainB }));
   assert.equal((await upgrade.recent.getRecent()).length, 0);
   await upgrade.history.activate(record({ account: 'legacy-account', baseUrl: `${domainA}/` }));

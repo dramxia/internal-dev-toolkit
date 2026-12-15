@@ -27,7 +27,7 @@ async function until(check, message, timeout = 15000) {
   let manager;
   try {
     await fs.cp(path.join(repo, 'dist'), extension, { recursive: true });
-    await fs.appendFile(path.join(extension, 'background.js'), '\nglobalThis.recentTestBootId = crypto.randomUUID();\n');
+    await fs.appendFile(path.join(extension, 'background.js'), '\nglobalThis.recentTestBootId = crypto.randomUUID(); globalThis.fetch = async () => Response.json({ code: 200, data: { records: [] } });\n');
     const manifestPath = path.join(extension, 'manifest.json');
     const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
 
@@ -71,7 +71,7 @@ async function until(check, message, timeout = 15000) {
       return worker.evaluate(() => InternalDevToolkitBg.quickLogin.getRecent());
     }
 
-    async function checkPage(extensionId) {
+    async function checkPage(extensionId, expanded) {
       const panel = await context.newPage();
       try {
         await panel.goto(`chrome-extension://${extensionId}/popup.html`);
@@ -82,9 +82,19 @@ async function until(check, message, timeout = 15000) {
           await InternalDevToolkit.workspaceUi.openUtility('quick-history');
         });
         await until(async () => (await panel.locator('#quickRecentCount').textContent()) === '30 条', '最近使用应显示 30 条');
+        const more = panel.locator('#recentList .load-more');
+        await more.waitFor();
+        assert.equal(await more.getAttribute('aria-expanded'), String(expanded), '重启后应恢复上次的展开状态');
+        if (expanded) {
+          assert.equal(await panel.locator('#recentList .quick-user-card').count(), 30);
+          await more.click();
+          await until(async () => (await panel.locator('#recentList .quick-user-card').count()) === 3, '收起后应显示前三条记录');
+        }
+        assert.equal(await more.getAttribute('aria-expanded'), 'false');
         await panel.locator('#recentList .load-more').click();
         await until(async () => (await panel.locator('#recentList .quick-user-card').count()) === 30, '展开后应显示全部记录');
         assert.equal(await panel.locator('#recentList .quick-user-card').first().getAttribute('data-local-port'), '5173');
+        await panel.evaluate(() => InternalDevToolkit.quickLoginUi.flushPersistedState());
       } finally {
         await panel.close();
       }
@@ -105,11 +115,32 @@ async function until(check, message, timeout = 15000) {
         [`adminToken:${projectId}`]: { token: 'current-token' },
         [`customBaseUrl:${projectId}`]: { baseUrl },
         [`quickLoginRecent:${projectId}`]: records,
+        [`quickLoginQueryState:${projectId}`]: { version: 1, state: {
+          teacher: { tenantKeyword: '升级前学校' }, student: { keyword: '升级前学生' },
+        } },
         adminCredentials: { account: 'stale-account', password: 'stale-password' },
         adminToken: { token: 'stale-token' }, quickLoginRecent: [],
       });
     }, { records, projectId, baseUrl });
     await reload();
+    const recovery = await context.newPage();
+    await recovery.goto('chrome-extension://' + extensionId + '/popup.html');
+    await recovery.locator('#legacyRecovery summary').click();
+    await recovery.locator('#legacyAddress').fill(baseUrl);
+    await recovery.locator('#legacyAccount').fill('current-account');
+    await recovery.locator('#recoverLegacyBtn').click();
+    await until(async () => (await readRecords()).length === 30, '在侧栏确认自定义地址后应能找回记录');
+    await recovery.close();
+    async function checkQueries() {
+      assert.ok(await worker.evaluate(async () => {
+        const ns = InternalDevToolkit;
+        const state = await ns.quickLoginStateStorage.load();
+        const session = await ns.adminLoginHistory.getSession();
+        return session?.id && session.account === 'current-account' && state?.adminSessionId === session.id &&
+          state.teacher.tenantKeyword === '升级前学校' && state.student.keyword === '升级前学生';
+      }));
+    }
+    await checkQueries();
     const expected = await readRecords();
     assert.equal(expected.length, 30, '覆盖原目录重新加载后应保留全部记录');
     assert.deepEqual(expected.map((record) => record.id), records.map((record) => record.id));
@@ -117,6 +148,7 @@ async function until(check, message, timeout = 15000) {
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await reload();
+      await checkQueries();
       assert.deepEqual(await readRecords(), expected, '重复重新加载应保留记录及其顺序、角色和端口');
       assert.deepEqual(await worker.evaluate(() => InternalDevToolkit.adminLoginHistory.getRecentContext()), contextBeforeReload);
     }
@@ -129,7 +161,8 @@ async function until(check, message, timeout = 15000) {
     assert.equal(await worker.evaluate(() => chrome.runtime.getManifest().version), '0.1.1');
     assert.equal(worker.url().split('/')[2], extensionId);
     assert.deepEqual(await readRecords(), expected, '升级版本后应保留最近使用');
-    await checkPage(extensionId);
+    await checkQueries();
+    await checkPage(extensionId, false);
 
     await context.close();
     context = null;
@@ -137,7 +170,8 @@ async function until(check, message, timeout = 15000) {
     await launch();
     assert.equal(worker.url().split('/')[2], extensionId);
     assert.deepEqual(await readRecords(), expected, '更新后重启浏览器应保留最近使用');
-    await checkPage(extensionId);
+    await checkQueries();
+    await checkPage(extensionId, true);
     console.log('quick login reload tests passed (legacy data, repeated reloads, same-directory version update, 30 visible records and browser restart)');
   } finally {
     await context?.close();

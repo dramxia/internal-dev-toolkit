@@ -37,7 +37,7 @@ async function fixtures() {
     Object.defineProperty(ns, name, { configurable: true, get: () => value, set(next) { value = update(next); } });
   }
   hook('token', (value) => ({ ...value, getToken: async () => ({ token: 'fixture-admin' }) }));
-  hook('adminLoginHistory', (value) => ({ ...value, getSession: async () => ({ id: 'fixture-session' }) }));
+
   hook('messages', (value) => ({ ...value, sendToBackground: async (message) => {
     scopeCalls.push(message);
     const p = message.payload || {};
@@ -71,6 +71,11 @@ async function fixtures() {
     });
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     const url = `chrome-extension://${worker.url().split('/')[2]}/popup.html`;
+    await worker.evaluate(async () => {
+      await InternalDevToolkitBg.ready;
+      const env = InternalDevToolkit.adminEnvironment;
+      await chrome.storage.local.set({ [env.key('adminSession')]: { id: 'fixture-session', baseUrl: env.defaultBaseUrl() } });
+    });
     await context.addInitScript(fixtures);
     async function openPanel() {
       const page = await context.newPage();

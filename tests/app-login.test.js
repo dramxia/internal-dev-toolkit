@@ -138,8 +138,7 @@ globalThis.chrome = {
     async executeScript(details) {
       operationOrder.push('inject');
       executeDetails = details;
-      details.func(...details.args);
-      return [];
+      return [{ result: details.func(...details.args) }];
     },
   },
 };
@@ -464,8 +463,73 @@ require(modulePath);
   const cappedHistory = await appLogin.getHistory();
   assert.equal(cappedHistory.length, 50, '新增历史后缓存仍不得超过 50 条');
   assert.equal(cappedHistory[0].account, 'cached-newest', '最新历史记录应保持置顶');
-  assert.match(popupUi, /const APP_ERROR_AUTO_HIDE_MS = 3200;/, 'App 错误提示应短时自动关闭');
+  assert.match(popupUi, /ns\.ui\.toast\(text, kind\)/, 'APP 使用公共的自动关闭提示');
 
+  const independent = structuredClone(storage);
+  let scope = { projectId: 'p', environment: 'test', storageId: 'p:test', revision: 1 };
+  const ns = globalThis.InternalDevToolkit;
+  ns.adminEnvironment = { current: () => scope, key: (name, target) => name + ':' + target.storageId };
+  ns.adminLoginHistory = { getSession: async () => ({ id: 'owner' }) };
+  const relations = require('../src/common/quick-login-state.js');
+  const options = () => ({ scope, source: 'relations', adminSessionId: 'owner', cacheRevision: '' });
+  const school = { tenantId: '139', account: 'relation-user', password: 'fixture-password' };
+  const login = await appLogin.loginAndInject({ ...options(), ...school });
+  assert.equal(login.tabId, 7);
+  assert.equal((await appLogin.getHistory(options()))[0].account, school.account);
+  assert.equal((await appLogin.getToken(options())).token, login.token);
+  const key = 'relations:appLoginCredentials:p:test';
+  const verified = structuredClone(storage[key]);
+  assert.deepEqual(verified, {
+    siteUrl: appLogin.DEFAULT_SITE_URL, account: school.account, password: school.password,
+  });
+  const beforeFailure = structuredClone(storage);
+  const injected = chrome.scripting.executeScript;
+  chrome.scripting.executeScript = async () => { throw Error('模拟注入失败'); };
+  await assert.rejects(appLogin.loginAndInject({ ...options(), ...school, password: 'new' }), /注入失败/);
+  chrome.scripting.executeScript = async () => [{ result: null }];
+  await assert.rejects(appLogin.loginAndInject({ ...options(), ...school, password: 'new' }), /写入 APP 登录态失败/);
+  chrome.scripting.executeScript = injected;
+  assert.deepEqual(storage, beforeFailure);
+  await assert.rejects(appLogin.loginAndInject({ ...options(), ...school, tenantId: 'other' }), /不匹配/);
+  await assert.rejects(appLogin.loginAndInject({ ...options(), ...school, password: '' }), /刷新学生列表/);
+  assert.deepEqual(storage, beforeFailure);
+  await relations.saveRelationSite(options(), 'https://student.test');
+  assert.deepEqual(await appLogin.getCredentials(options()), {
+    siteUrl: 'https://student.test', siteAt: storage['relations:appLoginSite:p:test'].at, siteDraft: false,
+  });
+  assert.deepEqual(storage[key], verified, '换站后仅返回新站点，原登录信息仍归属原站点');
+  await relations.saveRelationSite(options(), { url: 'https://stale.test', at: 10, confirmed: true });
+  assert.equal((await appLogin.getCredentials(options())).siteUrl, 'https://student.test');
+
+  const testScope = scope;
+  scope = { projectId: 'p', environment: 'production', storageId: 'p:production', revision: 2 };
+  assert.deepEqual(await appLogin.getHistory(options()), []);
+  assert.equal((await appLogin.getToken(options())).token, '');
+  assert.equal((await appLogin.getCredentials(options())).siteUrl, appLogin.DEFAULT_SITE_URL);
+  await appLogin.loginAndInject({ ...options(), ...school, account: 'production-user' });
+  assert.equal((await appLogin.getHistory(options()))[0].account, 'production-user');
+  for (const name of ['appLoginCredentials', 'appLoginHistory', 'appLoginToken']) {
+    assert.deepEqual(storage[name], independent[name], '关系登录保留独立 APP 页的 ' + name);
+  }
+
+  const fetchFixture = globalThis.fetch;
+  const beforeRequests = requests.length;
+  const beforeExpired = structuredClone(storage);
+  const beforeInjection = assignCount;
+  globalThis.fetch = async (...args) => {
+    const response = await fetchFixture(...args);
+    scope = { ...scope, revision: 4 }; // 模拟验证码返回前已往返切换环境
+    return response;
+  };
+  await assert.rejects(appLogin.loginAndInject({ ...options(), ...school }), /环境已切换/);
+  assert.equal(requests.length, beforeRequests + 1);
+  assert.equal(assignCount, beforeInjection);
+  assert.deepEqual(storage, beforeExpired);
+  globalThis.fetch = fetchFixture;
+  scope = { ...testScope, revision: 5 };
+  assert.equal((await appLogin.getCredentials(options())).siteUrl, 'https://student.test');
+  assert.equal((await appLogin.getHistory(options())).length, 1);
+  await assert.rejects(appLogin.getCredentials({ source: 'relations' }), /缺少关系查询/);
   console.log('app login injection tests passed');
 })().catch((error) => {
   console.error(error);

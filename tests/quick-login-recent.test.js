@@ -65,8 +65,8 @@ storage[key] = [
       { tenantId: 'tenant-1', id: 'user-1', role: 'teacher', env: 'online', localPort: '' },
       { tenantId: 'tenant-1', id: 'user-1', role: 'teacher', env: 'local', localPort: '5173' },
     ),
-    true,
-    '同一租户账号和角色不应再按环境或端口拆分',
+    false,
+    '同一用户和角色的两种目标应分别保留',
   );
   assert.equal(
     sameRecentIdentity(
@@ -77,8 +77,15 @@ storage[key] = [
     '不同角色仍应保留独立最近记录',
   );
 
+  const duplicate = { tenantId: 'tenant', id: 'teacher' };
+  const oldPorts = compactRecentRecords([
+    { ...duplicate, env: 'online', localPort: '8088', at: 3 },
+    { ...duplicate, env: 'local', localPort: '65536', at: 2 },
+    { ...duplicate, env: 'dev', localPort: '0', devPort: '6217', at: 1 },
+  ]);
+  assert.equal(oldPorts.find(r => r.env === 'local').localPort, '6217');
   const compacted = compactRecentRecords(storage[key]);
-  assert.equal(compacted.length, 3, '旧版不同环境和端口的重复身份应合并');
+  assert.equal(compacted.length, 4, '旧版两种目标均应保留，相同目标按最新端口合并');
   assert.equal(compacted[0].env, 'online', '最新记录决定默认环境');
   assert.equal(compacted[0].localPort, '9090', '线上记录也应保留最近一次有效本地端口');
   assert.equal(compacted[0].token, undefined);
@@ -102,7 +109,7 @@ storage[key] = [
     role: 'teacher', env: 'local', localPort: '5173',
   });
   let records = await getRecent();
-  assert.equal(records.length, 3, '切换环境后仍只保留同一身份的一条记录');
+  assert.equal(records.length, 4, '更新本地服务后保留租户网站记录');
   assert.equal(records[0].env, 'local');
   assert.equal(records[0].localPort, '5173');
 
@@ -142,8 +149,28 @@ storage[key] = [
     tenantId: 'tenant-1', id: 'user-1', role: 'teacher', env: 'local', localPort: '9999',
   });
   records = await getRecent();
-  assert.equal(records.some((item) => item.id === 'user-1' && item.role === 'teacher'), false, '删除不应再依赖环境或端口');
+  assert.equal(records.some((item) => item.id === 'user-1' && item.role === 'teacher' && item.env === 'local'), false, '删除该目标时忽略端口');
   assert.equal(records.some((item) => item.id === 'user-1' && item.role === 'student'), true, '删除教师记录不应删除同身份学生角色');
+
+  assert.ok(records.some((item) => item.id === 'user-1' && item.role === 'teacher' && item.env === 'online'));
+  const many = ['online', 'dev'].flatMap((env) => Array.from({ length: 35 }, (_, id) => ({
+    env, tenantId: 'school', id: String(id + 1), role: 'teacher', raw: { password: 'discard' },
+  })));
+  const capped = compactRecentRecords(many);
+  assert.equal(capped.length, 60);
+  assert.equal(capped.filter((r) => r.env === 'local').length, 30);
+  assert.ok(capped.every((r) => !r.raw));
+  await Promise.all(['online', 'local'].map((env) => recordRecent({ env, tenantId: 'other', id: '1' })));
+  records = await getRecent();
+  assert.equal(records.filter((r) => r.tenantId === 'other').length, 2);
+
+  globalThis.InternalDevToolkitBg.tenantApi.quickLogin = async () => ({
+    data: { tenantId: 'other', loginUrl: 'https://other.test/start?token=mock' },
+  });
+  for (const method of ['quickLogin', 'resolveUserSession']) {
+    await assert.rejects(globalThis.InternalDevToolkitBg.quickLogin[method]({ tenantId: 'school', id: '1' }), /租户不匹配/);
+  }
+  assert.deepEqual(await getRecent(), records);
 
   // 会话标识仅用于拦截在途请求；最近记录使用稳定的账号和 API 地址归属。
   const beforeResession = records;

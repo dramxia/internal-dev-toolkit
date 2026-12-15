@@ -25,7 +25,77 @@
   }
 
   // content script -> background
-  function sendToBackground(message) {
+  const writes = new Map();
+  let writeVersion = 0;
+
+  function writeKey({ type, payload }) {
+    switch (type) {
+      case 'COMPONENT_START':
+      case 'COMPONENT_STOP': return 'componentInspectorEnabled:' + (payload?.origin || '');
+      case 'COMPONENT_CHOOSE_EDITOR':
+      case 'COMPONENT_CLEAR_EDITOR': return 'componentEditor';
+      case 'COMPONENT_SAVE_SETTINGS': return 'componentInspectorSettings';
+      case 'APP_SAVE_CREDENTIALS': return 'appLoginCredentials';
+      case 'APP_SAVE_TOKEN':
+      case 'APP_CLEAR_TOKEN': return 'appLoginToken';
+      case 'OTHER_SAVE_TOKEN':
+      case 'OTHER_CLEAR_TOKEN': return 'otherLoginToken';
+      default: return '';
+    }
+  }
+
+  // 各窗口同步交接同一项设置。新请求接管后，旧回调只向原操作返回结果。
+  function takeWrite(key) {
+    const entry = writes.get(key);
+    writes.delete(key);
+    return entry?.result;
+  }
+
+  function sendToBackground(message, { track = true } = {}) {
+    const operation = send(message);
+    const key = track && writeKey(message);
+    if (!key) return operation;
+    writeVersion++;
+    let previous = takeWrite(key);
+    for (const view of chrome.extension?.getViews?.() || []) {
+      if (!view.closed) previous = view.InternalDevToolkit?.messages?.takeWrite?.(key) || previous;
+    }
+    const label = message.type.startsWith('COMPONENT_') ? '组件定位' :
+      message.type.startsWith('APP_') ? 'APP' : '高校';
+    const entry = { label };
+    writes.set(key, entry);
+    entry.result = operation.then(result => {
+      if (result?.cancelled) return previous ?? true;
+      return result?.ok === true || result?.persisted === true ? true : { ok: false, error: result?.error };
+    }, error => ({ ok: false, error: error.message }));
+    entry.pending = entry.result.then(result => {
+      if (writes.get(key) !== entry) return true;
+      if (result === true) writes.delete(key);
+      else entry.pending = false;
+      return result;
+    });
+    return operation;
+  }
+
+  function writesForReload() {
+    return [...writes.values()].map(({ pending, label }) => [pending, label]);
+  }
+
+  async function flushWrites(extra = []) {
+    await Promise.all([...writesForReload(), ...extra].map(async ([operation, label]) => {
+      const result = await operation;
+      if (result === false || result?.ok === false) throw new Error(result?.error || label + '设置保存失败');
+    }));
+  }
+
+  async function send(message) {
+    const captured = message.type === 'OPEN_LOGIN_URL' && Number.isInteger(message.payload?.windowId);
+    if (!captured && chrome.windows?.getCurrent && ['OPEN_LOGIN_URL', 'APP_LOGIN', 'LOGIN_API', 'VERIFY_LOGIN_API',
+      'INJECT_ADMIN_TOKEN', 'APPLY_ADMIN_LOGIN_HISTORY'].includes(message.type)) {
+      const { id } = await chrome.windows.getCurrent();
+      if (!Number.isInteger(id) || id < 0) throw new Error('无法确认操作窗口，请重新打开侧栏');
+      message = { ...message, payload: { ...message.payload, windowId: id } };
+    }
     return new Promise((resolve, reject) => {
       chrome.runtime.sendMessage(message, (response) => {
         if (chrome.runtime?.lastError) {
@@ -50,6 +120,8 @@
   // content script 端注册消息处理
   function onMessage(handler) {
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      // 接口日志由拦截器异步读取，通用处理器不抢先回复「未知消息」。
+      if (msg?.type === 'GET_REQUEST_LOG' && ns.mockInterceptor) return false;
       const result = handler(msg, sender);
       if (result && typeof result.then === 'function') {
         result.then(sendResponse).catch((err) => sendResponse({ ok: false, error: err.message }));
@@ -60,5 +132,5 @@
     });
   }
 
-  ns.messages = { sendToActiveTab, sendToBackground, onMessage };
+  ns.messages = { sendToActiveTab, sendToBackground, onMessage, flushWrites, writesForReload, takeWrite, get writeVersion() { return writeVersion; } };
 })();

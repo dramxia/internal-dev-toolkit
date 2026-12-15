@@ -52,24 +52,15 @@ function showContextInvalidated(detail) {
   document.body.appendChild(banner);
 }
 
-function showPanelNotice(message) {
-  const existing = document.getElementById('panelNotice');
-  if (existing) existing.remove();
-  const notice = document.createElement('div');
-  notice.id = 'panelNotice';
-  notice.textContent = message;
-  Object.assign(notice.style, {
-    position: 'fixed', top: '16px', right: '16px', zIndex: '9998',
-    maxWidth: '440px', padding: '10px 14px',
-    border: '1px solid #86efac', borderRadius: '6px',
-    background: '#f0fdf4', color: '#166534',
-    fontSize: '12px', fontWeight: '600', lineHeight: '1.5',
-    boxShadow: '0 4px 14px rgba(0,0,0,0.14)', cursor: 'pointer',
-  });
-  notice.title = '点击关闭';
-  notice.addEventListener('click', () => notice.remove());
-  document.body.appendChild(notice);
-  setTimeout(() => notice.remove(), 6000);
+let panelToast;
+function showPanelNotice(message, kind = 'ok', options) {
+  panelToast ||= globalThis.InternalDevToolkit.toast.create(() => {
+    const notice = document.createElement('div');
+    notice.id = 'panelNotice';
+    document.body.appendChild(notice);
+    return notice;
+  }, notice => notice.remove());
+  panelToast(message, kind, options);
 }
 
 // 工具函数
@@ -1004,6 +995,7 @@ function showImportConflictModal(importedRule, conflicts, { remainingConflictCou
 }
 
 function activateListMode(mode) {
+  panelToast?.clear();
   listMode = mode;
   document.getElementById('tabCapture').classList.toggle('active', mode === 'capture');
   document.getElementById('tabEmo').classList.toggle('active', mode === 'emo');
@@ -1115,7 +1107,7 @@ async function maybeShowCapturedImportConflict() {
     resolved = true;
   } catch (err) {
     capturedConflictChoiceTemplate = null;
-    window.alert('处理接口版本冲突失败: ' + (err.message || 'unknown'));
+    showPanelNotice('处理接口版本冲突失败，' + (err.message || '请重试'), 'err');
   } finally {
     capturedImportConflictInProgress = false;
     // 同一批捕获可能命中多个已编接口；当前项完成后继续处理下一项。
@@ -1258,7 +1250,7 @@ async function handleImportConfirm() {
 async function removeMonitorDisabled(key) {
   const res = await sendMessage({ type: 'REMOVE_MONITOR_DISABLED', key, tabId });
   if (!res.ok) {
-    window.alert('放开监听失败: ' + (res.error || 'unknown'));
+    showPanelNotice('放开监听失败，' + (res.error || '请重试'), 'err');
     return;
   }
   await loadData();
@@ -1288,7 +1280,7 @@ async function handleMockMasterToggle(enabled) {
     mockEnabled = !enabled;
     const masterSwitch = document.getElementById('mockMasterSwitch');
     if (masterSwitch) masterSwitch.checked = mockEnabled;
-    window.alert((enabled ? '启用' : '关闭') + '接口 Mock 失败: ' + ((res && res.error) || 'unknown'));
+    showPanelNotice((enabled ? '启用' : '关闭') + '接口 Mock 失败，' + ((res && res.error) || '请重试'), 'err');
     return;
   }
   mockEnabled = res.enabled !== false;
@@ -1331,6 +1323,30 @@ function renderDisableMonitorList() {
   });
 }
 
+
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area !== 'local' || !changes.pluginLogRevision) return;
+  dataLoadRevision++;
+  requestLog = [];
+  selectedConflictRequestKeys.clear();
+  capturedConflictChoiceTemplate = null;
+  if (capturedImportConflictInProgress) hideImportConflictModal();
+  if (selectedRequest) {
+    if (editorDraftState?.dirtyTabs?.size || editorDraftState?.headerDirty ||
+        editorDraftState?.interceptEnabled !== undefined) {
+      // 保留手工编辑的草稿和保存时所需的接口信息，解除与捕获列表的关联。
+      const { mode, id, method, url, pageOrigin, status, existingRule } = buildContext();
+      editorDraftState.detached = { mode, id, method, url, pageOrigin, status, existingRule };
+    } else {
+      editorDraftState = null;
+      renderEmptyState();
+    }
+    selectedRequest = selectedRequestKey = null;
+  }
+  const count = document.getElementById('countCapture');
+  if (count) count.textContent = '0';
+  renderList();
+});
 
 async function init() {
   console.log('[Mock Panel] Initializing for tab', tabId);
@@ -1452,6 +1468,7 @@ async function init() {
 // 切换侧栏列表模式
 async function switchListMode(mode) {
   if (mode === listMode) return;
+  panelToast?.clear();
   listMode = mode;
 
   document.getElementById('tabCapture').classList.toggle('active', mode === 'capture');
@@ -1493,7 +1510,7 @@ async function handleClear() {
   }
   const res = await sendMessage({ type: 'CLEAR_MOCK_RULES', scope: listMode, tabId });
   if (!res.ok) {
-    window.alert('清空失败: ' + (res.error || 'unknown'));
+    showPanelNotice('清空失败，' + (res.error || '请重试'), 'err');
     return;
   }
   selectedRuleId = null;
@@ -1516,7 +1533,7 @@ async function handleDeleteRule(ruleId) {
     url: rule.url,
   });
   if (!res.ok) {
-    window.alert('删除失败: ' + (res.error || 'unknown'));
+    showPanelNotice('删除失败，' + (res.error || '请重试'), 'err');
     return;
   }
   selectedConflictRequestKeys.delete(endpointRequestKey(rule.method, rule.url));
@@ -1541,7 +1558,7 @@ async function handleDeleteCapturedRequest(requestId) {
     url: request.url,
   });
   if (!res.ok) {
-    window.alert('删除失败: ' + (res.error || 'unknown'));
+    showPanelNotice('删除失败，' + (res.error || '请重试'), 'err');
     return;
   }
 
@@ -1928,7 +1945,7 @@ function buildContext() {
     };
   }
 
-  if (!selectedRequest) return null;
+  if (!selectedRequest) return editorDraftState?.detached || null;
   const rule = findEmoRuleForRequest(selectedRequest);
   const snap = rule && rule.captured ? rule.captured : null;
   const original = getOriginalRequestSnapshot(selectedRequest);

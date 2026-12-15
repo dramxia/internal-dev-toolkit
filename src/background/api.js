@@ -29,21 +29,41 @@
     };
   }
 
-  async function postJson(path, body, context = getLoginContext()) {
+  // 历史记录允许切换到它原来的地址。普通登录始终使用当前生效的地址。
+  async function startContext(options, historyId) {
+    const env = commonNs.adminEnvironment;
+    const active = await env.capture(options);
+    const { scope, sessionId } = active;
+    const { projectId } = scope;
+    const record = historyId ? await commonNs.adminLoginHistory.getRecord(historyId, scope) : null;
+    const baseUrl = record?.baseUrl || active.baseUrl;
+    const context = getLoginContext({ projectId, baseUrl });
+    return { ...context, windowId: options.windowId, scope, sessionId, activeUrl: active.baseUrl, historyId, record };
+  }
+
+  function check(context) {
+    return commonNs.adminEnvironment.capture({
+      scope: context.scope, sessionId: context.sessionId, baseUrl: context.activeUrl,
+    });
+  }
+
+  async function postJson(path, body, context) {
+    context ||= await startContext({});
     const { baseUrl, authPath, cookieKeys } = context;
     const url = `${baseUrl}${authPath}${path}`;
     const cookieHeader = await ns.cookies.getWafCookiesForUrl(baseUrl, cookieKeys);
     const headers = {
       Accept: 'application/json, text/plain, */*',
       'Content-Type': 'application/json',
-      Origin: baseUrl,
+      Origin: new URL(baseUrl).origin,
       Referer: `${baseUrl}/login`,
     };
     if (cookieHeader) headers.Cookie = cookieHeader;
 
+    await check(context);
     const res = await fetch(url, {
       method: 'POST',
-      credentials: 'include',
+      credentials: 'include', redirect: 'error',
       headers,
       body: JSON.stringify(body),
     });
@@ -57,6 +77,7 @@
     }
 
     const text = await res.text();
+    await check(context);
     try {
       return text ? JSON.parse(text) : {};
     } catch (_) {
@@ -153,10 +174,6 @@
     return String(response.msg || response.message || response.error || response.errorMessage || '');
   }
 
-  // 通过公共 token 模块写入命名空间键 adminToken:${projectId}，
-  // 与 popup/content/tenant-api 的读写键保持一致。
-  // 注意：旧实现直接写非命名空间键 adminToken，会导致非默认项目的 token 丢失、
-  // 且 popup 在 SW 重启迁移前看不到新 token。
   async function saveToken(token, projectId, details) {
     return commonNs.token.saveToken(token, projectId, details);
   }
@@ -170,17 +187,24 @@
     const { tokenState, session } = await commonNs.adminLoginHistory.activate({
       account: context.account, password: context.password, baseUrl: context.baseUrl,
       token, siteToken, userInfo, updatedAt: Date.now(),
-    }, context.projectId);
-    const injection = await ns.adminTokenInjection.autoInject(tokenState);
+    }, context.scope, context.sessionId);
+    const active = { windowId: context.windowId, scope: context.scope, sessionId: session.id, baseUrl: context.baseUrl };
+    const injection = await ns.adminTokenInjection.autoInject(tokenState, active);
+    await commonNs.adminEnvironment.capture(active);
     return { token, injection, session };
   }
 
-  async function doLogin({ account, password, projectId, baseUrl } = {}) {
+  async function doLogin(options = {}) {
+    return beginLogin(options, await startContext(options));
+  }
+
+  async function beginLogin({ account, password }, initial) {
     if (!account || !password) {
       throw new Error('请输入账号和密码');
     }
 
-    const context = { ...getLoginContext({ projectId, baseUrl }), account: String(account).trim(), password: String(password) };
+    const context = { ...initial, account: String(account).trim(), password: String(password) };
+    delete context.record;
     const captcha = await getCaptcha(context);
     assertResponseSuccess(captcha, '获取验证码失败');
     if (!extractTicket(captcha)) throw new Error('getCaptcha 未返回 ticket');
@@ -207,28 +231,44 @@
     return completeLogin(token, loginRes, context);
   }
 
-  async function verifyLogin({ verification, code } = {}) {
+  async function verifyLogin(options = {}) {
+    const { verification, code } = options;
     const inputCode = String(code || '').trim();
     if (!inputCode) throw new Error('请输入验证码');
     if (!verification?.account || !verification.password || !verification.passwordHash || !verification.projectId ||
         !verification.baseUrl || !verification.authPath || !Array.isArray(verification.cookieKeys)) {
       throw new Error('登录信息已失效，请重新登录');
     }
-    const validRes = await valid(verification.account, verification.passwordHash, inputCode, verification);
+    if (!verification.scope || typeof verification.sessionId !== 'string') throw new Error('登录信息已失效，请重新登录');
+    const active = await commonNs.adminEnvironment.capture(options);
+    const initial = await startContext({ scope: verification.scope, projectId: verification.projectId,
+      sessionId: verification.sessionId, baseUrl: verification.activeUrl }, verification.historyId);
+    if (initial.sessionId !== active.sessionId || initial.baseUrl !== verification.baseUrl ||
+        (initial.record && (initial.record.account !== verification.account || initial.record.password !== verification.password)) ||
+        verification.passwordHash !== await encryptPassword(verification.password)) {
+      throw new Error('登录信息已更改，请重新登录');
+    }
+    const context = { ...initial, windowId: options.windowId, account: verification.account, password: verification.password };
+    const validRes = await valid(context.account, verification.passwordHash, inputCode, context);
     assertResponseSuccess(validRes, '验证码验证失败');
     const token = extractToken(validRes);
     if (!token) throw new Error(extractErrorMessage(validRes) || '验证接口未返回 Token');
-    return completeLogin(token, validRes, verification);
+    return completeLogin(token, validRes, context);
   }
 
   async function isHistoryTokenValid(record, context) {
+    if (record.origin && commonNs.adminLoginHistory.normalizeBaseUrl(record.origin) !== new URL(context.baseUrl).origin) {
+      throw new Error('历史登录来源与地址不一致，请重新登录');
+    }
+    await check(context);
     const expiresAt = commonNs.adminLoginHistory.tokenExpiresAt(record.token);
     if (expiresAt != null) return expiresAt > Date.now();
     const paths = commonNs.projects?.getById(context.projectId)?.tenantApiPaths || commonNs.currentProject.getTenantApiPaths();
     if (!paths.tenantPage) throw new Error('当前项目未配置 Token 验证接口');
     const cookieHeader = await ns.cookies.getWafCookiesForUrl(context.baseUrl, context.cookieKeys);
+    await check(context);
     const response = await fetch(`${context.baseUrl}${paths.tenantPage}`, {
-      method: 'POST', credentials: 'include',
+      method: 'POST', credentials: 'include', redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${record.token.replace(/^Bearer\s+/i, '').trim()}`,
@@ -236,6 +276,7 @@
       },
       body: JSON.stringify({ current: 1, size: 1 }),
     });
+    await check(context);
     if (response.status === 401) return false;
     if (!response.ok) throw new Error(`无法验证 Token：HTTP ${response.status}，请稍后重试`);
     let data;
@@ -247,13 +288,13 @@
     return true;
   }
 
-  async function applyHistory({ id, projectId = commonNs.currentProject.getCachedProjectId() } = {}) {
-    const record = await commonNs.adminLoginHistory.getRecord(id, projectId);
-    const context = getLoginContext({ projectId, baseUrl: record.baseUrl });
-    if (!(await isHistoryTokenValid(record, context))) {
-      return doLogin({ account: record.account, password: record.password, projectId, baseUrl: record.baseUrl });
-    }
-    const { tokenState, session } = await commonNs.adminLoginHistory.activate(record, projectId);
+  async function applyHistory(options = {}) {
+    if (!options.id) throw new Error('请选择登录历史');
+    const context = await startContext(options, options.id);
+    const { record, scope, sessionId } = context;
+    if (!(await isHistoryTokenValid(record, context))) return beginLogin(record, context);
+    const { tokenState, session } = await commonNs.adminLoginHistory.activate(record, scope, sessionId);
+    await commonNs.adminEnvironment.assertCurrent(scope, session.id);
     return { token: tokenState.token, session, reused: true };
   }
 

@@ -53,6 +53,17 @@
   })();
   ns.ready.catch((err) => console.error('[内部开发工具箱] Background 初始化失败:', err));
 
+  // 以输入时间区分各侧栏的版本。异步保存返回时再检查一次，旧请求不得覆盖后来的编辑。
+  const tokenEdits = new Map();
+  function tokenEdit(module, payload) {
+    const at = payload?.editedAt;
+    if (!Number.isFinite(at)) return;
+    tokenEdits.set(module, Math.max(at, tokenEdits.get(module) || 0));
+    return () => {
+      if (at < tokenEdits.get(module)) throw new Error('其他窗口已有更新的凭证，请核对后重新编辑');
+    };
+  }
+
   function handleMessage(msg, _sender, sendResponse) {
     if (!msg || !msg.type) return false;
 
@@ -230,7 +241,7 @@
 
     if (msg.type === 'GET_QUICK_LOGIN_RECENT' && ns.quickLogin) {
       ns.quickLogin
-        .getRecent()
+        .getRecent(msg.payload)
         .then((records) => sendResponse({ ok: true, records }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
@@ -246,7 +257,7 @@
 
     if (msg.type === 'OPEN_LOGIN_URL' && ns.quickLogin) {
       ns.quickLogin
-        .openLoginUrl(msg.payload.url, { reuseCurrentTab: msg.payload.reuseCurrentTab })
+        .openLoginUrl(msg.payload.url, msg.payload)
         .then((result) => sendResponse({ ok: true, tabId: result.tabId, reused: result.reused }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
@@ -297,7 +308,7 @@
 
     if (msg.type === 'OTHER_SAVE_TOKEN' && ns.otherLogin) {
       ns.otherLogin
-        .saveToken(msg.payload?.token || '', msg.payload?.user || null)
+        .saveToken(msg.payload?.token || '', msg.payload?.user || null, tokenEdit('other', msg.payload))
         .then((state) => sendResponse({ ok: true, ...state }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
@@ -305,7 +316,7 @@
 
     if (msg.type === 'OTHER_CLEAR_TOKEN' && ns.otherLogin) {
       ns.otherLogin
-        .clearToken()
+        .clearToken(tokenEdit('other', msg.payload))
         .then(() => sendResponse({ ok: true }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
@@ -346,11 +357,11 @@
       const handlers = {
         APP_LIST_SCHOOLS: (p) => ns.appLogin.listSchools(p),
         APP_LOGIN: (p) => ns.appLogin.loginAndInject(p),
-        APP_GET_CREDENTIALS: () => ns.appLogin.getCredentials(),
+        APP_GET_CREDENTIALS: (p) => ns.appLogin.getCredentials(p),
         APP_SAVE_CREDENTIALS: (p) => ns.appLogin.saveCredentials(p || {}),
         APP_GET_TOKEN: () => ns.appLogin.getToken(),
-        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null),
-        APP_CLEAR_TOKEN: () => ns.appLogin.clearToken(),
+        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null, null, { checkEdit: tokenEdit('app', p) }),
+        APP_CLEAR_TOKEN: (p) => ns.appLogin.clearToken({ checkEdit: tokenEdit('app', p) }),
         APP_GET_HISTORY: async () => ({ records: await ns.appLogin.getHistory() }),
         APP_DELETE_HISTORY: (p) => ns.appLogin.deleteHistory(p),
       };
@@ -562,15 +573,49 @@
     return false;
   }
 
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (typeof msg?.adminSessionId !== 'string') return handleMessage(msg, sender, sendResponse);
-    commonNs.adminLoginHistory.getSession().then((session) => {
-      if ((session?.id || '') !== msg.adminSessionId) {
-        sendResponse({ ok: false, error: '后台账号已切换，请重新查询' });
-        return;
+  const adminActions = new Set(['LOGIN_API', 'VERIFY_LOGIN_API', 'APPLY_ADMIN_LOGIN_HISTORY', 'INJECT_ADMIN_TOKEN']);
+  const relationActions = new Set(['SAVE_CLOSING_QUERY', 'QUICK_LOGIN', 'RESOLVE_USER_SESSION', 'OPEN_LOGIN_URL',
+    'GET_QUICK_LOGIN_RECENT', 'DELETE_QUICK_LOGIN_RECENT']);
+
+  async function dispatch(msg, sender, reply) {
+    await ns.ready;
+    const env = commonNs.adminEnvironment;
+    const payload = { ...msg.payload };
+    if (msg.type === 'GET_ADMIN_ENVIRONMENT') return reply({ ok: true, scope: env.current() });
+    if (msg.type === 'SET_ADMIN_ENVIRONMENT') {
+      if (!payload.scope) throw new Error('缺少原后台环境，请重试');
+      return reply({ ok: true, scope: await env.switchTo(payload.environment, payload.scope) });
+    }
+    if (msg.type === 'CLEAR_PLUGIN_CACHE') return reply(await ns.pluginCache.clear());
+    if (msg.type === 'REFRESH_BASE_URL') await env.assertCurrent(payload.scope);
+    const relation = relationActions.has(msg.type) || msg.type.startsWith('FETCH_') || payload.source === 'relations';
+    if (relation || adminActions.has(msg.type)) {
+      const context = await env.assertMessage(msg);
+      payload.scope = context.scope;
+      payload.adminSessionId = context.sessionId;
+      if (relation) {
+        payload.cacheRevision ??= msg.cacheRevision;
+        if (typeof payload.cacheRevision !== 'string' ||
+            (msg.cacheRevision !== undefined && payload.cacheRevision !== msg.cacheRevision)) {
+          throw new Error('查询已过期，请重新查询');
+        }
+        await commonNs.quickLoginStateStorage.assertContext(payload);
       }
-      if (!handleMessage(msg, sender, sendResponse)) sendResponse({ ok: false, error: '不支持的查询请求' });
-    }).catch((error) => sendResponse({ ok: false, error: error.message }));
+    }
+    if (msg.type === 'SAVE_CLOSING_QUERY') {
+      const store = commonNs.quickLoginStateStorage;
+      await store.save(payload.snapshot, payload);
+      return reply({ ok: true });
+    }
+    if (sender.tab?.windowId != null && !(msg.type === 'OPEN_LOGIN_URL' && payload.actionId)) {
+      payload.windowId = sender.tab.windowId;
+    }
+    if (!handleMessage({ ...msg, payload }, sender, reply)) reply({ ok: false, error: '不支持的请求' });
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (typeof msg?.type !== 'string' || msg.type.startsWith('COMPONENT_')) return false;
+    dispatch(msg, sender, sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   });
 })();

@@ -46,6 +46,15 @@ const matchedAccounts = tenant.matchStudentCandidates(
 assert.strictEqual(matchedAccounts.matchedBy, 'account');
 assert.deepStrictEqual(matchedAccounts.matches.map((item) => item.id), ['right']);
 
+assert.deepEqual(tenant.matchStudentCandidates({ tenantId: 'a-1', account: 'same' }, [
+  { tenantId: 'a1', account: 'same' }, { tenantId: 'A-1', account: 'same' },
+]).matches, []);
+const mixed = tenant.buildClassTeacherMap([{ deptId: 'c', tenantId: 'A', clazzTeacherRespList: [
+  { teachTypeName: '班主任', tmbUserList: [{ tmbId: 't' }] },
+  { teachTypeName: '数学', tmbUserList: [{ tenantId: 'B', tmbId: 't' }] },
+] }]);
+assert.deepEqual(mixed.c.map(item => [item.tenantId, item.duties]), [['A', ['班主任']], ['B', ['数学']]]);
+
 const treeResponse = {
   code: 200,
   data: [

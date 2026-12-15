@@ -512,6 +512,7 @@ var IDTComponentSources = (() => {
   var CACHE_IDLE_TIME = 5 * 60 * 1e3;
   var cache = /* @__PURE__ */ new Map();
   var pending = /* @__PURE__ */ new Map();
+  var generation = 0;
   var cacheBytes = 0;
   var expiryTimer = null;
   function removeCached(url) {
@@ -616,6 +617,7 @@ var IDTComponentSources = (() => {
     return request.promise;
   }
   function clearSourceCache(origin) {
+    if (!origin) generation++;
     for (const key of cache.keys()) if (!origin || key.startsWith(origin + "/")) removeCached(key);
     for (const [key, request] of pending) if (!origin || key.startsWith(origin + "/")) {
       pending.delete(key);
@@ -644,7 +646,7 @@ var IDTComponentSources = (() => {
     if (value.startsWith(origin + "/")) return new URL(value).pathname;
     return value;
   }
-  async function resolveFrame(frame, origin, scripts) {
+  async function resolveFrame(frame, origin, scripts, started) {
     if (frame.file.startsWith("file://") || frame.file.startsWith("/")) return { ...frame, precision: frame.line ? "line" : "file" };
     let code, generatedUrl = frame.file;
     if (/^https?:/.test(frame.file)) {
@@ -653,6 +655,7 @@ var IDTComponentSources = (() => {
       const wanted = frame.file.replace(/^webpack(?:-internal)?:\/\/[^/]*\//, "").replace(/^\.\//, "");
       for (const script of scripts.slice(-20).reverse()) {
         if (!allowedResource(script, origin)) continue;
+        if (started !== generation) return null;
         const bundle = await readResource(script, origin);
         for (const match of bundle.matchAll(/\beval\(("(?:[^"\\]|\\.)*")\)/g)) {
           let moduleCode;
@@ -672,6 +675,7 @@ var IDTComponentSources = (() => {
       }
     }
     if (code) {
+      if (started !== generation) return null;
       const map = await mapFromCode(code, generatedUrl, origin);
       if (map) {
         const original = originalPositionFor(map, { line: frame.line, column: Math.max(0, (frame.column || 1) - 1) });
@@ -688,10 +692,13 @@ var IDTComponentSources = (() => {
       const endLine = Number.isSafeInteger(source.endLine) && source.endLine > source.line ? source.endLine : null;
       return { file: sourcePath(source.file, origin), line: source.line || null, column: source.column || null, ...endLine ? { endLine } : {}, precision: source.line ? "line" : "file" };
     }
+    const started = generation;
     const frames = parseStack(source.stack);
     for (const frame of frames.slice(0, 12)) {
       try {
-        const resolved = await resolveFrame(frame, origin, scripts);
+        if (started !== generation) return null;
+        const resolved = await resolveFrame(frame, origin, scripts, started);
+        if (started !== generation) return null;
         if (/(?:^|\/)node_modules\/(?:react(?:-dom)?|scheduler)\//.test(resolved.file)) continue;
         return resolved;
       } catch (_) {
@@ -848,11 +855,12 @@ var IDTVueSource=(()=>{var re=Object.defineProperty;var yt=Object.getOwnProperty
         const hash = await crypto.subtle.digest('SHA-256', bytes);
         return { revision: [...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, '0')).join(''), files: Object.fromEntries(entries) };
       })();
-      cached.catch(() => { cached = null; });
+      const active = cached;
+      active.catch(() => { if (cached === active) cached = null; });
     }
     return cached;
   }
-  (globalThis.InternalDevToolkit ||= {}).componentRuntime = { loadBundle };
+  (globalThis.InternalDevToolkit ||= {}).componentRuntime = { loadBundle, clearCache() { cached = null; } };
 })();
 
 
@@ -1153,6 +1161,10 @@ const PROJECTS = [
     id: 'gpt-admin-pre',
     name: 'AI平台',
     baseUrl: 'https://gpt-admin-pre.hwzxs.com',
+    adminEnvironments: {
+      test: 'https://gpt-admin-pre.hwzxs.com',
+      production: 'https://ai-admin.huayuntiantu.com',
+    },
     authPath: '/huayun-ai/admin/auth',
     tenantApiPaths: {
       tenantPage: '/huayun-ai/admin/tenant/page',
@@ -1163,7 +1175,7 @@ const PROJECTS = [
     },
     cookieKeys: ['HWWAFSESID', 'HWWAFSESTIME'],
     enabledFeatures: ['adminPanel', 'quickLogin'],
-    hosts: ['gpt-admin-pre.hwzxs.com', '*.hwzxs.com'],
+    hosts: ['gpt-admin-pre.hwzxs.com', '*.hwzxs.com', 'ai-admin.huayuntiantu.com'],
   },
   {
     id: 'higher-education',
@@ -1215,6 +1227,160 @@ if (typeof module !== 'undefined' && module.exports) {
 }
 
 
+/* ===== src/common/admin-environment.js ===== */
+/* 后台的选择、地址和会话。每轮切换生成新版本，往返到同一环境也会失效。 */
+(() => {
+  'use strict';
+
+  const ns = globalThis.InternalDevToolkit;
+  const environments = ['test', 'production'];
+  const selectionKey = (projectId) => `adminEnvironment:${projectId}`;
+  let cached;
+  let queue = Promise.resolve();
+
+  // 后台和各侧栏共同串行提交。网络请求始终留在锁外。
+  function exclusive(run) {
+    if (globalThis.navigator?.locks) return navigator.locks.request('admin-environment', run);
+    const next = queue.then(run);
+    queue = next.catch(() => {});
+    return next;
+  }
+
+  function create(projectId, environment = 'test', revision = 0) {
+    if (!environments.includes(environment)) throw new Error('后台环境无效');
+    return Object.freeze({ projectId, environment, storageId: `${projectId}:${environment}`, revision });
+  }
+
+  function current() {
+    return cached || create(ns.currentProject.getCachedProjectId());
+  }
+
+  function key(prefix, scope = current()) {
+    return `${prefix}:${scope.storageId}`;
+  }
+
+  function defaultBaseUrl(scope = current()) {
+    const project = ns.projects.getById(scope.projectId);
+    return project?.adminEnvironments?.[scope.environment] || project?.baseUrl || '';
+  }
+
+  function environmentFor(baseUrl, projectId) {
+    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
+    const origin = new URL(baseUrl).origin;
+    return environments.find((name) => addresses?.[name] && new URL(addresses[name]).origin === origin);
+  }
+
+  // 默认后台域名有明确归属，自定义域名可以由用户指定。
+  function validateAddress(value, scope = current()) {
+    const url = ns.adminLoginHistory.normalizeBaseUrl(value);
+    const owner = environmentFor(url, scope.projectId);
+    if (owner && owner !== scope.environment) throw new Error('该地址属于另一后台环境，请先切换环境');
+    return url;
+  }
+
+  function isCurrent(scope) {
+    const active = current();
+    return scope?.projectId === active.projectId && scope.environment === active.environment &&
+      scope.storageId === active.storageId && scope.revision === active.revision;
+  }
+
+  function resolve(target) {
+    const scope = current();
+    if (target == null || target === scope.projectId || target === scope.storageId || isCurrent(target)) return scope;
+    throw new Error('后台环境已切换，请重试');
+  }
+
+  function storedScope(data, id) {
+    const saved = data[selectionKey(id)];
+    return create(id, saved?.environment || (typeof saved === 'string' ? saved : 'test'), saved?.revision);
+  }
+
+  function override(data, scope) {
+    const value = data[key('customBaseUrl', scope)]?.baseUrl;
+    return value ? validateAddress(value, scope) : '';
+  }
+
+  function publish(scope, baseUrl) {
+    cached = scope;
+    ns.customDomain?.setCachedOverride(baseUrl);
+    return scope;
+  }
+
+  function load() {
+    return exclusive(async () => {
+      const id = ns.currentProject.getCachedProjectId();
+      const data = await chrome.storage.local.get([selectionKey(id),
+        ...environments.map((name) => key('customBaseUrl', create(id, name)))]);
+      const scope = storedScope(data, id);
+      return publish(scope, override(data, scope));
+    });
+  }
+
+  function switchTo(environment, expectedScope) {
+    const id = ns.currentProject.getCachedProjectId();
+    return exclusive(async () => {
+      if (expectedScope) await assertCurrent(expectedScope);
+      const scope = create(id, environment, crypto.randomUUID());
+      const data = await chrome.storage.local.get(['currentProjectId', key('customBaseUrl', scope)]);
+      if ((data.currentProjectId || ns.projects.DEFAULT_PROJECT_ID) !== id) throw new Error('项目已切换，请重试');
+      const url = override(data, scope);
+      await chrome.storage.local.set({ [selectionKey(id)]: scope });
+      return publish(scope, url);
+    });
+  }
+
+  // 每次核对持久化版本，防止另一个窗口已经切换但本窗口还未收到通知。
+  async function assertCurrent(scope, sessionId) {
+    if (!isCurrent(scope)) throw new Error('后台环境已切换，请重试');
+    const id = scope.projectId;
+    const data = await chrome.storage.local.get(['currentProjectId', selectionKey(id),
+      key('adminSession', scope), key('customBaseUrl', scope)]);
+    if ((data.currentProjectId || ns.projects.DEFAULT_PROJECT_ID) !== id ||
+        !isCurrent(scope) || !isCurrent(storedScope(data, id))) throw new Error('后台环境已切换，请重试');
+    const session = data[key('adminSession', scope)];
+    const baseUrl = override(data, scope) || defaultBaseUrl(scope);
+    if (sessionId !== undefined && sessionId !== (session?.id || '')) throw new Error('后台账号已切换，请重试');
+    return { scope, session, sessionId: session?.id || '', baseUrl };
+  }
+
+  async function capture(options = {}) {
+    const scope = resolve(options.scope ?? options.projectId);
+    if (options.projectId && options.projectId !== scope.projectId) throw new Error('项目已切换，请重试');
+    const context = await assertCurrent(scope, options.adminSessionId ?? options.sessionId);
+    if (options.baseUrl && validateAddress(options.baseUrl, scope) !== context.baseUrl) {
+      throw new Error('后台地址已更改，请重试');
+    }
+    return context;
+  }
+
+  // 后台和网页入口共用，拒绝缺少上下文或外层与 payload 相互矛盾的消息。
+  async function assertMessage(message) {
+    const payload = message.payload || {};
+    const scope = payload.scope ?? message.scope;
+    const sessionId = payload.adminSessionId ?? message.adminSessionId;
+    if (!scope || typeof sessionId !== 'string') throw new Error('缺少后台环境或会话信息');
+    if (!isCurrent(scope) || (message.scope && !isCurrent(message.scope)) ||
+        (message.adminSessionId !== undefined && message.adminSessionId !== sessionId)) {
+      throw new Error('后台环境或账号已切换，请重试');
+    }
+    return capture({ scope, sessionId, projectId: payload.projectId });
+  }
+
+  // 手工修改地址、账号或凭证时，同时作废旧请求及查询快照。
+  function resetSession(scope, account, baseUrl) {
+    return {
+      [key('adminSession', scope)]: { id: crypto.randomUUID(), account: account || '', baseUrl },
+      [key('quickLoginQueryState', scope)]: null,
+    };
+  }
+
+  ns.adminEnvironment = {
+    current, create, load, switchTo, key, selectionKey, defaultBaseUrl, environmentFor,
+    validateAddress, resolve, isCurrent, assertCurrent, assertMessage, capture, exclusive, resetSession,
+  };
+})();
+
+
 /* ===== src/common/current-project.js ===== */
 /* ===== src/common/current-project.js ===== */
 // 当前激活项目管理：chrome.storage 读写 + 缓存 + 数据迁移
@@ -1233,25 +1399,25 @@ if (typeof module !== 'undefined' && module.exports) {
   async function setCurrentProjectId(id) {
     const project = ns.projects.getById(id);
     if (!project) throw new Error(`未知项目: ${id}`);
-    await chrome.storage.local.set({ [STORAGE_KEY]: id });
-    cachedProjectId = id;
-    cachedProject = project;
-    return cachedProject;
+    const env = ns.adminEnvironment;
+    await env.exclusive(async () => {
+      const selection = env.selectionKey(id);
+      const data = await chrome.storage.local.get([STORAGE_KEY, selection]);
+      if ((data[STORAGE_KEY] || ns.projects.DEFAULT_PROJECT_ID) !== id) {
+        const saved = data[selection];
+        const scope = env.create(id, saved?.environment || (typeof saved === 'string' ? saved : 'test'), crypto.randomUUID());
+        await chrome.storage.local.set({ [STORAGE_KEY]: id, [selection]: scope });
+      }
+    });
+    return loadCurrentProject();
   }
 
-  async function switchProjectContext(id) {
-    const project = await setCurrentProjectId(id);
-    if (ns.customDomain) await ns.customDomain.loadCachedOverride();
-    return project;
-  }
+  const switchProjectContext = setCurrentProjectId;
 
   async function loadCurrentProject() {
     cachedProjectId = await getCurrentProjectId();
     cachedProject = ns.projects.getById(cachedProjectId);
-    // 同步加载自定义域名覆盖到内存缓存，供 getBaseUrl() 同步读取
-    if (ns.customDomain) {
-      await ns.customDomain.loadCachedOverride();
-    }
+    await ns.adminEnvironment.load();
     return cachedProject;
   }
 
@@ -1263,13 +1429,13 @@ if (typeof module !== 'undefined' && module.exports) {
     return cachedProject || ns.projects.getById(ns.projects.DEFAULT_PROJECT_ID);
   }
 
-  // 优先返回自定义域名覆盖，否则回落到项目配置的 baseUrl
+  // 后台地址按项目和环境保存，未自定义时使用当前环境的默认地址。
   function getBaseUrl() {
     if (ns.customDomain) {
       const override = ns.customDomain.getCachedOverride();
       if (override) return override;
     }
-    return getProject().baseUrl;
+    return ns.adminEnvironment.defaultBaseUrl();
   }
 
   // 跨上下文刷新内存缓存（popup 保存后通知 background 调用）
@@ -1304,40 +1470,606 @@ if (typeof module !== 'undefined' && module.exports) {
     return getProject().hosts;
   }
 
-  // 数据迁移：将旧版本无项目前缀的 key 迁移到默认项目命名空间
-  async function migrateOldStorageKeys() {
-    const OLD_KEYS = ['adminToken', 'adminCredentials', 'quickLoginRecent'];
-    const defaultId = ns.projects.DEFAULT_PROJECT_ID;
-    const result = await chrome.storage.local.get([
-      ...OLD_KEYS,
-      ...OLD_KEYS.map((key) => `${key}:${defaultId}`),
-    ]);
+  const legacyFields = ['adminSession', 'adminToken', 'adminCredentials', 'customBaseUrl',
+    'adminLoginHistory', 'quickLoginRecent', 'quickLoginQueryState'];
 
-    if (!result.adminToken && !result.adminCredentials && !result.quickLoginRecent) {
-      return; // 无旧数据，跳过
+  function safeAddress(value) {
+    try { return ns.adminLoginHistory.normalizeBaseUrl(value); }
+    catch (_) { return ''; }
+  }
+
+  // 同查询快照共用过滤规则，避免短期凭证和登录链接随旧数据落盘。
+  function sanitize(value) {
+    return ns.quickLoginStateStorage.sanitizeValue(value);
+  }
+
+  function mergeRecords(existing, incoming, history) {
+    const identity = (item) => history ? ns.adminLoginHistory.identity(item.account, item.baseUrl) :
+      JSON.stringify([item.tenantId, item.id, item.role || 'teacher', ['dev', 'local'].includes(item.env)]);
+    const time = (item) => item.lastUsedAt || item.at || item.updatedAt || 0;
+    const result = new Map();
+    for (const item of [...(existing || []), ...incoming]) {
+      const id = identity(item);
+      if (!result.has(id)) result.set(id, item);
+      else if (!history) {
+        const kept = result.get(id);
+        const valid = ns.quickLoginStateStorage.validPort;
+        const fallback = valid(item.localPort, item.devPort);
+        if (fallback && !valid(kept.localPort, kept.devPort)) result.set(id, { ...kept, localPort: fallback });
+      }
+    }
+    return [...result.values()].sort((a, b) => time(b) - time(a));
+  }
+
+  // 逐个处理按项目保存的旧数据和无项目前缀的更早版本。各自的会话只解释同一份数据。
+  function migrateGroup(data, changes, obsolete, projectId, suffix, recovery) {
+    const env = ns.adminEnvironment;
+    const fieldKey = (prefix) => prefix + (recovery ? ':unassigned' : '') + suffix;
+    const source = Object.fromEntries(legacyFields.map((name) => [name, data[fieldKey(name)]]));
+    const { adminSession: session, adminToken: token, adminCredentials: credentials, customBaseUrl: domain } = source;
+    const configured = typeof domain === 'string' ? domain : domain?.baseUrl;
+    const sessionUrl = session?.baseUrl;
+    const previousUrl = sessionUrl || configured || credentials?.baseUrl;
+    // 用户可能只改过地址。令牌有来源时，优先按来源恢复，保留同源接口的原路径。
+    const tokenUrl = token?.baseUrl || (token?.origin && safeAddress(previousUrl) &&
+      new URL(previousUrl).origin === safeAddress(token.origin) ? previousUrl : token?.origin);
+    const credentialsUrl = credentials?.baseUrl || (credentials?.origin && safeAddress(previousUrl) &&
+      new URL(previousUrl).origin === safeAddress(credentials.origin) ? previousUrl : credentials?.origin);
+    const activeUrl = sessionUrl || tokenUrl || credentialsUrl || configured;
+    const account = session?.account ?? ((!credentialsUrl || safeAddress(credentialsUrl) === safeAddress(activeUrl))
+      ? credentials?.account : undefined);
+    const selection = env.selectionKey(projectId);
+    const read = (key) => key in changes ? changes[key] : data[key];
+    const snapshot = source.quickLoginQueryState;
+
+    function destination(address) {
+      const baseUrl = safeAddress(address || recovery?.baseUrl);
+      if (!baseUrl) return null;
+      const owner = env.environmentFor(baseUrl, projectId);
+      if (recovery && (baseUrl !== recovery.baseUrl || (!address && !recovery.includeUnknown))) return null;
+      const environment = owner || recovery?.environment;
+      if (!environment) return null;
+      return { scope: env.create(projectId, environment), baseUrl };
     }
 
-    const newKeys = {};
-
-    // 已有项目数据优先，重复启动时仅补充尚未迁移的键。
-    if (result.adminToken && result[`adminToken:${defaultId}`] === undefined) {
-      newKeys[`adminToken:${defaultId}`] = result.adminToken;
+    // 回退版本后又写入同名键时，把新一批凭证单独归档，防止与旧查询混用。
+    const bundled = ['adminSession', 'adminToken', 'adminCredentials', 'customBaseUrl', 'quickLoginQueryState'];
+    const occupied = !recovery && bundled.some(name => data[name + ':unassigned' + suffix] != null);
+    let extraGroup;
+    function finish(key, remaining) {
+      if (!(key in data)) return;
+      if (remaining != null) {
+        let archive = recovery ? key : key.replace(/^([^:]+)/, '$1:unassigned');
+        const name = key.split(':', 1)[0];
+        if (occupied && bundled.includes(name)) {
+          extraGroup ||= ':unassigned:' + projectId + ':legacy:' + crypto.randomUUID();
+          archive = name + extraGroup;
+        }
+        const prior = read(archive);
+        changes[archive] = !recovery && Array.isArray(prior) && Array.isArray(remaining)
+          ? [...prior, ...remaining] : remaining;
+        if (recovery) return;
+      }
+      obsolete.push(key);
     }
 
-    if (result.adminCredentials && result[`adminCredentials:${defaultId}`] === undefined) {
-      newKeys[`adminCredentials:${defaultId}`] = result.adminCredentials;
+    const active = destination(activeUrl);
+    const login = session || token || credentials;
+    const address = safeAddress(activeUrl || recovery?.baseUrl);
+    const owner = account ?? '';
+    const loginFields = ['adminSession', 'adminToken', 'adminCredentials'];
+    const urls = {
+      adminSession: sessionUrl || activeUrl,
+      adminToken: tokenUrl || activeUrl,
+      adminCredentials: credentialsUrl || activeUrl,
+    };
+
+    // 自动归类和用户确认都只用本组的登录信息。先检查所有字段，再决定是否写入。
+    function sourceProblem() {
+      if (!activeUrl && !recovery?.includeUnknown) return '请确认无来源记录的归属后重试';
+      if (!active) return '请核对原地址（含路径）和环境';
+      if (credentials && (typeof account !== 'string' || !account.trim() ||
+          (credentials.password != null && typeof credentials.password !== 'string'))) {
+        return '旧账号信息不完整，请核对后重新登录';
+      }
+      if (typeof owner !== 'string' || [session?.account, credentials?.account, token?.account, recovery?.account]
+        .some(value => value != null && value !== owner)) {
+        return account ? '请填写原后台账号' : '手填 Token 请留空账号';
+      }
+      const text = typeof token === 'string' ? token : token?.token;
+      if (token && (typeof text !== 'string' || !text.trim())) return '旧 Token 无效，请重新登录';
+      const origin = new URL(address).origin;
+      if (token?.origin && safeAddress(token.origin) !== origin) return '请核对 Token 来源和原地址';
+      if (credentials?.origin && safeAddress(credentials.origin) !== origin) return '请核对旧账号来源和原地址';
+      for (const name of loginFields) {
+        if (!source[name]) continue;
+        if (!ns.quickLoginStateStorage.matchesScope(source[name], active.scope) ||
+            safeAddress(urls[name] || address) !== address) {
+          return '请核对原地址（含路径）和环境';
+        }
+      }
+      if (!ns.quickLoginStateStorage.matchesScope(domain, active.scope)) return '请核对原后台环境';
+      if (configured && safeAddress(configured) !== address &&
+          (recovery || !safeAddress(configured) || new URL(configured).origin === origin)) {
+        return '请核对原地址（含路径）和环境';
+      }
+      return '';
     }
 
-    if (Array.isArray(result.quickLoginRecent) && result[`quickLoginRecent:${defaultId}`] === undefined) {
-      newKeys[`quickLoginRecent:${defaultId}`] = result.quickLoginRecent.map(r => ({
-        ...r,
-        projectId: defaultId
-      }));
+    function targetProblem() {
+      const key = name => env.key(name, active.scope);
+      const current = name => read(key(name));
+      const domain = current('customBaseUrl');
+      const saved = current('adminSession');
+      if ((domain && safeAddress(domain.baseUrl || env.defaultBaseUrl(active.scope)) !== address) ||
+          (saved && safeAddress(saved.baseUrl) !== address)) return '请先在后台应用完整原地址';
+      const currentCredentials = current('adminCredentials');
+      if (currentCredentials?.account || currentCredentials?.password || saved?.account) {
+        return '当前已有账号，请核对环境或清除当前账号后重试';
+      }
+      const currentToken = current('adminToken');
+      if (typeof currentToken === 'string' ? currentToken : currentToken?.token || currentToken?.siteToken) {
+        return '当前已有 Token，请核对环境或清除当前 Token 后重试';
+      }
+      if (current('quickLoginQueryState')) return '当前已有查询，请核对环境或清除查询后重试';
+      // 只有明确恢复时才可替换应用地址生成的空会话。自动升级还须尊重新版的清空操作。
+      if (loginFields.some(name => key(name) in changes || (!recovery && key(name) in data))) {
+        return '已恢复另一组会话，请分别核对原记录';
+      }
+      return '';
     }
 
-    if (Object.keys(newKeys).length) await chrome.storage.local.set(newKeys);
-    await chrome.storage.local.remove(OLD_KEYS);
-    console.log('[Migrate] Moved old storage to project:', defaultId);
+    const invalid = login && sourceProblem();
+    const conflict = invalid || (login && targetProblem());
+    const oldId = typeof session?.id === 'string' ? session.id.trim() : '';
+    let restored;
+    if (login && !conflict) {
+      const { scope, baseUrl } = active;
+      const sessionKey = env.key('adminSession', scope);
+      const id = oldId && oldId !== read(sessionKey)?.id ? oldId : crypto.randomUUID();
+      restored = { id, account: owner, baseUrl };
+      changes[sessionKey] = restored;
+      if (token) {
+        const value = typeof token === 'string' ? { token } : token;
+        changes[env.key('adminToken', scope)] = { ...value, baseUrl, origin: new URL(baseUrl).origin };
+      }
+      if (credentials) changes[env.key('adminCredentials', scope)] = { ...credentials, account, baseUrl };
+      const domainKey = env.key('customBaseUrl', scope);
+      if (baseUrl !== env.defaultBaseUrl(scope) && !read(domainKey)) changes[domainKey] = { baseUrl };
+      if (!recovery && !read(selection)) changes[selection] = scope;
+    }
+    for (const name of loginFields) {
+      const value = source[name];
+      if (conflict && value != null) {
+        if (recovery) continue;
+        const url = safeAddress(urls[name]);
+        const record = typeof value === 'string' ? { token: value } : value;
+        finish(fieldKey(name), url ? { ...record, baseUrl: url } : record);
+      } else finish(fieldKey(name));
+    }
+
+    const domainKey = fieldKey('customBaseUrl');
+    if (domain != null) {
+      const target = destination(configured);
+      const dest = target && env.key('customBaseUrl', target.scope);
+      const saved = dest && read(dest);
+      if (!target || conflict ||
+          (saved && safeAddress(saved.baseUrl || env.defaultBaseUrl(target.scope)) !== target.baseUrl) ||
+          (!saved && restored?.baseUrl !== target.baseUrl &&
+            [...loginFields, 'quickLoginQueryState'].some(name => read(env.key(name, target.scope))))) {
+        finish(domainKey, domain);
+      } else {
+        if (!saved) changes[dest] = {
+          baseUrl: target.baseUrl === env.defaultBaseUrl(target.scope) ? '' : target.baseUrl,
+          updatedAt: domain.updatedAt || 0,
+        };
+        if (!recovery && !read(selection)) changes[selection] = target.scope;
+        finish(domainKey);
+      }
+    } else finish(domainKey);
+
+    // 登录可单独恢复。把旧组中已经确认的冲突记在归档里，保留原原因供下一次核对。
+    const issues = {
+      format: '旧查询格式无效', cleared: '缓存已清理，请重新查询',
+      session: '原登录会话不匹配，请重新查询', account: '原后台账号不匹配',
+      address: '完整原地址不匹配', scope: '原后台环境不匹配',
+    };
+    const queryKey = fieldKey('quickLoginQueryState');
+    if (snapshot) {
+      let issue = Object.hasOwn(issues, snapshot.legacyIssue) ? snapshot.legacyIssue :
+        ns.quickLoginStateStorage.snapshotIssue(snapshot, active?.scope,
+          { id: oldId, account: owner, baseUrl: address }, data.pluginCacheRevision ?? '', true);
+      // 曾单独改过接口地址时，可按凭证来源归类登录，缺少明确来源的查询仍须隔离。
+      if (!issue && configured && safeAddress(configured) !== address &&
+          !(snapshot.baseUrl || snapshot.adminBaseUrl || snapshot.state?.adminBaseUrl)) issue = 'address';
+      const reason = issues[issue] || conflict || (!restored && '缺少同组登录记录，请重新查询');
+      if (!reason) {
+        const value = sanitize(snapshot);
+        value.state.adminSessionId = restored.id;
+        changes[env.key('quickLoginQueryState', active.scope)] = { ...value, baseUrl: address };
+        finish(queryKey);
+      } else if (recovery) {
+        recovery.pending.add('旧查询待恢复，' + reason);
+      } else {
+        const value = { ...sanitize(snapshot) };
+        const baseUrl = safeAddress(snapshot.baseUrl || snapshot.adminBaseUrl || snapshot.state?.adminBaseUrl || address);
+        if (baseUrl) value.baseUrl = baseUrl;
+        if (issue) value.legacyIssue = issue;
+        finish(queryKey, value);
+      }
+    } else finish(queryKey);
+
+    // 用户确认旧地址后，即使当前已有别的账号，也可通过登录历史切回已确认的旧账号。
+    // 有查询时保留冲突组供用户稍后整体恢复，避免单独搬走凭证后留下无主查询。
+    if (recovery && !invalid && !(conflict && snapshot) && credentials?.account && credentials.password && token) {
+      const key = env.key('adminLoginHistory', recovery);
+      const record = { ...(typeof token === 'string' ? { token } : token),
+        account: credentials.account, password: credentials.password, baseUrl: recovery.baseUrl,
+        origin: new URL(recovery.baseUrl).origin, id: ns.adminLoginHistory.identity(credentials.account, recovery.baseUrl) };
+      if (record.token) {
+        changes[key] = mergeRecords(read(key), [record], true);
+        // 当前登录有冲突时只保存为历史，已有同账号历史仍优先。
+        if (conflict && changes[key].includes(record)) {
+          finish(fieldKey('adminToken'));
+          finish(fieldKey('adminCredentials'));
+          finish(fieldKey('adminSession'));
+          finish(fieldKey('customBaseUrl'));
+        }
+      }
+    }
+    const pendingAccount = credentials && !obsolete.includes(fieldKey('adminCredentials'));
+    const pendingToken = token && !obsolete.includes(fieldKey('adminToken'));
+    if (recovery && conflict && (pendingAccount || pendingToken)) {
+      const item = pendingToken ? (pendingAccount ? '旧账号和 Token 待恢复' : '旧 Token 待恢复') : '旧账号待恢复';
+      recovery.pending.add(item + '，' + conflict);
+    }
+
+    const historyKey = fieldKey('adminLoginHistory');
+    const unassigned = [];
+    const history = source.adminLoginHistory;
+    for (const item of Array.isArray(history) ? history : []) {
+      if (!item) continue;
+      let identity;
+      if (typeof item.id === 'string' && item.id.startsWith('[')) {
+        try { identity = JSON.parse(item.id); } catch (_) {}
+      }
+      const target = destination(item.baseUrl || identity?.[1] || item.origin || (item.account === account && sessionUrl));
+      if (!target || !item.account || (recovery?.account != null && recovery.account !== item.account) ||
+          (item.origin && safeAddress(item.origin) !== new URL(target.baseUrl).origin) ||
+          (identity && (identity[0] !== item.account || safeAddress(identity[1]) !== target.baseUrl))) {
+        unassigned.push(item);
+        continue;
+      }
+      const { scope, baseUrl } = target;
+      const key = env.key('adminLoginHistory', scope);
+      const record = { ...item, id: ns.adminLoginHistory.identity(item.account, baseUrl),
+        baseUrl, origin: new URL(baseUrl).origin };
+      changes[key] = mergeRecords(read(key), [record], true);
+    }
+    finish(historyKey, Array.isArray(history) ? (unassigned.length ? unassigned : null) : history);
+
+    const recentKey = fieldKey('quickLoginRecent');
+    // 先处理按账号和地址分组的明细，最后补入未分组记录。
+    const recentKeys = Object.keys(data).filter(key => key.startsWith(recentKey + ':['));
+    if (recentKey in data) recentKeys.push(recentKey);
+    for (const key of recentKeys) {
+      // 旧版未分组键可能由多个手填凭证的站点共用。没有账号时，最后一次地址无法证明记录来源。
+      let owner = account || undefined;
+      let address = owner ? activeUrl : '';
+      if (key !== recentKey) {
+        try {
+          const pair = JSON.parse(key.slice(recentKey.length + 1));
+          if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(value => typeof value === 'string')) continue;
+          [owner, address] = pair;
+        } catch (_) { continue; }
+      }
+      if (!Array.isArray(data[key])) {
+        finish(key, data[key]);
+        continue;
+      }
+      const groups = new Map();
+      const remaining = [];
+      for (const item of data[key]) {
+        if (!item || typeof item !== 'object') continue;
+        const record = sanitize(item);
+        const sameAccount = item.adminAccount == null || item.adminAccount === owner;
+        const url = item.adminBaseUrl || (sameAccount ? address : '');
+        const target = destination(url);
+        const sameAddress = !item.adminBaseUrl || safeAddress(item.adminBaseUrl) === safeAddress(address);
+        const admin = item.adminAccount ?? (sameAddress ? owner : undefined) ??
+          (recovery?.includeUnknown ? recovery.account : undefined);
+        if (!target || admin == null || (recovery?.account != null && recovery.account !== admin)) {
+          remaining.push({ ...record, ...(url ? { adminBaseUrl: url } : {}), ...(admin != null ? { adminAccount: admin } : {}) });
+          continue;
+        }
+        const dest = env.key('quickLoginRecent', target.scope) + ':' + ns.adminLoginHistory.identity(admin, target.baseUrl);
+        if (!groups.has(dest)) groups.set(dest, []);
+        delete record.adminAccount;
+        groups.get(dest).push(record);
+      }
+      for (const [dest, records] of groups) changes[dest] = mergeRecords(read(dest), records, false);
+      finish(key, remaining.length ? remaining : null);
+    }
+  }
+
+  // 旧版把卡片设置放在查询结果中。只提取身份、场景、目标和有效端口。
+  function snapshotPreferences(snapshot) {
+    const prefs = {};
+    const state = snapshot.state || snapshot;
+    const t = state.teacher || {};
+    const s = state.student || {};
+    const identifier = value => ['string', 'number'].includes(typeof value) &&
+      !/[?&#]|:\/\//.test(String(value)) ? String(value).trim() : '';
+    function add(record, tenant, role, scene, recordEnv = '') {
+      if (!record) return;
+      const tenantId = identifier(record.tenantId || tenant);
+      const id = identifier(record.loginId || record.id);
+      const localPort = ns.quickLoginStateStorage.validPort(record.localPort, record.devPort);
+      if (!tenantId || !id) return;
+      const identity = [tenantId, id, role];
+      if (localPort) prefs[JSON.stringify(identity)] ??= localPort;
+      if (scene && ['dev', 'local', 'online'].includes(record.env)) {
+        prefs[JSON.stringify([...identity, scene, recordEnv])] ??= {
+          env: record.env === 'online' ? 'online' : 'local', ...(localPort ? { localPort } : {}),
+        };
+      }
+    }
+    for (const values of new Set([snapshot.preferences, state.preferences])) {
+      // 用户键比单张卡片残留的端口更可靠。
+      const entries = Object.entries(values || {}).sort((a, b) =>
+        Number(typeof a[1] === 'object') - Number(typeof b[1] === 'object'));
+      for (const [key, value] of entries) {
+        let parts;
+        try { parts = JSON.parse(key); } catch (_) { continue; }
+        if (!Array.isArray(parts) || !['student', 'teacher'].includes(parts[2])) continue;
+        const [tenantId, id, role, scene, target = ''] = parts;
+        if (scene && !['teacherUserSummary', 'studentAccountSummary', 'teacherList', 'studentList', 'relationTeacher', 'recent'].includes(scene)) continue;
+        if (!['', 'local', 'online'].includes(target)) continue;
+        add({ tenantId, id, env: value?.env, localPort: value?.localPort ?? value, devPort: value?.devPort }, '', role, scene, target);
+      }
+    }
+    add(t.selectedUser, t.selectedTenant?.tenantId, 'teacher', 'teacherUserSummary');
+    add(s.selectedAccount, '', 'student', 'studentAccountSummary');
+    for (const user of Array.isArray(t.userPage?.records) ? t.userPage.records : []) {
+      add(user, t.selectedTenant?.tenantId, 'teacher', 'teacherList');
+    }
+    for (const user of Array.isArray(s.accountPage?.records) ? s.accountPage.records : []) {
+      add(user, '', 'student', 'studentList');
+    }
+    for (const user of Object.values(s.relationTeacherCache || {})) {
+      add(user, s.selectedAccount?.tenantId, 'teacher', 'relationTeacher');
+    }
+    return prefs;
+  }
+
+  // 调用者已持有环境锁。在迁移、关联或清理前先准备偏好，与版本标记一起原子写入。
+  function stageSnapshotPreferences(data, changes, recovery) {
+    const env = ns.adminEnvironment;
+    const read = key => key in changes ? changes[key] : data[key];
+    function merge(projectId, environment, baseUrl, account, prefs, targets = {}) {
+      const scope = env.create(projectId, environment);
+      const key = 'quickLoginPreferences:' + env.key('quickLoginRecent', scope) + ':' +
+        ns.adminLoginHistory.identity(account, baseUrl);
+      const existing = read(key) || {};
+      const merged = { ...existing };
+      for (const [id, value] of Object.entries(prefs)) {
+        const user = JSON.stringify(JSON.parse(id).slice(0, 3));
+        if (typeof value === 'string' && !ns.quickLoginStateStorage.validPort(existing[user])) {
+          merged[user] = value;
+        } else if (existing[user] && typeof value === 'object') {
+          merged[id] ??= { ...value, localPort: existing[user] };
+        } else merged[id] ??= value;
+      }
+      for (const [id, value] of Object.entries(targets)) {
+        if (merged[id]?.env !== value.env) merged[id] = value;
+      }
+      changes[key] = merged;
+    }
+    const archiveKey = projectId => 'quickLoginPreferences:unassigned:' + projectId;
+    if (recovery) {
+      const key = archiveKey(recovery.projectId);
+      const pending = data[key];
+      if (!Array.isArray(pending)) return;
+      const remaining = pending.filter(item => {
+        if (item.baseUrl && item.baseUrl !== recovery.baseUrl) return true;
+        if ((!item.baseUrl || !item.account || item.requiresConfirmation) && !recovery.includeUnknown) return true;
+        if (item.account && recovery.account != null && item.account !== recovery.account) return true;
+        const account = item.account || recovery.account;
+        if (account == null) return true;
+        merge(recovery.projectId, recovery.environment, recovery.baseUrl, account, item.preferences);
+        return false;
+      });
+      if (remaining.length !== pending.length) changes[key] = remaining.length ? remaining : null;
+      return;
+    }
+    for (const [key, snapshot] of Object.entries(data)) {
+      if (!snapshot || !/^quickLoginQueryState(?::|$)/.test(key)) continue;
+      // 新快照的端口可能只是默认值或从历史补齐的值。只有旧版需要提取端口。
+      const preferences = snapshot.separatePorts ? {} : snapshotPreferences(snapshot);
+      const targets = ns.quickLoginStateStorage.summaryTargets(snapshot.state);
+      if (!Object.keys(preferences).length && !Object.keys(targets).length) continue;
+      const suffix = key.slice('quickLoginQueryState'.length);
+      const group = suffix.indexOf(':[');
+      const parts = (group < 0 ? suffix : suffix.slice(0, group)).split(':').slice(1);
+      let groupedAccount, groupedUrl;
+      if (group >= 0) {
+        try { [groupedAccount, groupedUrl] = JSON.parse(suffix.slice(group + 1)); } catch (_) {}
+      }
+      const unassigned = parts[0] === 'unassigned';
+      if (unassigned) parts.shift();
+      const knownProject = ns.projects.getById(parts[0] || ns.projects.DEFAULT_PROJECT_ID);
+      const projectId = knownProject?.id || ns.projects.DEFAULT_PROJECT_ID;
+      const scoped = ['test', 'production'].includes(parts[1]) ? parts[1] : '';
+      const session = data['adminSession' + suffix];
+      const credentials = data['adminCredentials' + suffix];
+      const token = data['adminToken' + suffix];
+      const override = data['customBaseUrl' + suffix];
+      const matches = !snapshot.state?.adminSessionId || snapshot.state.adminSessionId === session?.id;
+      const source = groupedUrl || snapshot.baseUrl || snapshot.adminBaseUrl;
+      const configured = typeof override === 'string' ? override : override?.baseUrl;
+      const tokenUrl = token?.origin && safeAddress(configured) && new URL(configured).origin === safeAddress(token.origin)
+        ? configured : token?.origin;
+      const active = session?.baseUrl || token?.baseUrl || tokenUrl || credentials?.baseUrl || configured;
+      const fallback = scoped && !unassigned ? env.defaultBaseUrl(env.create(projectId, scoped)) : '';
+      const address = safeAddress(source || (matches && (active || fallback)));
+      const sameOwner = matches && (!source || !active || address === safeAddress(active));
+      const credentialsUrl = credentials?.baseUrl || credentials?.origin;
+      const loginAccount = session?.account ?? ((!credentialsUrl || safeAddress(credentialsUrl) === address)
+        ? credentials?.account : undefined);
+      const owner = groupedAccount ?? snapshot.adminAccount ?? (sameOwner ? loginAccount : undefined);
+      const account = String(owner ?? '').trim();
+      const known = address && env.environmentFor(address, projectId);
+      if (!unassigned && knownProject && owner != null && address && (known || scoped) &&
+          (!known || !scoped || known === scoped)) {
+        const current = scoped && group < 0 && sameOwner && account === String(loginAccount ?? '').trim() &&
+          snapshot.version === ns.quickLoginStateStorage.STORAGE_VERSION &&
+          (snapshot.state?.adminSessionId || '') === (session?.id || '') &&
+          (snapshot.cacheRevision ?? '') === (data.pluginCacheRevision ?? '');
+        merge(projectId, scoped || known, address, account, preferences, current ? targets : {});
+      } else {
+        if (!Object.keys(preferences).length) continue;
+        const archive = archiveKey(projectId);
+        const pending = [...(read(archive) || [])];
+        const record = { baseUrl: address, account, preferences };
+        if (!knownProject) record.requiresConfirmation = true;
+        if (!pending.some(item => JSON.stringify(item) === JSON.stringify(record))) pending.push(record);
+        changes[archive] = pending;
+      }
+    }
+  }
+
+  // 曾经按环境直接保存的两种键只用于无账号登录，同一份数据可能混有多个站点。
+  // 只搬迁精确匹配的旧键，带账号和地址的组继续原样使用。
+  function migrateManualGroup(data, changes, obsolete, scope, recovery) {
+    const env = ns.adminEnvironment;
+    const recent = env.key('quickLoginRecent', scope);
+    const preferences = 'quickLoginPreferences:' + recent;
+    const archive = env.key('quickLoginRecent:unassigned', scope);
+    const archivedPreferences = env.key('quickLoginPreferences:unassigned', scope);
+    if (!recovery) {
+      if (Array.isArray(data[recent])) {
+        if (data[recent].length) changes[archive] = [...(data[archive] || []), ...sanitize(data[recent])];
+        obsolete.push(recent);
+      }
+      if (data[recent] === null) obsolete.push(recent);
+      if (data[preferences] === null) obsolete.push(preferences);
+      if (data[preferences] && typeof data[preferences] === 'object') {
+        const saved = snapshotPreferences({ preferences: data[preferences] });
+        if (Object.keys(saved).length) changes[archivedPreferences] = { ...data[archivedPreferences], ...saved };
+        obsolete.push(preferences);
+      }
+      return;
+    }
+    if (!recovery.includeUnknown || recovery.account == null || scope.environment !== recovery.environment) return;
+    const key = recent + ':' + ns.adminLoginHistory.identity(recovery.account, recovery.baseUrl);
+    if (data[archive]) {
+      changes[key] = mergeRecords(changes[key] || data[key], data[archive], false);
+      obsolete.push(archive);
+    }
+    if (data[archivedPreferences]) {
+      const dest = 'quickLoginPreferences:' + key;
+      changes[dest] = { ...data[archivedPreferences], ...(changes[dest] || data[dest]) };
+      obsolete.push(archivedPreferences);
+    }
+  }
+
+  const cleanupKey = 'pendingMigrationCleanup';
+
+  async function rollbackMigration(data, writes) {
+    const saved = await chrome.storage.local.get(writes.map(([key]) => key));
+    const applied = writes.filter(([key, value]) => JSON.stringify(saved[key]) === JSON.stringify(value));
+    const restore = applied.filter(([key]) => key in data).map(([key]) => [key, data[key]]);
+    const remove = applied.map(([key]) => key).filter(key => !(key in data));
+    if (restore.length) await chrome.storage.local.set(Object.fromEntries(restore));
+    if (!remove.length) return;
+    try {
+      await chrome.storage.local.remove(remove);
+    } catch (_) {
+      // 连回退删除也失败时，立即抹掉新建值。只记空键的名称，重试前再清掉空键。
+      const empty = Object.fromEntries(remove.map(key => [key, null]));
+      await chrome.storage.local.set({ ...empty, [cleanupKey]: remove });
+    }
+  }
+
+  async function migrate(recovery) {
+    const data = await chrome.storage.local.get(null);
+    if (Array.isArray(data[cleanupKey])) {
+      const empty = data[cleanupKey].filter(key => data[key] === null);
+      await chrome.storage.local.remove([...empty, cleanupKey]);
+      for (const key of empty) delete data[key];
+      delete data[cleanupKey];
+    }
+    const changes = {};
+    const obsolete = [];
+    stageSnapshotPreferences(data, changes, recovery);
+    for (const project of ns.projects.PROJECTS) {
+      if (!project.enabledFeatures.includes('adminPanel') || (recovery && project.id !== recovery.projectId)) continue;
+      for (const environment of ['test', 'production']) {
+        migrateManualGroup(data, changes, obsolete, ns.adminEnvironment.create(project.id, environment), recovery);
+      }
+      migrateGroup(data, changes, obsolete, project.id, ':' + project.id, recovery);
+      if (project.id === ns.projects.DEFAULT_PROJECT_ID) migrateGroup(data, changes, obsolete, project.id, '', recovery);
+      if (recovery) {
+        const groups = new Set();
+        for (const key of Object.keys(data)) {
+          const [field, archive, id, kind, group] = key.split(':');
+          if (legacyFields.includes(field) && archive === 'unassigned' && id === project.id && kind === 'legacy' && group) {
+            groups.add(':' + id + ':legacy:' + group);
+          }
+        }
+        for (const suffix of groups) migrateGroup(data, changes, obsolete, project.id, suffix, recovery);
+      }
+    }
+    // 补清上次未删除的空归档，跳过这次迁移重新使用的键。
+    if (!recovery) {
+      for (const key of Object.keys(data)) {
+        if (data[key] !== null || key in changes) continue;
+        const [name, group] = key.split(':', 2);
+        if (group === 'unassigned' && (legacyFields.includes(name) || name === 'quickLoginPreferences')) obsolete.push(key);
+      }
+    }
+    // 先一次提交新数据和旧键的空值。即使随后删除空键失败，重试也不会复活已删除的历史。
+    for (const key of obsolete) if (data[key] != null) changes[key] = null;
+    const writes = Object.entries(changes).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(data[key]));
+    if (writes.length) {
+      try {
+        await chrome.storage.local.set(Object.fromEntries(writes));
+      } catch (error) {
+        // 迁移仍持有环境锁。只回退本次实际写入的键，避免重试误把半组凭证当作新登录。
+        await rollbackMigration(data, writes);
+        throw error;
+      }
+    }
+    if (obsolete.length) {
+      try { await chrome.storage.local.remove(obsolete); }
+      catch (error) {
+        if (!recovery) throw error;
+        recovery.pending.add('旧记录清理失败，请重新加载插件重试');
+      }
+    }
+    const keys = writes.map(([key]) => key);
+    if (!recovery) return keys;
+    // 账号或凭证附带的会话只用于隔离旧请求，无需单独报告。
+    const login = keys.some(key => /^admin(Token|Credentials):/.test(key) && !key.includes(':unassigned'));
+    return keys.filter(key => !key.includes(':unassigned') && !(login && key.startsWith('adminSession:')));
+  }
+
+  function migrateOldStorageKeys() {
+    return ns.adminEnvironment.exclusive(() => migrate());
+  }
+
+  // 由用户明确选择原地址及环境。缺少任何来源的记录还需显式指定 includeUnknown。
+  async function recoverLegacy({ baseUrl, account, includeUnknown = false, details = false }) {
+    const env = ns.adminEnvironment;
+    const scope = env.current();
+    const address = env.validateAddress(baseUrl, scope);
+    const pending = new Set();
+    const changed = await env.exclusive(async () => {
+      await env.assertCurrent(scope);
+      return migrate({ ...scope, baseUrl: address, account, includeUnknown, pending });
+    });
+    await env.load();
+    return details ? { changed, pending: [...pending] } : changed;
   }
 
   ns.currentProject = {
@@ -1355,78 +2087,52 @@ if (typeof module !== 'undefined' && module.exports) {
     getName,
     getHosts,
     migrateOldStorageKeys,
+    stageSnapshotPreferences,
+    recoverLegacy,
     refreshBaseUrlCache,
   };
 })();
 
 
 /* ===== src/common/credentials.js ===== */
-/* 内部开发工具箱 — 后台登录凭据模块 */
-/* 注意：账号密码以明文存储于 chrome.storage.local，仅供公司内部开发自用，
-   请勿在公开环境或他人电脑上保存敏感凭据。 */
+/* 账号密码仅用于内部调试，明文保存在扩展本地。 */
 (() => {
   'use strict';
-
-  const namespace = (globalThis.InternalDevToolkit = globalThis.InternalDevToolkit || {});
-
-  const KEY_PREFIX = 'adminCredentials'; // { account: string, password: string }
-
+  const ns = globalThis.InternalDevToolkit;
   const EMPTY = Object.freeze({ account: '', password: '' });
 
-  function hasChromeStorage() {
-    return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
+  async function getCredentials(target) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    const key = env.key('adminCredentials', scope);
+    const value = (await chrome.storage.local.get(key))[key];
+    const { baseUrl, session } = await env.assertCurrent(scope);
+    if (!value || value.baseUrl !== baseUrl || (session?.account != null && session.account !== value.account)) return EMPTY;
+    return { account: value.account || '', password: value.password || '' };
   }
 
-  function normalize(value = {}) {
-    return {
-      account: typeof value.account === 'string' ? value.account : '',
-      password: typeof value.password === 'string' ? value.password : '',
-    };
-  }
-
-  async function getStorageKey() {
-    const projectId = await namespace.currentProject.getCurrentProjectId();
-    return `${KEY_PREFIX}:${projectId}`;
-  }
-
-  async function getCredentials() {
-    if (!hasChromeStorage()) return normalize();
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
-      chrome.storage.local.get(key, (items) => {
-        if (chrome.runtime?.lastError) {
-          resolve(normalize());
-          return;
-        }
-        resolve(normalize(items[key]));
-      });
+  function saveCredentials(value, target, sessionId) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    const baseUrl = ns.currentProject.getBaseUrl();
+    const account = String(value?.account || '').trim();
+    const password = String(value?.password || '');
+    return env.exclusive(async () => {
+      const previous = await getCredentials(scope);
+      const { session } = await env.capture({ scope, baseUrl, sessionId });
+      const changes = { [env.key('adminCredentials', scope)]: account ? { account, password, baseUrl } : null };
+      if ((session?.account || '') !== account || previous.password !== password || !account) {
+        Object.assign(changes, env.resetSession(scope, account, baseUrl), { [env.key('adminToken', scope)]: null });
+      }
+      await chrome.storage.local.set(changes);
+      return { account, password };
     });
   }
 
-  async function saveCredentials(partial) {
-    const next = normalize(partial);
-    if (!hasChromeStorage()) return next;
-    const key = await getStorageKey();
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: next }, () => {
-        if (chrome.runtime?.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        resolve(next);
-      });
-    });
-  }
-
-  async function clearCredentials() {
-    if (!hasChromeStorage()) return;
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
-      chrome.storage.local.remove(key, () => resolve());
-    });
-  }
-
-  namespace.credentials = { EMPTY, getCredentials, saveCredentials, clearCredentials };
+  ns.credentials = {
+    EMPTY, getCredentials, saveCredentials,
+    clearCredentials: (scope, sessionId) => saveCredentials(null, scope, sessionId),
+  };
 })();
 
 
@@ -1450,6 +2156,7 @@ if (typeof module !== 'undefined' && module.exports) {
     return {
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
+      baseUrl: typeof value.baseUrl === 'string' ? value.baseUrl : '',
       origin: typeof value.origin === 'string' ? value.origin : '',
       siteToken: typeof value.siteToken === 'string' ? value.siteToken : '',
       userInfo: value.userInfo && typeof value.userInfo === 'object' && !Array.isArray(value.userInfo)
@@ -1457,157 +2164,114 @@ if (typeof module !== 'undefined' && module.exports) {
     };
   }
 
-  async function getStorageKey(projectId) {
-    const targetProjectId = projectId || await namespace.currentProject.getCurrentProjectId();
-    return `${KEY_PREFIX}:${targetProjectId}`;
+  function assertSource(value, baseUrl) {
+    const normalize = namespace.adminLoginHistory.normalizeBaseUrl;
+    if (!value.origin || normalize(value.origin) !== new URL(baseUrl).origin ||
+        normalize(value.baseUrl || value.origin) !== normalize(baseUrl)) {
+      throw new Error('Token 来源与后台地址不一致，请重新登录');
+    }
   }
 
-  async function getToken(projectId) {
-    if (!hasChromeStorage()) return normalize();
-    const key = await getStorageKey(projectId);
-    return new Promise((resolve) => {
-      chrome.storage.local.get(key, (items) => {
-        if (chrome.runtime?.lastError) {
-          resolve(normalize());
-          return;
-        }
-        resolve(normalize(items[key]));
-      });
-    });
+  async function getToken(target) {
+    if (!hasChromeStorage()) return EMPTY;
+    const env = namespace.adminEnvironment;
+    const scope = env.resolve(target);
+    const key = env.key(KEY_PREFIX, scope);
+    const state = normalize((await chrome.storage.local.get(key))[key] || {});
+    if (state.token) {
+      const { baseUrl } = await env.assertCurrent(scope);
+      try { assertSource(state, baseUrl); } catch (_) { return EMPTY; }
+    }
+    return state;
   }
 
   async function hasToken() {
-    return getToken().then((t) => Boolean(t.token));
+    return Boolean((await getToken()).token);
   }
 
-  async function saveToken(token, projectId, details = {}) {
-    const next = normalize({ ...details, token: String(token || ''), updatedAt: Date.now() });
+  async function saveToken(token, target, details = {}) {
+    const env = namespace.adminEnvironment;
+    const scope = env.resolve(target);
+    const baseUrl = namespace.currentProject.getBaseUrl();
+    if (details.origin || details.baseUrl) assertSource({ origin: new URL(baseUrl).origin, ...details }, baseUrl);
+    const next = normalize({ ...details, baseUrl, origin: new URL(baseUrl).origin,
+      token: String(token || '').trim(), updatedAt: Date.now() });
     if (!hasChromeStorage()) return next;
-    const key = await getStorageKey(projectId);
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: next }, () => {
-        if (chrome.runtime?.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        resolve(next);
+    return env.exclusive(async () => {
+      const context = await env.capture({ scope, baseUrl, sessionId: details.adminSessionId ?? details.sessionId });
+      const account = await namespace.adminLoginHistory.sessionAccount(context);
+      const reset = env.resetSession(scope, account, baseUrl);
+      await chrome.storage.local.set({
+        ...reset,
+        [env.key(KEY_PREFIX, scope)]: next.token ? next : null,
       });
+      return { ...next, adminSessionId: reset[env.key('adminSession', scope)].id };
     });
   }
 
-  async function clearToken() {
-    if (!hasChromeStorage()) return;
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
-      chrome.storage.local.remove(key, () => resolve());
-    });
+  async function clearToken(target, sessionId) {
+    return saveToken('', target, { adminSessionId: sessionId });
   }
 
-  namespace.token = { EMPTY, getToken, hasToken, saveToken, clearToken };
+  namespace.token = { EMPTY, assertSource, getToken, hasToken, saveToken, clearToken };
 })();
 
 
 /* ===== src/common/custom-domain.js ===== */
-/* 内部开发工具箱 — 自定义域名（baseUrl）覆盖存储 */
-/* 允许在 popup 手动修改当前项目的后端域名，覆盖 PROJECTS 中的默认 baseUrl。
-   命名空间键 customBaseUrl:${projectId}，结构与 token 模块一致。 */
+/* 自定义后台地址按项目、环境保存。地址变化时同步撤下原地址的登录信息。 */
 (() => {
   'use strict';
-
-  const namespace = (globalThis.InternalDevToolkit = globalThis.InternalDevToolkit || {});
-
-  const KEY_PREFIX = 'customBaseUrl'; // { baseUrl: string, updatedAt: number }
-
+  const ns = globalThis.InternalDevToolkit;
   const EMPTY = Object.freeze({ baseUrl: '', updatedAt: 0 });
-
-  // 内存缓存：避免每次 getBaseUrl() 都异步读 storage（getBaseUrl 是同步 API）
   let cachedOverride = '';
 
-  function hasChromeStorage() {
-    return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
+  async function getDomain(scope = ns.adminEnvironment.current()) {
+    const key = ns.adminEnvironment.key('customBaseUrl', scope);
+    const data = await chrome.storage.local.get(key);
+    const value = data[key];
+    return value?.baseUrl ? { ...value, baseUrl: ns.adminEnvironment.validateAddress(value.baseUrl, scope) } : EMPTY;
   }
 
-  function normalize(value = {}) {
-    return {
-      baseUrl: typeof value.baseUrl === 'string' ? value.baseUrl : '',
-      updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
-    };
-  }
-
-  async function getStorageKey() {
-    const projectId = await namespace.currentProject.getCurrentProjectId();
-    return `${KEY_PREFIX}:${projectId}`;
-  }
-
-  async function getDomain() {
-    if (!hasChromeStorage()) return normalize();
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
-      chrome.storage.local.get(key, (items) => {
-        if (chrome.runtime?.lastError) {
-          resolve(normalize());
-          return;
-        }
-        resolve(normalize(items[key]));
-      });
+  function saveDomain(value, target, sessionId) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    const baseUrl = value ? env.validateAddress(value, scope) : '';
+    const expected = ns.currentProject.getBaseUrl();
+    return env.exclusive(async () => {
+      const context = await env.capture({ scope, sessionId, baseUrl: expected });
+      const next = { baseUrl, updatedAt: Date.now() };
+      const effective = baseUrl || env.defaultBaseUrl(scope);
+      const changes = { [env.key('customBaseUrl', scope)]: next };
+      if (effective !== context.baseUrl) {
+        Object.assign(changes, env.resetSession(scope, '', effective), {
+          [env.key('adminToken', scope)]: null,
+          [env.key('adminCredentials', scope)]: null,
+        });
+      }
+      await chrome.storage.local.set(changes);
+      setCachedOverride(baseUrl);
+      return next;
     });
   }
 
-  async function hasDomain() {
-    return getDomain().then((d) => Boolean(d.baseUrl));
-  }
-
-  async function saveDomain(baseUrl) {
-    const next = { baseUrl: String(baseUrl || '').trim(), updatedAt: Date.now() };
-    cachedOverride = next.baseUrl;
-    if (!hasChromeStorage()) return next;
-    const key = await getStorageKey();
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: next }, () => {
-        if (chrome.runtime?.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        resolve(next);
-      });
-    });
-  }
-
-  async function clearDomain() {
-    cachedOverride = '';
-    if (!hasChromeStorage()) return;
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
-      chrome.storage.local.remove(key, () => resolve());
-    });
-  }
-
-  // 从 storage 载入到内存缓存（loadCurrentProject 时调用）
-  async function loadCachedOverride() {
-    const state = await getDomain();
-    cachedOverride = state.baseUrl || '';
-    return cachedOverride;
-  }
-
-  // 同步读取缓存的覆盖值（供 getBaseUrl 同步路径使用）
-  function getCachedOverride() {
-    return cachedOverride;
-  }
-
-  // 直接设置内存缓存（跨上下文刷新时使用，无需落盘）
   function setCachedOverride(baseUrl) {
-    cachedOverride = typeof baseUrl === 'string' ? baseUrl : '';
+    cachedOverride = baseUrl || '';
   }
 
-  namespace.customDomain = {
-    EMPTY,
-    getDomain,
-    hasDomain,
-    saveDomain,
-    clearDomain,
-    loadCachedOverride,
-    getCachedOverride,
-    setCachedOverride,
+  function loadCachedOverride() {
+    return ns.adminEnvironment.exclusive(async () => {
+      const scope = ns.adminEnvironment.current();
+      const value = await getDomain(scope);
+      if (ns.adminEnvironment.isCurrent(scope)) setCachedOverride(value.baseUrl);
+      return cachedOverride;
+    });
+  }
+
+  ns.customDomain = {
+    EMPTY, getDomain, saveDomain, setCachedOverride, loadCachedOverride,
+    clearDomain: (scope, sessionId) => saveDomain('', scope, sessionId),
+    hasDomain: async () => Boolean((await getDomain()).baseUrl),
+    getCachedOverride: () => cachedOverride,
   };
 })();
 
@@ -1620,17 +2284,10 @@ if (typeof module !== 'undefined' && module.exports) {
   const ns = globalThis.InternalDevToolkit || (globalThis.InternalDevToolkit = {});
   const KEY_PREFIX = 'adminLoginHistory';
   const SESSION_KEY_PREFIX = 'adminSession';
-  let writeQueue = Promise.resolve();
-
-  function enqueue(run) {
-    const result = writeQueue.then(run);
-    writeQueue = result.catch(() => {});
-    return result;
-  }
 
   function normalizeBaseUrl(value) {
     const url = new URL(String(value || '').trim());
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
       throw new Error('API 地址须为 HTTP 或 HTTPS 地址，不能包含账号、查询参数或片段');
     }
     return url.href.replace(/\/+$/, '');
@@ -1653,85 +2310,67 @@ if (typeof module !== 'undefined' && module.exports) {
     }
   }
 
-  function read(key) {
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.get(key, (items) => {
-        if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve(items?.[key]);
-      });
-    });
-  }
-
-  function write(values) {
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set(values, () => {
-        if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve();
-      });
-    });
-  }
-
-  async function getRecords(projectId = ns.currentProject.getCachedProjectId()) {
-    const records = await read(`${KEY_PREFIX}:${projectId}`);
+  async function getRecords(target) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    const key = env.key(KEY_PREFIX, scope);
+    const records = (await chrome.storage.local.get(key))[key];
+    await env.assertCurrent(scope);
     return Array.isArray(records) ? records : [];
   }
 
   async function getRecord(id, projectId) {
     const record = (await getRecords(projectId)).find((item) => item.id === id);
     if (!record) throw new Error('登录历史记录不存在，请重新打开历史记录');
+    if (record.id !== identity(record.account, record.baseUrl) ||
+        (record.origin && normalizeBaseUrl(record.origin) !== new URL(record.baseUrl).origin)) {
+      throw new Error('历史登录来源与地址不一致，请重新登录');
+    }
+    ns.adminEnvironment.validateAddress(record.baseUrl, ns.adminEnvironment.resolve(projectId));
     return record;
   }
 
-  async function getSession(projectId = ns.currentProject.getCachedProjectId()) {
-    return await read(`${SESSION_KEY_PREFIX}:${projectId}`) || null;
+  async function getSession(target) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    return (await env.assertCurrent(scope)).session || null;
   }
 
-  async function getRecentOwner(projectId) {
-    const session = await getSession(projectId);
-    if (session?.account && session?.baseUrl) return session;
-    // 兼容尚未保存后台登录历史的旧版数据。
-    const credentials = await read(`adminCredentials:${projectId}`);
-    const domain = await read(`customBaseUrl:${projectId}`);
-    const baseUrl = domain?.baseUrl || ns.projects?.getById(projectId)?.baseUrl ||
-      (projectId === ns.currentProject.getCachedProjectId() ? ns.currentProject.getBaseUrl?.() : '');
-    return { ...session, account: credentials?.account || '', baseUrl };
+  async function sessionAccount({ scope, session, baseUrl }) {
+    if (session?.baseUrl) {
+      if (normalizeBaseUrl(session.baseUrl) !== baseUrl) throw new Error('后台登录来源已更改，请重新登录');
+      // 空账号表示手填凭证，和旧会话缺少账号字段分开处理。
+      if (session.account != null) return session.account;
+    }
+    return (await ns.credentials?.getCredentials(scope))?.account || '';
   }
 
-  function recentStorageKey(projectId, owner) {
-    const prefix = `quickLoginRecent:${projectId}`;
-    return owner?.account && owner?.baseUrl ? `${prefix}:${identity(owner.account, owner.baseUrl)}` : prefix;
+  async function getRecentContext(target) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    const context = await env.assertCurrent(scope);
+    const { sessionId, baseUrl } = context;
+    const account = await sessionAccount(context);
+    await env.assertCurrent(scope, sessionId);
+    const prefix = env.key('quickLoginRecent', scope);
+    return { key: `${prefix}:${identity(account, baseUrl)}`, sessionId };
   }
 
-  async function recentMigration(projectId, owner) {
-    const legacyKey = `quickLoginRecent:${projectId}`;
-    const key = recentStorageKey(projectId, owner);
-    if (key === legacyKey) return {};
-    const legacy = await read(legacyKey);
-    if (!Array.isArray(legacy)) return {};
-    const stored = await read(key);
-    // 迁移与账号切换一起写入；旧记录归到切换前的账号和地址。
-    return { [key]: [...(Array.isArray(stored) ? stored : []), ...legacy], [legacyKey]: null };
-  }
-
-  function getRecentContext(projectId = ns.currentProject.getCachedProjectId()) {
-    return enqueue(async () => {
-      const owner = await getRecentOwner(projectId);
-      const migration = await recentMigration(projectId, owner);
-      if (Object.keys(migration).length) await write(migration);
-      return { key: recentStorageKey(projectId, owner), sessionId: owner?.id || '' };
-    });
-  }
-
-  function activate(record, projectId = ns.currentProject.getCachedProjectId()) {
-    const run = async () => {
+  async function activate(record, target, sessionId) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    return env.exclusive(async () => {
       const account = String(record.account || '').trim();
       const password = String(record.password || '');
       const token = String(record.token || '').replace(/^Bearer\s+/i, '').trim();
-      const baseUrl = normalizeBaseUrl(record.baseUrl);
+      const baseUrl = env.validateAddress(record.baseUrl, scope);
       if (!account || !password || !token) throw new Error('登录记录缺少账号、密码或 Token，请重新登录');
+      if (record.origin && normalizeBaseUrl(record.origin) !== new URL(baseUrl).origin) {
+        throw new Error('登录来源与后台地址不一致');
+      }
       const now = Date.now();
       const tokenState = {
-        token,
+        token, baseUrl,
         updatedAt: record.updatedAt || now,
         origin: new URL(baseUrl).origin,
         siteToken: record.siteToken || `Bearer ${token}`,
@@ -1740,27 +2379,25 @@ if (typeof module !== 'undefined' && module.exports) {
       const saved = {
         ...tokenState, id: identity(account, baseUrl), account, password, baseUrl, lastUsedAt: now,
       };
-      const records = await getRecords(projectId);
+      const records = await getRecords(scope);
       const session = { id: crypto.randomUUID(), account, baseUrl };
-      const previousOwner = await getRecentOwner(projectId);
-      const migration = await recentMigration(projectId, previousOwner.account && previousOwner.baseUrl ? previousOwner : session);
+      await env.assertCurrent(scope, sessionId);
+      const override = env.defaultBaseUrl(scope) === baseUrl ? '' : baseUrl;
       // 一次写入完整账号信息，避免新域名与旧 Token 混用。
-      await write({
-        ...migration,
-        [`${KEY_PREFIX}:${projectId}`]: [saved, ...records.filter((item) => item.id !== saved.id)],
-        [`${SESSION_KEY_PREFIX}:${projectId}`]: session,
-        [`adminCredentials:${projectId}`]: { account, password },
-        [`adminToken:${projectId}`]: tokenState,
-        [`customBaseUrl:${projectId}`]: { baseUrl, updatedAt: now },
-        [`quickLoginQueryState:${projectId}`]: null,
+      await chrome.storage.local.set({
+        [env.key(KEY_PREFIX, scope)]: [saved, ...records.filter((item) => item.id !== saved.id)],
+        [env.key(SESSION_KEY_PREFIX, scope)]: session,
+        [env.key('adminCredentials', scope)]: { account, password, baseUrl },
+        [env.key('adminToken', scope)]: tokenState,
+        [env.key('customBaseUrl', scope)]: { baseUrl: override, updatedAt: now },
+        [env.key('quickLoginQueryState', scope)]: null,
       });
-      if (projectId === ns.currentProject.getCachedProjectId()) ns.customDomain?.setCachedOverride(baseUrl);
+      ns.customDomain?.setCachedOverride(override);
       return { tokenState, session };
-    };
-    return enqueue(run);
+    });
   }
 
-  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, getRecentContext, activate };
+  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.adminLoginHistory;
 })();
 
@@ -1806,9 +2443,23 @@ if (typeof module !== 'undefined' && module.exports) {
       account: String(value.account ?? ''),
       deptId: String(value.deptId ?? ''),
       deptName: String(value.deptName ?? ''),
-      tenantId: String(value.tenantId ?? ''),
+      tenantId: pickFirstString(value.tenantId, value.user?.tenantId),
       accessKey: String(value.accessKey ?? ''),
       roleName: String(value.roleName ?? '') || (Array.isArray(value.roleNameList) ? value.roleNameList.join('、') : ''),
+    };
+  }
+
+  // 只有按租户查询的用户列表允许用查询条件补足缺失编号。
+  function tenantUser(value, selected) {
+    const user = normalizeUser(value);
+    const selectedId = pickFirstString(selected?.tenantId);
+    const tenantId = user.tenantId || selectedId;
+    const owner = tenantId && tenantId === selectedId ? selected : {};
+    return {
+      ...user, tenantId,
+      tenantName: pickFirstString(owner.tenantName, value.tenantName),
+      domain: pickFirstString(owner.domain, value.domain, value.tenantDomain),
+      industry: owner.industry === '' ? value.industry ?? '' : owner.industry ?? value.industry ?? '',
     };
   }
 
@@ -1824,7 +2475,7 @@ if (typeof module !== 'undefined' && module.exports) {
       userId: pickFirstString(value.userId),
       username: pickFirstString(value.username, value.userName, value.name),
       account: pickFirstString(value.account, value.phone, value.mobile),
-      tenantId: pickFirstString(value.tenantId),
+      tenantId: pickFirstString(value.tenantId, value.user?.tenantId),
       tenantName: pickFirstString(value.tenantName),
       domain: pickFirstString(value.domain, value.tenantDomain),
       phone: resolveUserPhone(value),
@@ -1839,7 +2490,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function normalizeTenant(value = {}) {
     return {
-      tenantId: String(value.tenantId ?? value.id ?? ''),
+      tenantId: pickFirstString(value.tenantId, value.id),
       tenantName: String(value.tenantName ?? value.name ?? ''),
       domain: String(value.domain ?? ''),
       contactName: String(value.contactName ?? ''),
@@ -2023,7 +2674,7 @@ if (typeof module !== 'undefined' && module.exports) {
       id: pickFirstString(value.id, value.teacherId, value.userId, nestedUser?.userId, nestedUser?.id),
       tmbId: pickFirstString(value.tmbId),
       userId: pickFirstString(value.userId, nestedUser?.userId),
-      tenantId: pickFirstString(value.tenantId),
+      tenantId: pickFirstString(value.tenantId, value.user?.tenantId),
       name: pickFirstString(value.name, value.teacherName, value.realName, nestedUser?.name, nestedUser?.username, value.username, value.userName, value.nickName),
       account: pickFirstString(value.account, value.phone, value.mobile, value.userAccount, value.loginAccount, nestedUser?.phone, nestedUser?.mobile, nestedUser?.account),
       phone: resolveUserPhone(value),
@@ -2043,7 +2694,7 @@ if (typeof module !== 'undefined' && module.exports) {
           : (value.schoolDept && typeof value.schoolDept === 'object' ? value.schoolDept : null));
     return {
       id: pickFirstString(value.id, value.studentId, value.userId),
-      tenantId: pickFirstString(value.tenantId),
+      tenantId: pickFirstString(value.tenantId, value.user?.tenantId),
       tenantName: pickFirstString(value.tenantName, value.schoolName),
       name: pickFirstString(value.name, value.studentName, value.realName, value.username, value.userName),
       code: pickFirstString(value.code, value.studentCode, value.studentNo, value.account, value.userAccount),
@@ -2073,6 +2724,9 @@ if (typeof module !== 'undefined' && module.exports) {
     if (!raw) return { url: '', origin: '', token: '' };
     try {
       const parsed = new URL(raw);
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+        return { url: raw, origin: '', token: '' };
+      }
       let token = parsed.searchParams.get('token') || '';
       token = token.replace(/^Bearer\s+/i, '').trim();
       return { url: raw, origin: parsed.origin, token };
@@ -2388,13 +3042,13 @@ if (typeof module !== 'undefined' && module.exports) {
   // 返回全部候选，不替调用方擅自选择同名/同账号记录。
   function matchStudentCandidates(account, students = []) {
     const a = account && typeof account === 'object' ? account : {};
-    const accountTenant = normalizeClassText(a.tenantId);
+    const accountTenant = pickFirstString(a.tenantId);
     const username = normalizeClassText(a.username);
     const loginAccount = normalizeClassText(a.account);
     const source = Array.isArray(students) ? students : [];
     const tenantScoped = accountTenant
       ? source.filter((student) => {
-          const tenantId = normalizeClassText(student?.tenantId);
+          const tenantId = pickFirstString(student?.tenantId);
           return tenantId === accountTenant;
         })
       : source;
@@ -2477,12 +3131,14 @@ if (typeof module !== 'undefined' && module.exports) {
           if (!user || typeof user !== 'object') continue;
           const tmbId = pickFirstString(user.tmbId, user.id);
           const userId = pickFirstString(user.userId);
-          const key = tmbId || userId;
-          if (!key) continue;
+          const id = tmbId || userId;
+          if (!id) continue;
+          const tenantId = pickFirstString(user.tenantId, assignment.tenantId, row.tenantId);
+          const key = JSON.stringify([tenantId, id]);
           let teacher = teachers.get(key);
           if (!teacher) {
             teacher = {
-              id: key,
+              id, tenantId,
               tmbId,
               userId,
               name: pickFirstString(user.userName, user.name, user.teacherName, user.realName),
@@ -2608,6 +3264,7 @@ if (typeof module !== 'undefined' && module.exports) {
     resolveUserPhone,
     normalizeTenant,
     normalizeUser,
+    tenantUser,
     normalizeAccount,
     normalizeDept,
     flattenDeptOptions,
@@ -3519,6 +4176,357 @@ if (typeof module !== 'undefined' && module.exports) {
 })();
 
 
+/* ===== src/common/quick-login-state.js ===== */
+/* 内部开发工具箱 — 一键登录查询状态持久化 */
+(() => {
+  'use strict';
+
+  const namespace = (globalThis.InternalDevToolkit = globalThis.InternalDevToolkit || {});
+  const KEY_PREFIX = 'quickLoginQueryState';
+  const STORAGE_VERSION = 1;
+
+  function hasChromeStorage() {
+    return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
+  }
+
+  function isSensitiveKey(key) {
+    const normalized = String(key || '').toLowerCase();
+    return normalized === 'raw' || normalized.includes('token') || normalized.includes('password') ||
+      normalized.includes('authorization') || normalized.includes('cookie') ||
+      /url$|jwt|secret|accesskey|^pwd$/i.test(normalized);
+  }
+
+  function sanitizeValue(value, key = '', seen = new WeakSet()) {
+    if (isSensitiveKey(key)) return undefined;
+    if (value == null) return value;
+    if (typeof value === 'string' && /[?&#](?:token|access_token|authorization)=/i.test(value)) return undefined;
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+    if (typeof value !== 'object') return undefined;
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      const result = value.map((item) => sanitizeValue(item, '', seen)).filter((item) => item !== undefined);
+      seen.delete(value);
+      return result;
+    }
+    const result = {};
+    Object.entries(value).forEach(([childKey, childValue]) => {
+      const sanitized = sanitizeValue(childValue, childKey, seen);
+      if (sanitized !== undefined) result[childKey] = sanitized;
+    });
+    seen.delete(value);
+    return result;
+  }
+
+  const REVISION_KEY = 'pluginCacheRevision';
+  const LOCK_NAME = 'quickLoginQueryStorage';
+  let pending = Promise.resolve();
+
+  // 同一扩展的侧栏和服务工作线程共用锁，清理过程中禁止旧快照插队。
+  function exclusive(run) {
+    if (namespace.adminEnvironment?.exclusive) return namespace.adminEnvironment.exclusive(run);
+    if (globalThis.navigator?.locks) return navigator.locks.request(LOCK_NAME, run);
+    const result = pending.then(run);
+    pending = result.catch(() => {});
+    return result;
+  }
+
+  function storage(method, arg) {
+    return new Promise((resolve, reject) => {
+      const operation = chrome.storage.local[method](arg, (result) => {
+        if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
+        else resolve(result);
+      });
+      operation?.then(resolve, reject);
+    });
+  }
+
+  async function read(key) {
+    return (await storage('get', key))?.[key];
+  }
+
+  async function getCacheRevision() {
+    return hasChromeStorage() ? (await read(REVISION_KEY)) ?? '' : '';
+  }
+
+  function currentScope() {
+    return namespace.adminEnvironment?.current();
+  }
+
+  function sameScope(scope, current = currentScope()) {
+    return !scope && !current || Boolean(scope && current && scope.projectId === current.projectId &&
+      scope.storageId === current.storageId && scope.environment === current.environment && scope.revision === current.revision);
+  }
+
+  async function assertContext({ scope, adminSessionId, cacheRevision } = {}) {
+    if (scope && !sameScope(scope)) throw new Error('后台环境已切换，请重新查询');
+    if (scope && namespace.adminEnvironment?.assertCurrent) {
+      await namespace.adminEnvironment.assertCurrent(scope, adminSessionId);
+    } else if (adminSessionId !== undefined && namespace.adminLoginHistory) {
+      const session = await namespace.adminLoginHistory.getSession();
+      if ((session?.id || '') !== adminSessionId) throw new Error('后台账号已切换，请重新查询');
+    }
+    if (cacheRevision !== undefined && cacheRevision !== await getCacheRevision()) throw new Error('查询缓存已清除，请重新查询');
+    if (scope && !sameScope(scope)) throw new Error('后台环境已切换，请重新查询');
+  }
+
+  async function getStorageKey(scope = currentScope()) {
+    if (scope) return namespace.adminEnvironment.key(KEY_PREFIX, scope);
+    const projectId = namespace.currentProject.getCachedProjectId?.() || await namespace.currentProject.getCurrentProjectId();
+    return `${KEY_PREFIX}:${projectId}`;
+  }
+
+  // 旧记录只核对已有的归属字段，切换次数不参与归属判断。
+  function matchesScope(item, scope) {
+    return !scope || [item, item?.scope].every(part =>
+      (part?.environment == null || part.environment === scope.environment) &&
+      (part?.storageId == null || part.storageId === scope.storageId) &&
+      (part?.projectId == null || part.projectId === scope.projectId));
+  }
+
+  function snapshotIssue(stored, scope, session, revision, legacy = false) {
+    if (stored?.version !== STORAGE_VERSION || !stored.state ||
+        typeof stored.state !== 'object' || Array.isArray(stored.state)) return 'format';
+    if ((stored.cacheRevision ?? '') !== revision) return 'cleared';
+    const id = session?.id || '';
+    // 仅迁移时允许补写原来缺失的编号。普通读取和跨窗口合并要求编号完全一致。
+    if (!legacy && (stored.state.adminSessionId || '') !== id) return 'session';
+    for (const info of [stored, stored.state]) {
+      if (info.adminSessionId && info.adminSessionId !== id) return 'session';
+      if (info.adminAccount != null && info.adminAccount !== (session?.account ?? '')) return 'account';
+      if (!matchesScope(info, scope)) return 'scope';
+      for (const url of [info.adminBaseUrl, info.baseUrl]) {
+        if (!url || (legacy && !session?.baseUrl)) continue;
+        try {
+          const normalize = namespace.adminLoginHistory.normalizeBaseUrl;
+          if (normalize(url) !== normalize(session?.baseUrl)) return 'address';
+        } catch (_) { return 'address'; }
+      }
+    }
+  }
+
+  async function queryOwner(scope) {
+    const env = namespace.adminEnvironment;
+    if (!scope || !env?.assertCurrent) return namespace.adminLoginHistory?.getSession(scope);
+    const { session, baseUrl } = await env.assertCurrent(scope);
+    // 早期按环境保存的手填凭证可能只有自定义地址，还没有会话。
+    return { ...session, baseUrl };
+  }
+
+  async function load({ scope = currentScope(), cacheRevision, editTimes, baseVersions } = {}) {
+    if (!hasChromeStorage()) return null;
+    const stored = await read(await getStorageKey(scope));
+    if (stored?.version !== STORAGE_VERSION || !stored.state || typeof stored.state !== 'object') return null;
+    if (!sameScope(scope)) return null;
+    const session = await queryOwner(scope);
+    const revision = await getCacheRevision();
+    if (!sameScope(scope) || (cacheRevision !== undefined && cacheRevision !== revision) ||
+        snapshotIssue(stored, scope, session, revision)) return null;
+    await assertContext({ scope, adminSessionId: stored.state.adminSessionId || '', cacheRevision: revision });
+    if (editTimes) Object.assign(editTimes, stored.editTimes);
+    if (baseVersions) Object.assign(baseVersions, stored.versions);
+    return sanitizeValue(stored.state);
+  }
+
+  // 摘要目标来自最终接受的查询，列表和最近卡片仍各自保存。这里只取目标，
+  // 避免把渲染时补齐的默认端口当作用户编辑。
+  function summaryTargets(state) {
+    const targets = {};
+    for (const [role, item, scene] of [
+      ['teacher', state?.teacher?.selectedUser, 'teacherUserSummary'],
+      ['student', state?.student?.selectedAccount, 'studentAccountSummary'],
+    ]) {
+      const tenant = item?.tenantId;
+      const id = item?.loginId || item?.id;
+      if (!tenant || !id || !['online', 'local', 'dev'].includes(item.env)) continue;
+      if (![tenant, id].every(value => ['string', 'number'].includes(typeof value) && !/[?&#]|:\/\//.test(value))) continue;
+      const key = JSON.stringify([String(tenant), String(id), role, scene, '']);
+      targets[key] = { env: item.env === 'online' ? 'online' : 'local' };
+    }
+    return targets;
+  }
+
+  // 输入事件直接排入环境锁。查询、卡片和站点一次提交，切换环境时无需等待另一个窗口的定时器。
+  function save(snapshot, options = {}) {
+    const { scope = currentScope(), cacheRevision, preferences, siteEdit, changedFields, editTimes } = options;
+    const { writerId, writeNumber, baseVersions } = options;
+    const state = sanitizeValue(snapshot);
+    if (!hasChromeStorage()) return Promise.resolve(state);
+    return exclusive(async () => {
+      if (!sameScope(scope)) return null;
+      const sessionId = state?.adminSessionId ?? options.adminSessionId ?? '';
+      const session = await queryOwner(scope);
+      const revision = await getCacheRevision();
+      if (sessionId !== (session?.id || '') || (cacheRevision ?? revision) !== revision || !sameScope(scope)) return null;
+      const writes = {};
+      if (state) {
+        const key = await getStorageKey(scope);
+        const previous = changedFields && await read(key);
+        const stored = { version: STORAGE_VERSION, separatePorts: true, updatedAt: Date.now(), cacheRevision: revision, state };
+        if (changedFields) {
+          stored.editTimes = { ...editTimes };
+          stored.versions = {};
+          if (writerId) {
+            for (const field of changedFields) stored.versions[field] = { writerId, writeNumber };
+          }
+        }
+        // 两个查询方向独立合并。旧窗口的渲染、延迟响应和关闭通知均保留其他窗口更新过的方向。
+        if (previous && !snapshotIssue(previous, scope, session, revision)) {
+          for (const field of Object.keys(state)) {
+            const latest = previous.editTimes?.[field] || 0;
+            const edit = editTimes?.[field] || 0;
+            // 两个窗口恢复同一份输入时，编辑时间相同。只接受基于当前版本的结果，
+            // 或同一窗口顺序提交的下一次结果，防止迟到的关闭消息把列表还原为空。
+            const version = previous.versions?.[field];
+            const base = baseVersions?.[field];
+            const stale = version && (version.writerId === writerId
+              ? version.writeNumber >= writeNumber
+              : version.writerId !== base?.writerId || version.writeNumber !== base?.writeNumber);
+            if (!changedFields.includes(field) || latest > edit || (latest === edit && stale)) {
+              if (version) stored.versions[field] = version;
+              else delete stored.versions[field];
+              if (field in previous.state) state[field] = sanitizeValue(previous.state[field]);
+              if (latest) stored.editTimes[field] = latest;
+            }
+          }
+        }
+        writes[key] = stored;
+      }
+      const targets = summaryTargets(state);
+      if (Object.keys(targets).length || (preferences && Object.keys(preferences).length)) {
+        const key = await preferenceKey({ ...options, scope, adminSessionId: sessionId });
+        const previous = await read(key) || {};
+        const next = { ...previous, ...preferences };
+        for (const [id, value] of Object.entries(targets)) {
+          if (next[id]?.env !== value.env) next[id] = value;
+        }
+        if (Object.keys(next).some(id => next[id] !== previous[id])) writes[key] = next;
+      }
+      if (siteEdit) await stageRelationSite(writes, scope, siteEdit);
+      await assertContext({ scope, adminSessionId: sessionId, cacheRevision: revision });
+      await storage('set', writes);
+      return state || true;
+    });
+  }
+
+  async function clear(scope = currentScope(), adminSessionId, tokenChange) {
+    if (!hasChromeStorage()) return;
+    const key = await getStorageKey(scope);
+    return exclusive(async () => {
+      await assertContext({ scope, adminSessionId });
+      if (scope && tokenChange) {
+        const current = await read(namespace.adminEnvironment.key('adminToken', scope));
+        if (current?.token !== tokenChange.newValue?.token) return;
+      }
+      await storage('remove', key);
+    });
+  }
+
+  // 偏好沿用最近使用的账号、地址和环境归属，独立于可清除的查询快照。
+  async function preferenceKey(context) {
+    const recent = await namespace.adminLoginHistory?.getRecentContext?.(context.scope);
+    if (recent && recent.sessionId !== context.adminSessionId) throw new Error('后台账号已切换，请重新查询');
+    return 'quickLoginPreferences:' + (recent?.key || await getStorageKey(context.scope));
+  }
+
+  function validPort(...values) {
+    for (const value of values) {
+      if (typeof value !== 'number' && typeof value !== 'string') continue;
+      const port = String(value).trim();
+      if (/^\d+$/.test(port) && Number(port) >= 1 && Number(port) <= 65535) return String(Number(port));
+    }
+    return '';
+  }
+
+  async function loadPreferences(context) {
+    if (!hasChromeStorage()) return {};
+    const key = await preferenceKey(context);
+    const [prefs, recent] = await Promise.all([read(key), read(key.slice('quickLoginPreferences:'.length))]);
+    await assertContext(context);
+    const result = {};
+    for (const [id, value] of Object.entries(prefs || {})) {
+      const port = validPort(value, value?.localPort, value?.devPort);
+      if (['online', 'local', 'dev'].includes(value?.env)) {
+        result[id] = { env: value.env, localPort: port };
+      } else if (port) result[id] = port;
+    }
+    // 用户编辑的端口优先。旧版先找最近一次有效本地登录，再找网站记录携带的端口。
+    if (Array.isArray(recent)) {
+      const local = item => ['dev', 'local'].includes(item?.env);
+      recent.sort((a, b) => local(b) - local(a) || (b?.at || 0) - (a?.at || 0));
+      for (const item of recent) {
+        const port = validPort(item?.localPort, item?.devPort);
+        if (!item?.id || !item.tenantId || !port) continue;
+        const identity = [String(item.tenantId), String(item.id), item.role === 'student' ? 'student' : 'teacher'];
+        result[JSON.stringify(identity)] ??= port;
+      }
+    }
+    return result;
+  }
+
+  async function savePreferences(context, changes) {
+    if (!hasChromeStorage()) return;
+    const key = await preferenceKey(context);
+    return exclusive(async () => {
+      const stored = await read(key);
+      await assertContext({ scope: context.scope, adminSessionId: context.adminSessionId });
+      await storage('set', { [key]: { ...stored, ...changes } });
+    });
+  }
+
+  function relationSiteKey(scope) {
+    return namespace.adminEnvironment.key('relations:appLoginSite', scope);
+  }
+
+  async function loadRelationSite(scope) {
+    return await read(relationSiteKey(scope)) || {};
+  }
+
+  // 地址与验证过的登录信息分开存放。失焦、离开页面和清理时的补写沿用输入时刻。
+  async function stageRelationSite(writes, scope, edit) {
+    if (typeof edit === 'string') edit = { url: edit, confirmed: true, at: Date.now() };
+    const saved = await loadRelationSite(scope);
+    if (saved.at > edit.at || (saved.at === edit.at && !saved.draft)) return;
+    writes[relationSiteKey(scope)] = {
+      at: edit.at,
+      siteUrl: edit.confirmed && edit.url ? edit.url : saved.siteUrl || '',
+      draft: edit.confirmed ? '' : edit.url,
+    };
+  }
+
+  function saveRelationSite(context, edit) {
+    return exclusive(async () => {
+      const writes = {};
+      await stageRelationSite(writes, context.scope, edit);
+      await assertContext({ scope: context.scope, adminSessionId: context.adminSessionId });
+      if (Object.keys(writes).length) await storage('set', writes);
+    });
+  }
+
+  // 全局清理的调用者可传入统一版本号，所有旧项目和未归类查询都使用相同的键前缀。
+  function clearAllQueryCaches(revision = globalThis.crypto.randomUUID()) {
+    return exclusive(async () => {
+      const all = await storage('get', null);
+      const writes = { [REVISION_KEY]: revision };
+      namespace.currentProject?.stageSnapshotPreferences?.(all, writes);
+      await storage('set', writes);
+      const keys = Object.keys(all).filter((key) => key === KEY_PREFIX || key.startsWith(KEY_PREFIX + ':'));
+      if (keys.length) await storage('remove', keys);
+      return revision;
+    });
+  }
+
+  namespace.quickLoginStateStorage = {
+    KEY_PREFIX, STORAGE_VERSION, REVISION_KEY, sanitizeValue, getStorageKey, getCacheRevision,
+    sameScope, matchesScope, snapshotIssue, assertContext, summaryTargets, load, save, clear, clearAllQueryCaches, validPort, preferenceKey, loadPreferences, savePreferences, saveRelationSite, loadRelationSite,
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = namespace.quickLoginStateStorage;
+  }
+})();
+
+
 /* ===== src/background/cookies.js ===== */
 /* 内部开发工具箱 — Background Cookie 读取 */
 (() => {
@@ -3539,6 +4547,8 @@ if (typeof module !== 'undefined' && module.exports) {
   async function getWafCookiesForUrl(targetUrl, cookieKeys = commonNs.currentProject.getCookieKeys()) {
     if (!hasCookiesApi()) return '';
     if (!targetUrl) return '';
+    const url = new URL(targetUrl);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请求地址无效');
     const pairs = [];
     for (const name of cookieKeys) {
       try {
@@ -3574,7 +4584,7 @@ if (typeof module !== 'undefined' && module.exports) {
     }
   }
 
-  async function injectActiveTab({ token, siteToken, userInfo, origin }) {
+  async function injectActiveTab({ token, siteToken, userInfo, origin }, context) {
     const cleanToken = String(token || '').replace(/^Bearer\s+/i, '').trim();
     if (!cleanToken) throw new Error('尚未获取后台 Token，请先登录或填写 Token');
     const loginOrigin = httpOrigin(origin);
@@ -3583,7 +4593,7 @@ if (typeof module !== 'undefined' && module.exports) {
       throw new Error('当前环境不支持向网站注入 Token');
     }
 
-    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const tabs = await chrome.tabs.query(context.windowId == null ? { active: true, lastFocusedWindow: true } : { active: true, windowId: context.windowId });
     const tab = tabs.find((item) => item.id && item.active);
     if (!tab) return { injected: false, reason: 'no-active-tab' };
     const targetOrigin = httpOrigin(tab.pendingUrl || tab.url);
@@ -3598,7 +4608,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const sessionToken = storedSiteToken.replace(/^Bearer\s+/i, '').trim() === cleanToken
       ? storedSiteToken
       : `Bearer ${cleanToken}`;
-    const results = await chrome.scripting.executeScript({
+    const execute = () => chrome.scripting.executeScript({
       target: { tabId: tab.id, frameIds: [0] },
       world: 'MAIN',
       func: (expectedOrigin, sessionToken, cleanToken, userInfo) => {
@@ -3626,6 +4636,11 @@ if (typeof module !== 'undefined' && module.exports) {
       },
       args: [targetOrigin, sessionToken, cleanToken, userInfo || null],
     });
+    const env = commonNs.adminEnvironment;
+    const results = await env.exclusive(async () => {
+      await env.capture(context);
+      return execute();
+    });
     const result = results?.find((item) => item.frameId === 0)?.result;
     if (!result) throw new Error('网站未完成 Token 注入，请重试');
     if (result.reason === 'missing-user-info') {
@@ -3634,21 +4649,23 @@ if (typeof module !== 'undefined' && module.exports) {
     return { ...result, tabId: tab.id };
   }
 
-  async function autoInject(state) {
+  async function autoInject(state, context) {
     try {
-      return await injectActiveTab(state);
+      const active = await commonNs.adminEnvironment.capture(context);
+      commonNs.token.assertSource(state, active.baseUrl);
+      return await injectActiveTab(state, { ...active, windowId: context?.windowId });
     } catch (error) {
       // 登录和保存已完成，页面注入失败不应要求用户重新验证登录。
       return { injected: false, error: error.message || '自动注入失败' };
     }
   }
 
-  async function injectStoredToken({ projectId, baseUrl } = {}) {
-    const state = await commonNs.token.getToken(projectId);
-    const result = await injectActiveTab({
-      ...state,
-      origin: state.origin || baseUrl || commonNs.currentProject.getBaseUrl(),
-    });
+  async function injectStoredToken(options = {}) {
+    const active = await commonNs.adminEnvironment.capture(options);
+    const state = await commonNs.token.getToken(active.scope);
+    if (!state.token) throw new Error('尚未获取后台 Token，请先登录或填写 Token');
+    commonNs.token.assertSource(state, active.baseUrl);
+    const result = await injectActiveTab(state, { ...active, windowId: options.windowId });
     if (!result.injected) {
       const errors = {
         'no-active-tab': '未找到当前激活的网站',
@@ -3697,21 +4714,41 @@ if (typeof module !== 'undefined' && module.exports) {
     };
   }
 
-  async function postJson(path, body, context = getLoginContext()) {
+  // 历史记录允许切换到它原来的地址。普通登录始终使用当前生效的地址。
+  async function startContext(options, historyId) {
+    const env = commonNs.adminEnvironment;
+    const active = await env.capture(options);
+    const { scope, sessionId } = active;
+    const { projectId } = scope;
+    const record = historyId ? await commonNs.adminLoginHistory.getRecord(historyId, scope) : null;
+    const baseUrl = record?.baseUrl || active.baseUrl;
+    const context = getLoginContext({ projectId, baseUrl });
+    return { ...context, windowId: options.windowId, scope, sessionId, activeUrl: active.baseUrl, historyId, record };
+  }
+
+  function check(context) {
+    return commonNs.adminEnvironment.capture({
+      scope: context.scope, sessionId: context.sessionId, baseUrl: context.activeUrl,
+    });
+  }
+
+  async function postJson(path, body, context) {
+    context ||= await startContext({});
     const { baseUrl, authPath, cookieKeys } = context;
     const url = `${baseUrl}${authPath}${path}`;
     const cookieHeader = await ns.cookies.getWafCookiesForUrl(baseUrl, cookieKeys);
     const headers = {
       Accept: 'application/json, text/plain, */*',
       'Content-Type': 'application/json',
-      Origin: baseUrl,
+      Origin: new URL(baseUrl).origin,
       Referer: `${baseUrl}/login`,
     };
     if (cookieHeader) headers.Cookie = cookieHeader;
 
+    await check(context);
     const res = await fetch(url, {
       method: 'POST',
-      credentials: 'include',
+      credentials: 'include', redirect: 'error',
       headers,
       body: JSON.stringify(body),
     });
@@ -3725,6 +4762,7 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     const text = await res.text();
+    await check(context);
     try {
       return text ? JSON.parse(text) : {};
     } catch (_) {
@@ -3821,10 +4859,6 @@ if (typeof module !== 'undefined' && module.exports) {
     return String(response.msg || response.message || response.error || response.errorMessage || '');
   }
 
-  // 通过公共 token 模块写入命名空间键 adminToken:${projectId}，
-  // 与 popup/content/tenant-api 的读写键保持一致。
-  // 注意：旧实现直接写非命名空间键 adminToken，会导致非默认项目的 token 丢失、
-  // 且 popup 在 SW 重启迁移前看不到新 token。
   async function saveToken(token, projectId, details) {
     return commonNs.token.saveToken(token, projectId, details);
   }
@@ -3838,17 +4872,24 @@ if (typeof module !== 'undefined' && module.exports) {
     const { tokenState, session } = await commonNs.adminLoginHistory.activate({
       account: context.account, password: context.password, baseUrl: context.baseUrl,
       token, siteToken, userInfo, updatedAt: Date.now(),
-    }, context.projectId);
-    const injection = await ns.adminTokenInjection.autoInject(tokenState);
+    }, context.scope, context.sessionId);
+    const active = { windowId: context.windowId, scope: context.scope, sessionId: session.id, baseUrl: context.baseUrl };
+    const injection = await ns.adminTokenInjection.autoInject(tokenState, active);
+    await commonNs.adminEnvironment.capture(active);
     return { token, injection, session };
   }
 
-  async function doLogin({ account, password, projectId, baseUrl } = {}) {
+  async function doLogin(options = {}) {
+    return beginLogin(options, await startContext(options));
+  }
+
+  async function beginLogin({ account, password }, initial) {
     if (!account || !password) {
       throw new Error('请输入账号和密码');
     }
 
-    const context = { ...getLoginContext({ projectId, baseUrl }), account: String(account).trim(), password: String(password) };
+    const context = { ...initial, account: String(account).trim(), password: String(password) };
+    delete context.record;
     const captcha = await getCaptcha(context);
     assertResponseSuccess(captcha, '获取验证码失败');
     if (!extractTicket(captcha)) throw new Error('getCaptcha 未返回 ticket');
@@ -3875,28 +4916,44 @@ if (typeof module !== 'undefined' && module.exports) {
     return completeLogin(token, loginRes, context);
   }
 
-  async function verifyLogin({ verification, code } = {}) {
+  async function verifyLogin(options = {}) {
+    const { verification, code } = options;
     const inputCode = String(code || '').trim();
     if (!inputCode) throw new Error('请输入验证码');
     if (!verification?.account || !verification.password || !verification.passwordHash || !verification.projectId ||
         !verification.baseUrl || !verification.authPath || !Array.isArray(verification.cookieKeys)) {
       throw new Error('登录信息已失效，请重新登录');
     }
-    const validRes = await valid(verification.account, verification.passwordHash, inputCode, verification);
+    if (!verification.scope || typeof verification.sessionId !== 'string') throw new Error('登录信息已失效，请重新登录');
+    const active = await commonNs.adminEnvironment.capture(options);
+    const initial = await startContext({ scope: verification.scope, projectId: verification.projectId,
+      sessionId: verification.sessionId, baseUrl: verification.activeUrl }, verification.historyId);
+    if (initial.sessionId !== active.sessionId || initial.baseUrl !== verification.baseUrl ||
+        (initial.record && (initial.record.account !== verification.account || initial.record.password !== verification.password)) ||
+        verification.passwordHash !== await encryptPassword(verification.password)) {
+      throw new Error('登录信息已更改，请重新登录');
+    }
+    const context = { ...initial, windowId: options.windowId, account: verification.account, password: verification.password };
+    const validRes = await valid(context.account, verification.passwordHash, inputCode, context);
     assertResponseSuccess(validRes, '验证码验证失败');
     const token = extractToken(validRes);
     if (!token) throw new Error(extractErrorMessage(validRes) || '验证接口未返回 Token');
-    return completeLogin(token, validRes, verification);
+    return completeLogin(token, validRes, context);
   }
 
   async function isHistoryTokenValid(record, context) {
+    if (record.origin && commonNs.adminLoginHistory.normalizeBaseUrl(record.origin) !== new URL(context.baseUrl).origin) {
+      throw new Error('历史登录来源与地址不一致，请重新登录');
+    }
+    await check(context);
     const expiresAt = commonNs.adminLoginHistory.tokenExpiresAt(record.token);
     if (expiresAt != null) return expiresAt > Date.now();
     const paths = commonNs.projects?.getById(context.projectId)?.tenantApiPaths || commonNs.currentProject.getTenantApiPaths();
     if (!paths.tenantPage) throw new Error('当前项目未配置 Token 验证接口');
     const cookieHeader = await ns.cookies.getWafCookiesForUrl(context.baseUrl, context.cookieKeys);
+    await check(context);
     const response = await fetch(`${context.baseUrl}${paths.tenantPage}`, {
-      method: 'POST', credentials: 'include',
+      method: 'POST', credentials: 'include', redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${record.token.replace(/^Bearer\s+/i, '').trim()}`,
@@ -3904,6 +4961,7 @@ if (typeof module !== 'undefined' && module.exports) {
       },
       body: JSON.stringify({ current: 1, size: 1 }),
     });
+    await check(context);
     if (response.status === 401) return false;
     if (!response.ok) throw new Error(`无法验证 Token：HTTP ${response.status}，请稍后重试`);
     let data;
@@ -3915,13 +4973,13 @@ if (typeof module !== 'undefined' && module.exports) {
     return true;
   }
 
-  async function applyHistory({ id, projectId = commonNs.currentProject.getCachedProjectId() } = {}) {
-    const record = await commonNs.adminLoginHistory.getRecord(id, projectId);
-    const context = getLoginContext({ projectId, baseUrl: record.baseUrl });
-    if (!(await isHistoryTokenValid(record, context))) {
-      return doLogin({ account: record.account, password: record.password, projectId, baseUrl: record.baseUrl });
-    }
-    const { tokenState, session } = await commonNs.adminLoginHistory.activate(record, projectId);
+  async function applyHistory(options = {}) {
+    if (!options.id) throw new Error('请选择登录历史');
+    const context = await startContext(options, options.id);
+    const { record, scope, sessionId } = context;
+    if (!(await isHistoryTokenValid(record, context))) return beginLogin(record, context);
+    const { tokenState, session } = await commonNs.adminLoginHistory.activate(record, scope, sessionId);
+    await commonNs.adminEnvironment.assertCurrent(scope, session.id);
     return { token: tokenState.token, session, reused: true };
   }
 
@@ -3937,11 +4995,16 @@ if (typeof module !== 'undefined' && module.exports) {
   const ns = (globalThis.InternalDevToolkitBg = globalThis.InternalDevToolkitBg || {});
   const commonNs = globalThis.InternalDevToolkit;
 
-  async function getToken() {
-    const tokenData = await commonNs.token.getToken();
-    let token = tokenData.token || '';
-    token = token.replace(/^Bearer\s+/i, '').trim();
-    return token;
+  async function requestContext(options) {
+    const context = await commonNs.adminEnvironment?.capture(options);
+    return { ...context, cacheRevision: options?.cacheRevision };
+  }
+
+  async function check(context) {
+    if (commonNs.adminEnvironment) {
+      await commonNs.quickLoginStateStorage?.assertContext({ ...context, adminSessionId: context.sessionId });
+      await commonNs.adminEnvironment.capture(context);
+    }
   }
 
   function redact(value) {
@@ -3961,19 +5024,18 @@ if (typeof module !== 'undefined' && module.exports) {
       code === 0 || (Number.isFinite(code) && code >= 200 && code < 400);
   }
 
-  async function fetchAdminJson(path, body, { referer } = {}) {
-    const sessionId = (await commonNs.adminLoginHistory?.getSession())?.id || '';
-    const baseUrl = commonNs.currentProject.getBaseUrl();
-    const token = await getToken();
-    if (!token) throw new Error('未获取 admin token，请先登录');
-
-    const finalReferer = referer || `${baseUrl}/tenant`;
+  async function fetchAdminJson(path, body, options, referer) {
+    const context = await requestContext(options);
+    const baseUrl = context.baseUrl || commonNs.currentProject.getBaseUrl();
+    const state = await commonNs.token.getToken(context.scope);
+    const token = (state.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!token) throw new Error('未获取后台 Token，请先登录');
+    commonNs.token.assertSource(state, baseUrl);
+    const finalReferer = baseUrl + referer;
     const cookieHeader = ns.cookies.getWafCookiesForUrl
       ? await ns.cookies.getWafCookiesForUrl(baseUrl)
       : await ns.cookies.getWafCookies();
-    if (sessionId !== ((await commonNs.adminLoginHistory?.getSession())?.id || '')) {
-      throw new Error('后台账号已切换，请重新查询');
-    }
+    await check(context);
     if (!cookieHeader) {
       console.warn(`[内部开发工具箱] 未读取到 WAF Cookie，请先在浏览器中打开 ${baseUrl} 完成一次登录`);
     }
@@ -3982,7 +5044,7 @@ if (typeof module !== 'undefined' && module.exports) {
       Accept: 'application/json, text/plain, */*',
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
-      Origin: baseUrl,
+      Origin: new URL(baseUrl).origin,
       Referer: finalReferer,
     };
     if (cookieHeader) {
@@ -3994,7 +5056,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const url = `${baseUrl}${path}`;
     const res = await fetch(url, {
       method: 'POST',
-      credentials: 'include',
+      credentials: 'include', redirect: 'error',
       headers,
       body: JSON.stringify(body),
     });
@@ -4006,6 +5068,7 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     const text = await res.text();
+    await check(context);
     let json;
     try { json = text ? JSON.parse(text) : {}; }
     catch (_) {
@@ -4025,40 +5088,33 @@ if (typeof module !== 'undefined' && module.exports) {
 
   async function fetchTenantPage(opts) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const body = (ns.tenant || globalThis.InternalDevToolkit?.tenant)?.buildTenantPageBody(opts) || opts;
-    return fetchAdminJson(paths.tenantPage, body, { referer: `${baseUrl}/tenant?rBK=52` });
+    return fetchAdminJson(paths.tenantPage, body, opts, `/tenant?rBK=52`);
   }
 
   async function fetchDeptList(opts) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const body = (ns.tenant || globalThis.InternalDevToolkit?.tenant)?.buildDeptListBody(opts) || opts;
-    return fetchAdminJson(paths.deptList, body, { referer: `${baseUrl}/tenant/user?tenantId=${opts.tenantId}&industry=${opts.industry || 1}` });
+    return fetchAdminJson(paths.deptList, body, opts, `/tenant/user?tenantId=${opts.tenantId}&industry=${opts.industry || 1}`);
   }
 
   async function fetchUserPage(opts) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const body = (ns.tenant || globalThis.InternalDevToolkit?.tenant)?.buildUserPageBody(opts) || opts;
-    return fetchAdminJson(paths.userPage, body, { referer: `${baseUrl}/tenant/user?tenantId=${opts.tenantId}&industry=${opts.industry || 1}` });
+    return fetchAdminJson(paths.userPage, body, opts, `/tenant/user?tenantId=${opts.tenantId}&industry=${opts.industry || 1}`);
   }
 
   async function fetchAccountPage(opts = {}) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildAccountPageBody(opts) || opts;
-    return fetchAdminJson(paths.accountPage || paths.accountUserPage || '/huayun-ai/admin/tenant/user/account/page', body, {
-      referer: `${baseUrl}/account?rBK=12`,
-    });
+    return fetchAdminJson(paths.accountPage || paths.accountUserPage || '/huayun-ai/admin/tenant/user/account/page', body, opts, '/account?rBK=12');
   }
 
   async function quickLogin(opts) {
     const paths = commonNs.currentProject.getTenantApiPaths();
-    const baseUrl = commonNs.currentProject.getBaseUrl();
     const body = (ns.tenant || globalThis.InternalDevToolkit?.tenant)?.buildQuickLoginBody({ id: opts.id }) || { id: opts.id };
-    const res = await fetchAdminJson(paths.virtualLogin, body, { referer: `${baseUrl}/tenant/user?tenantId=${opts.tenantId || ''}&industry=${opts.industry || 1}` });
+    const res = await fetchAdminJson(paths.virtualLogin, body, opts, `/tenant/user?tenantId=${opts.tenantId || ''}&industry=${opts.industry || 1}`);
     console.log('[内部开发工具箱] virtualLogin 完成:', Boolean(res?.data));
     return res;
   }
@@ -4067,7 +5123,8 @@ if (typeof module !== 'undefined' && module.exports) {
   // 这些接口走用户态域名（如 https://uuu.huayungpt.com），而非 admin 域名。
   // Client API 只接受 virtualLogin 返回的 AI 平台 token，绝不回落后台 token。
 
-  async function fetchClientJson(origin, path, body, { referer, aiToken } = {}) {
+  async function fetchClientJson(origin, path, body, { referer, aiToken, contextOptions } = {}) {
+    const context = await requestContext(contextOptions);
     const token = aiToken ? String(aiToken).replace(/^Bearer\s+/i, '').trim() : '';
     if (!token) throw new Error('未获取 AI 平台 token，请先选中账号');
     const cleanOrigin = String(origin || '').replace(/\/+$/, '');
@@ -4076,6 +5133,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const cookieHeader = ns.cookies.getWafCookiesForUrl
       ? await ns.cookies.getWafCookiesForUrl(cleanOrigin)
       : await ns.cookies.getWafCookies();
+    await check(context);
     const finalReferer = referer || `${cleanOrigin}/`;
 
     const headers = {
@@ -4094,7 +5152,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const url = `${cleanOrigin}${path}`;
     const res = await fetch(url, {
       method: 'POST',
-      credentials: 'include',
+      credentials: 'include', redirect: 'error',
       headers,
       body: JSON.stringify(body),
     });
@@ -4106,6 +5164,7 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     const text = await res.text();
+    await check(context);
     let json;
     try { json = text ? JSON.parse(text) : {}; }
     catch (_) {
@@ -4122,67 +5181,74 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   // 外部应用列表：与 AI 平台侧边栏的 getOtherAppList 保持一致。
-  async function fetchOtherAppList({ origin, aiToken }) {
-    return fetchClientJson(origin, '/huayun-ai/client/other/app/list', {}, { aiToken });
+  async function fetchOtherAppList(contextOptions) {
+    const { origin, aiToken } = contextOptions;
+    return fetchClientJson(origin, '/huayun-ai/client/other/app/list', {}, { aiToken, contextOptions });
   }
 
   // 教师列表：/client/teacher/page
-  async function fetchTeacherPage({ origin, aiToken, current = 1, size = 10, name = '', account = '', phone = '' }) {
+  async function fetchTeacherPage(contextOptions) {
+    const { origin, aiToken, current = 1, size = 10, name = '', account = '', phone = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildTeacherPageBody({ current, size, name, account, phone }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/teacher/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 学生列表：/client/student/page
-  async function fetchStudentPage({ origin, aiToken, current = 1, size = 10, name = '', code = '', account = '', className = '', clazzId = '', clazzIds = [] }) {
+  async function fetchStudentPage(contextOptions) {
+    const { origin, aiToken, current = 1, size = 10, name = '', code = '', account = '', className = '', clazzId = '', clazzIds = [] } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildStudentPageBody({ current, size, name, code, account, className, clazzId, clazzIds }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/student/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/student`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 学期列表：/client/semester/page
-  async function fetchSemesterPage({ origin, aiToken, current = 1, size = 999 }) {
+  async function fetchSemesterPage(contextOptions) {
+    const { origin, aiToken, current = 1, size = 999 } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildSemesterPageBody({ current, size }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/semester/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/administration`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 教师详情：/client/teacher/detail
-  async function fetchTeacherDetail({ origin, aiToken, id }) {
+  async function fetchTeacherDetail(contextOptions) {
+    const { origin, aiToken, id } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildTeacherDetailBody({ id }) || { id: String(id) };
     return fetchClientJson(origin, '/huayun-ai/client/teacher/detail', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 年级/学段/班级树：/client/schoolDept/tree（semesterId 为空时不传）
-  async function fetchSchoolDeptTree({ origin, aiToken, semesterId = '' }) {
+  async function fetchSchoolDeptTree(contextOptions) {
+    const { origin, aiToken, semesterId = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildSchoolDeptTreeBody({ semesterId }) || {};
     return fetchClientJson(origin, '/huayun-ai/client/schoolDept/tree', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
   // 班级对应教师：/client/schoolManageTeacher/listByClazz
-  async function fetchClassTeachers({ origin, aiToken, semesterId = '' }) {
+  async function fetchClassTeachers(contextOptions) {
+    const { origin, aiToken, semesterId = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildClazzTeacherListBody({ semesterId }) || {};
     return fetchClientJson(origin, '/huayun-ai/client/schoolManageTeacher/listByClazz', body, {
       referer: `${origin}/v2/tenant/teamManagement/administration`,
-      aiToken,
+      aiToken, contextOptions,
     });
   }
 
@@ -4226,12 +5292,16 @@ if (typeof module !== 'undefined' && module.exports) {
     return normalizeEnv(env) === 'local' ? normalizeLocalPort(localPort) : validLocalPort(localPort);
   }
 
-  function recentIdentityKey(record = {}) {
+  function userKey(record = {}) {
     return [
       String(record.tenantId || ''),
       String(record.id || ''),
       record.role === 'student' ? 'student' : 'teacher',
-    ].join('|');
+    ].map(encodeURIComponent).join('|');
+  }
+
+  function recentIdentityKey(record = {}) {
+    return userKey(record) + '|' + normalizeEnv(record.env);
   }
 
   function sameRecentIdentity(left = {}, right = {}) {
@@ -4241,31 +5311,35 @@ if (typeof module !== 'undefined' && module.exports) {
   // 最近记录只保存可重新定位用户所需的元数据；兼容清理旧版本可能落盘的 token/url。
   function normalizeRecentRecord(record = {}, fallbackLocalPort = '8088') {
     const metadata = {};
-    Object.entries(record || {}).forEach(([key, value]) => {
-      // 兼容清理旧版本可能保存的各种凭据、URL、响应或会话字段，避免只依赖固定字段名。
-      if (/(token|authorization|jwt|password|secret|url|origin|session)/i.test(key)) return;
-      metadata[key] = value;
-    });
-    const phone = commonNs.tenant?.resolveUserPhone(metadata);
+    for (const key of ['tenantId', 'tenantName', 'id', 'userId', 'userName', 'account', 'phone',
+      'mobile', 'roleName', 'industry', 'domain', 'at', 'projectId']) {
+      const value = record[key];
+      if (typeof value === 'number' || typeof value === 'string' && !/[?&#](?:token|access_token|authorization)=/i.test(value)) {
+        metadata[key] = value;
+      }
+    }
+    const phone = commonNs.tenant?.resolveUserPhone?.(metadata);
     if (phone) metadata.phone = phone;
     return {
       ...metadata,
-      env: normalizeEnv(metadata.env),
-      // 环境切换是每条记录的 UI 状态。即使当前为线上，也保留最近一次有效本地端口。
-      localPort: normalizeLocalPort(metadata.localPort, fallbackLocalPort),
-      role: metadata.role === 'student' ? 'student' : 'teacher',
+      env: normalizeEnv(record.env),
+      localPort: normalizeLocalPort(validLocalPort(record.localPort) || record.devPort, fallbackLocalPort),
+      role: record.role === 'student' ? 'student' : 'teacher',
     };
   }
 
   function compactRecentRecords(records = []) {
-    const source = Array.isArray(records) ? records : [];
+    const source = Array.isArray(records) ? records.filter(Boolean) : [];
+    source.sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0));
     const localPorts = new Map();
+    const websitePorts = new Map();
     const contacts = new Map();
     source.forEach((record) => {
       const normalized = normalizeRecentRecord(record);
-      const explicitPort = validLocalPort(record?.localPort);
+      const explicitPort = validLocalPort(record.localPort) || validLocalPort(record.devPort);
       const key = recentIdentityKey(normalized);
-      if (explicitPort && !localPorts.has(key)) localPorts.set(key, explicitPort);
+      const ports = normalized.env === 'local' ? localPorts : websitePorts;
+      if (explicitPort && !ports.has(userKey(record))) ports.set(userKey(record), explicitPort);
       const contact = contacts.get(key) || {};
       for (const field of ['phone', 'account', 'roleName']) {
         if (!contact[field] && normalized[field]) contact[field] = normalized[field];
@@ -4275,24 +5349,38 @@ if (typeof module !== 'undefined' && module.exports) {
 
     const seen = new Set();
     const compacted = [];
+    const counts = { online: 0, local: 0 };
     source.forEach((record) => {
       const initial = normalizeRecentRecord(record);
       const key = recentIdentityKey(initial);
-      if (seen.has(key)) return;
+      if (seen.has(key) || counts[initial.env] >= MAX_RECENT) return;
+      counts[initial.env]++;
       seen.add(key);
-      compacted.push(normalizeRecentRecord({ ...record, ...contacts.get(key) }, localPorts.get(key)));
+      const fallback = localPorts.get(userKey(record)) || websitePorts.get(userKey(record));
+      compacted.push(normalizeRecentRecord({ ...record, ...contacts.get(key) }, fallback));
     });
-    return compacted.slice(0, MAX_RECENT);
+    return compacted;
   }
 
-  async function getStorageContext(projectId) {
+  async function checkContext(context) {
+    if (commonNs.quickLoginStateStorage) return commonNs.quickLoginStateStorage.assertContext(context);
+    if (context.scope) throw new Error('关系查询模块尚未就绪');
+    if (context.adminSessionId !== undefined && commonNs.adminLoginHistory &&
+        context.adminSessionId !== ((await commonNs.adminLoginHistory.getSession())?.id || '')) {
+      throw new Error('后台账号已切换，请重新查询');
+    }
+  }
+
+  async function getStorageContext(options) {
     await ns.ready;
-    projectId = projectId || await commonNs.currentProject.getCurrentProjectId();
+    await checkContext(options);
+    const projectId = options.scope?.projectId || options.projectId || await commonNs.currentProject.getCurrentProjectId();
     const history = commonNs.adminLoginHistory;
     const context = history?.getRecentContext
-      ? await history.getRecentContext(projectId)
+      ? await history.getRecentContext(options.scope || projectId)
       : { key: `${RECENT_KEY_PREFIX}:${projectId}`, sessionId: (await history?.getSession(projectId))?.id || '' };
-    return { ...context, projectId };
+    if (options.adminSessionId !== undefined && options.adminSessionId !== context.sessionId) throw new Error('后台账号已切换，请重新查询');
+    return { ...options, key: context.key, adminSessionId: context.sessionId, projectId };
   }
 
   function extractVirtualLoginUrl(response) {
@@ -4317,36 +5405,41 @@ if (typeof module !== 'undefined' && module.exports) {
     return '';
   }
 
-  async function quickLogin({ tenantId, id, tenantName = '', userName = '', account = '', phone = '', roleName = '', domain = '', industry = '', env = 'online', localPort = '', role = 'teacher' }) {
+  async function quickLogin(options) {
+    const { tenantId, id, tenantName = '', userName = '', account = '', phone = '', roleName = '', domain = '', industry = '', env = 'online', localPort = '', role = 'teacher' } = options;
     if (!id) throw new Error('缺少 id');
     if (!tenantId) throw new Error('缺少 tenantId');
     if (!ns.tenantApi) throw new Error('tenantApi 模块未加载');
 
-    const projectId = await commonNs.currentProject.getCurrentProjectId();
-    const adminContextId = (await commonNs.adminLoginHistory?.getSession(projectId))?.id || '';
-    const res = await ns.tenantApi.quickLogin({ tenantId, id, industry });
-    const url = extractVirtualLoginUrl(res);
-    if (!url || typeof url !== 'string') {
-      throw new Error('virtualLogin 未返回有效 URL');
-    }
+    const context = await getStorageContext(options);
+    const { projectId, adminSessionId } = context;
+    const url = await loginLink(options, context);
 
     const normalizedEnv = normalizeEnv(env);
     const normalizedPort = normalizePort(normalizedEnv, localPort);
-    await recordRecent({ tenantId: String(tenantId), tenantName, id: String(id), userName, ...(account ? { account } : {}), ...(phone ? { phone } : {}), ...(roleName ? { roleName } : {}), domain, industry, role, env: normalizedEnv, localPort: normalizedPort, projectId, ...(adminContextId ? { adminContextId } : {}) });
+    await recordRecent({ tenantId: String(tenantId), tenantName, id: String(id), userName, ...(account ? { account } : {}), ...(phone ? { phone } : {}), ...(roleName ? { roleName } : {}), domain, industry, role, env: normalizedEnv, localPort: normalizedPort, projectId, adminContextId: adminSessionId }, context);
     return { ok: true, url, tenantId, id };
   }
 
-  // 仅获取选中用户的会话（virtualLogin → 解析 origin + AI token），不记录最近登录
-  async function resolveUserSession({ tenantId, id, industry }) {
-    if (!id) throw new Error('缺少 id');
-    if (!tenantId) throw new Error('缺少 tenantId');
-    if (!ns.tenantApi) throw new Error('tenantApi 模块未加载');
-
-    const res = await ns.tenantApi.quickLogin({ tenantId, id, industry });
-    const url = extractVirtualLoginUrl(res);
-    if (!url || typeof url !== 'string') {
-      throw new Error('virtualLogin 未返回有效 URL');
+  async function loginLink({ tenantId, id, industry }, context) {
+    await checkContext(context);
+    const { scope, adminSessionId, cacheRevision } = context;
+    const res = await ns.tenantApi.quickLogin({ tenantId, id, industry, scope, adminSessionId, cacheRevision });
+    await checkContext(context);
+    for (const part of [res, res?.data, res?.result]) {
+      if (part?.tenantId != null && String(part.tenantId).trim() !== String(tenantId)) {
+        throw new Error('登录链接与租户不匹配，请重新查询');
+      }
     }
+    const url = extractVirtualLoginUrl(res);
+    if (!httpOrigin(url)) throw new Error('登录地址无效，请使用 HTTP(S) 地址');
+    return url;
+  }
+
+  // 查询及复制使用独立的临时会话，无需更新最近使用。
+  async function resolveUserSession(options) {
+    if (!options.id || !options.tenantId) throw new Error('缺少租户或用户编号');
+    const url = await loginLink(options, options);
     const helpers = globalThis.InternalDevToolkit?.tenant;
     const parsed = helpers?.parseVirtualLoginUrl
       ? helpers.parseVirtualLoginUrl(url)
@@ -4359,8 +5452,9 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function httpOrigin(value) {
     try {
-      const url = new URL(String(value || ''));
-      return ['http:', 'https:'].includes(url.protocol) ? url.origin : '';
+      if (!/^https?:\/\//i.test(String(value || '').trim())) return '';
+      const url = new URL(String(value));
+      return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.origin : '';
     } catch (_) {
       return '';
     }
@@ -4380,12 +5474,13 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  // 当前标签页与目标同源（协议 + 域名 + 端口全部一致）时，说明用户正停在同一环境：
-  // 线上停在该租户线上域名，或本地停在同一端口的开发页。此时原地跳转比新开标签页更符合预期。
-  async function findSameOriginActiveTab(origin) {
+  async function findSameOriginActiveTab(origin, windowId) {
     if (!origin || !chrome.tabs?.query) return null;
-    const tabs = await queryTabs({ active: true, lastFocusedWindow: true });
-    return tabs.find((tab) => tab?.id && httpOrigin(tab.pendingUrl || tab.url) === origin) || null;
+    const tabs = await queryTabs(windowId == null ? { active: true, currentWindow: true } : { active: true, windowId });
+    const tab = tabs[0];
+    if (tabs.length !== 1 || !tab?.id || tab.active === false) return null;
+    if (tab.pendingUrl && tab.url && httpOrigin(tab.url) !== origin) return null;
+    return httpOrigin(tab.pendingUrl || tab.url) === origin ? tab : null;
   }
 
   function updateTabUrl(tabId, url) {
@@ -4397,16 +5492,17 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  function createTab(url) {
+  function createTab(url, windowId) {
     return new Promise((resolve, reject) => {
-      chrome.tabs.create({ url, active: true }, (tab) => {
+      chrome.tabs.create({ url, active: true, ...(windowId == null ? {} : { windowId }) }, (tab) => {
         if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
         else resolve(tab);
       });
     });
   }
 
-  async function openLoginUrl(url, { reuseCurrentTab = false } = {}) {
+  async function openLoginUrl(url, options = {}) {
+    const { reuseCurrentTab, selectedTenantId, tenantId, tenantOrigin, env, localPort } = options;
     if (!url) throw new Error('缺少 URL');
     let parsed;
     try {
@@ -4417,84 +5513,103 @@ if (typeof module !== 'undefined' && module.exports) {
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       throw new Error('仅允许打开 HTTP(S) 登录地址');
     }
-    if (reuseCurrentTab) {
-      const tab = await findSameOriginActiveTab(parsed.origin);
-      if (tab) {
+    if (!httpOrigin(url)) throw new Error('登录地址无效');
+    await checkContext(options);
+    let origin = reuseCurrentTab ? parsed.origin : '';
+    if (selectedTenantId) {
+      const port = validLocalPort(localPort);
+      const expected = normalizeEnv(env) === 'local'
+        ? (port && httpOrigin('http://localhost:' + port)) : httpOrigin(tenantOrigin);
+      origin = String(tenantId) === String(selectedTenantId) ? expected : '';
+    }
+    const tab = await findSameOriginActiveTab(origin, options.windowId);
+    const navigate = async () => {
+      await checkContext(options);
+      // 等锁期间用户可能已经切走。只复用发起窗口内仍在显示该租户的原标签页。
+      const current = tab && commonNs.adminEnvironment?.exclusive
+        ? await findSameOriginActiveTab(origin, options.windowId ?? tab.windowId) : tab;
+      let reuse = current && current.id === tab.id && current.url === tab.url && current.pendingUrl === tab.pendingUrl;
+      if (options.actionId) {
+        // 等锁后再向发起侧栏确认选择和原页。地址仅在本次消息中比对，不进入最近记录。
+        const action = await chrome.runtime.sendMessage({ type: 'CHECK_LOGIN_ACTION', actionId: options.actionId })
+          .catch(() => null);
+        if (action?.valid === false) throw new Error('租户选择已更改，请重新打开');
+        const page = action?.page;
+        reuse = reuse && page?.documentId && page.windowId === options.windowId &&
+          page.id === current.id && page.url === current.url && !current.pendingUrl;
+        if (reuse) {
+          const frame = await chrome.webNavigation.getFrame({ tabId: current.id, frameId: 0 }).catch(() => null);
+          const active = await findSameOriginActiveTab(origin, options.windowId);
+          reuse = frame?.documentId === page.documentId && frame.url === page.url &&
+            active?.id === page.id && active.url === page.url && !active.pendingUrl;
+        }
+      }
+      if (reuse) {
         const updated = await updateTabUrl(tab.id, url);
         return { tabId: updated?.id ?? tab.id, reused: true };
       }
-    }
-    const created = await createTab(url);
-    return { tabId: created?.id, reused: false };
+      const created = await createTab(url, options.windowId);
+      return { tabId: created?.id, reused: false };
+    };
+    return commonNs.adminEnvironment?.exclusive ? commonNs.adminEnvironment.exclusive(navigate) : navigate();
   }
 
-  async function recordRecent(item) {
-    if (!item) return;
-    const context = await getStorageContext(item.projectId);
-    const { key, sessionId, projectId } = context;
-    if ((item.adminContextId || '') !== sessionId) throw new Error('后台账号已切换，请重新查询');
-    const records = await readRecent(key);
-    const initial = normalizeRecentRecord(item);
-    const previous = records.find((record) => sameRecentIdentity(record, initial));
-    const contact = {};
-    for (const field of ['account', 'phone', 'roleName']) {
-      if (item[field] || previous?.[field]) contact[field] = item[field] || previous[field];
-    }
-    const normalizedItem = normalizeRecentRecord({ ...item, ...contact }, previous?.localPort);
-    const adminContextId = (await commonNs.adminLoginHistory?.getSession(projectId))?.id || '';
-    if (sessionId !== adminContextId) throw new Error('后台账号已切换，请重新查询');
-    const next = [
-      { ...normalizedItem, at: Date.now() },
-      ...records.filter((record) => !sameRecentIdentity(record, normalizedItem)),
-    ].slice(0, MAX_RECENT);
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: next }, () => {
-        if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve(next);
+  // 多个侧栏都通过后台更新最近使用，串行执行读改写，防止并发操作互相覆盖。
+  let recentQueue = Promise.resolve();
+
+  function withRecent(options, change) {
+    const run = async () => {
+      const context = await getStorageContext(options);
+      const { key } = context;
+      const records = await new Promise((resolve, reject) => {
+        chrome.storage.local.get(key, (items) => {
+          if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
+          else resolve(Array.isArray(items[key]) ? items[key] : []);
+        });
       });
-    });
-  }
-
-  // 最近记录按项目、后台账号和 API 地址保存，会话标识仅用于校验在途请求。
-  // 每次操作固定使用开始时取得的存储键，避免切换期间读写到其他环境。
-  function readRecent(key) {
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.get(key, (items) => {
-        if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
-        const records = Array.isArray(items[key]) ? items[key] : [];
-        const cleaned = compactRecentRecords(records);
-        // 读取时清理旧凭据，并把旧版按环境/端口拆分的同一身份合并成一条。
-        if (JSON.stringify(cleaned) !== JSON.stringify(records)) {
-          chrome.storage.local.set({ [key]: cleaned }, () => {
+      const cleaned = compactRecentRecords(records);
+      const next = change ? change(cleaned) : cleaned;
+      await checkContext(context);
+      if (JSON.stringify(next) !== JSON.stringify(records)) {
+        await new Promise((resolve, reject) => {
+          chrome.storage.local.set({ [key]: next }, () => {
             if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
-            else resolve(cleaned);
+            else resolve();
           });
-          return;
-        }
-        resolve(cleaned);
-      });
+        });
+      }
+      return next;
+    };
+    const result = recentQueue.then(async () => {
+      await ns.ready;
+      return commonNs.adminEnvironment?.exclusive ? commonNs.adminEnvironment.exclusive(run) : run();
+    });
+    recentQueue = result.catch(() => {});
+    return result;
+  }
+
+  async function recordRecent(item, context = {}) {
+    if (!item) return;
+    return withRecent({ ...context, projectId: item.projectId, adminSessionId: item.adminContextId || '' }, (records) => {
+      const previous = records.find((record) => userKey(record) === userKey(item));
+      const sameTarget = records.find((record) => sameRecentIdentity(record, item));
+      const contact = {};
+      for (const field of ['account', 'phone', 'roleName']) {
+        const value = item[field] || sameTarget?.[field] || previous?.[field];
+        if (value) contact[field] = value;
+      }
+      const next = normalizeRecentRecord({ ...item, ...contact, at: Date.now() }, previous?.localPort);
+      return compactRecentRecords([next, ...records.filter((record) => !sameRecentIdentity(record, item))]);
     });
   }
 
-  async function getRecent() {
-    const { key } = await getStorageContext();
-    return readRecent(key);
+  function getRecent(options = {}) {
+    return withRecent(options);
   }
 
-  async function deleteRecent({ tenantId, id, role = '' } = {}) {
-    const { key } = await getStorageContext();
-    const records = await readRecent(key);
-    const filtered = records.filter((record) => {
-      const sameIdentity = String(record.tenantId) === String(tenantId) && String(record.id) === String(id);
-      const sameRole = !role || !record.role || record.role === role;
-      return !(sameIdentity && sameRole);
-    });
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: filtered }, () => {
-        if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve({ ok: true });
-      });
-    });
+  async function deleteRecent(options = {}) {
+    await withRecent(options, (records) => records.filter((record) => !sameRecentIdentity(record, options)));
+    return { ok: true };
   }
 
   ns.quickLogin = { quickLogin, resolveUserSession, openLoginUrl, getRecent, deleteRecent };
@@ -4621,13 +5736,14 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  async function saveToken(token, user = null) {
+  async function saveToken(token, user = null, checkEdit) {
     const next = {
       token: String(token || ''),
       updatedAt: Date.now(),
       user: user && typeof user === 'object' ? user : null,
     };
     if (!hasChromeStorage()) return next;
+    checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.set({ [TOKEN_KEY]: next }, () => {
         if (chrome.runtime?.lastError) {
@@ -4639,10 +5755,12 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  async function clearToken() {
+  async function clearToken(checkEdit) {
     if (!hasChromeStorage()) return;
-    return new Promise((resolve) => {
-      chrome.storage.local.remove(TOKEN_KEY, () => resolve());
+    checkEdit?.();
+    return new Promise((resolve, reject) => {
+      chrome.storage.local.remove(TOKEN_KEY, () => chrome.runtime?.lastError
+        ? reject(new Error(chrome.runtime.lastError.message)) : resolve());
     });
   }
 
@@ -5461,15 +6579,53 @@ if (typeof module !== 'undefined' && module.exports) {
     };
   }
 
-  async function getCredentials() {
+  async function checkRelation(options) {
+    if (options?.source !== 'relations') return;
+    const storage = globalThis.InternalDevToolkit?.quickLoginStateStorage;
+    if (!options.scope || !storage) throw new Error('缺少关系查询的后台环境，请重新打开侧栏');
+    if (options.actionId) {
+      // 后台只回传随机操作编号。发起登录的侧栏据此确认原学生行仍在当前页面。
+      const current = await chrome.runtime.sendMessage({ type: 'CHECK_STUDENT_ACTION', actionId: options.actionId });
+      if (current !== true) throw new Error('学生或站点已更改，请重新登录');
+    }
+    if (options.siteAt !== undefined) {
+      const site = await storage.loadRelationSite(options.scope);
+      if ((site.at || 0) !== options.siteAt || site.draft ||
+          (site.siteUrl && site.siteUrl !== normalizeSiteUrl(options.siteUrl))) {
+        throw new Error('APP 站点已更改，请核对地址后重试');
+      }
+    }
+    await storage.assertContext(options);
+  }
+
+  async function storageKey(key, options) {
+    if (options?.source !== 'relations') return key;
+    await checkRelation(options);
+    return globalThis.InternalDevToolkit.adminEnvironment.key('relations:' + key, options.scope);
+  }
+
+  async function getCredentials(options) {
     if (!hasChromeStorage()) return defaultCredentials();
+    const key = await storageKey(CRED_KEY, options);
+    if (options?.source === 'relations') {
+      // 关系页只需要地址。旧版保存的地址可继续用，账号密码始终由当前学生查询提供。
+      const site = await globalThis.InternalDevToolkit.quickLoginStateStorage.loadRelationSite(options.scope);
+      const legacy = await new Promise((resolve, reject) => {
+        chrome.storage.local.get(key, items => chrome.runtime.lastError
+          ? reject(new Error(chrome.runtime.lastError.message)) : resolve(items[key]?.siteUrl));
+      });
+      return {
+        siteUrl: normalizeSiteUrl(site.draft || site.siteUrl || legacy) || DEFAULT_SITE_URL,
+        siteAt: site.at || 0, siteDraft: Boolean(site.draft),
+      };
+    }
     return new Promise((resolve) => {
-      chrome.storage.local.get(CRED_KEY, (items) => {
+      chrome.storage.local.get(key, (items) => {
         if (chrome.runtime?.lastError) {
           resolve(defaultCredentials());
           return;
         }
-        const stored = normalizeCreds(items[CRED_KEY] || {});
+        const stored = normalizeCreds(items[key] || {});
         // 首次无存储或历史地址为空时回填默认值，便于一键登录
         resolve({
           siteUrl: stored.siteUrl || DEFAULT_SITE_URL,
@@ -5480,11 +6636,13 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  async function saveCredentials(partial) {
+  async function saveCredentials(partial, options = partial) {
+    if (options?.source === 'relations') throw new Error('请在关系页验证学生登录后保存');
     const next = normalizeCreds(partial);
     if (!hasChromeStorage()) return next;
+    const key = await storageKey(CRED_KEY, options);
     return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [CRED_KEY]: next }, () => {
+      chrome.storage.local.set({ [key]: next }, () => {
         if (chrome.runtime?.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
@@ -5494,20 +6652,21 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  async function getToken() {
+  async function getToken(options) {
     if (!hasChromeStorage()) return normalizeToken();
+    const key = await storageKey(TOKEN_KEY, options);
     return new Promise((resolve) => {
-      chrome.storage.local.get(TOKEN_KEY, (items) => {
+      chrome.storage.local.get(key, (items) => {
         if (chrome.runtime?.lastError) {
           resolve(normalizeToken());
           return;
         }
-        resolve(normalizeToken(items[TOKEN_KEY]));
+        resolve(normalizeToken(items[key]));
       });
     });
   }
 
-  async function saveToken(token, user = null, userDetail = null) {
+  async function saveToken(token, user = null, userDetail = null, options) {
     const next = normalizeToken({
       token: String(token || ''),
       updatedAt: Date.now(),
@@ -5515,8 +6674,10 @@ if (typeof module !== 'undefined' && module.exports) {
       userDetail,
     });
     if (!hasChromeStorage()) return next;
+    const key = await storageKey(TOKEN_KEY, options);
+    options?.checkEdit?.();
     return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [TOKEN_KEY]: next }, () => {
+      chrome.storage.local.set({ [key]: next }, () => {
         if (chrome.runtime?.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
@@ -5526,10 +6687,13 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  async function clearToken() {
+  async function clearToken(options) {
     if (!hasChromeStorage()) return;
-    return new Promise((resolve) => {
-      chrome.storage.local.remove(TOKEN_KEY, () => resolve());
+    const key = await storageKey(TOKEN_KEY, options);
+    options?.checkEdit?.();
+    return new Promise((resolve, reject) => {
+      chrome.storage.local.remove(key, () => chrome.runtime?.lastError
+        ? reject(new Error(chrome.runtime.lastError.message)) : resolve());
     });
   }
 
@@ -5566,21 +6730,22 @@ if (typeof module !== 'undefined' && module.exports) {
     };
   }
 
-  async function getHistory() {
+  async function getHistory(options) {
     if (!hasChromeStorage()) return [];
+    const key = await storageKey(HISTORY_KEY, options);
     return new Promise((resolve) => {
-      chrome.storage.local.get(HISTORY_KEY, (items) => {
+      chrome.storage.local.get(key, (items) => {
         if (chrome.runtime?.lastError) {
           resolve([]);
           return;
         }
-        const raw = Array.isArray(items[HISTORY_KEY]) ? items[HISTORY_KEY] : [];
+        const raw = Array.isArray(items[key]) ? items[key] : [];
         const records = raw
           .map(normalizeHistoryItem)
           .filter((record) => record.account)
           .slice(0, MAX_HISTORY);
-        if (raw.length !== records.length) {
-          chrome.storage.local.set({ [HISTORY_KEY]: records }, () => resolve(records));
+        if (options?.source !== 'relations' && raw.length !== records.length) {
+          chrome.storage.local.set({ [key]: records }, () => resolve(records));
           return;
         }
         resolve(records);
@@ -5589,11 +6754,11 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   // 按 siteUrl + account + tenantId 去重，最新操作置顶
-  async function recordHistory(item) {
+  async function recordHistory(item, options = item) {
     const nextItem = normalizeHistoryItem(item);
-    if (!nextItem.account) return getHistory();
+    if (!nextItem.account) return getHistory(options);
 
-    const records = await getHistory();
+    const records = await getHistory(options);
     const identity = historyIdentity(nextItem);
     const next = [
       nextItem,
@@ -5601,8 +6766,9 @@ if (typeof module !== 'undefined' && module.exports) {
     ].slice(0, MAX_HISTORY);
 
     if (!hasChromeStorage()) return next;
+    const key = await storageKey(HISTORY_KEY, options);
     return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [HISTORY_KEY]: next }, () => {
+      chrome.storage.local.set({ [key]: next }, () => {
         if (chrome.runtime?.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
@@ -5612,13 +6778,14 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  async function deleteHistory({ siteUrl, account, tenantId } = {}) {
-    const identity = historyIdentity({ siteUrl, account, tenantId });
-    const records = await getHistory();
+  async function deleteHistory(options = {}) {
+    const identity = historyIdentity(options);
+    const records = await getHistory(options);
     const filtered = records.filter((r) => historyIdentity(r) !== identity);
     if (!hasChromeStorage()) return { ok: true, records: filtered };
+    const key = await storageKey(HISTORY_KEY, options);
     return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [HISTORY_KEY]: filtered }, () => {
+      chrome.storage.local.set({ [key]: filtered }, () => {
         if (chrome.runtime?.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
@@ -5640,6 +6807,7 @@ if (typeof module !== 'undefined' && module.exports) {
   // 发起 JSON POST：路径已含 /huayun-ai 前缀，直接拼到站点 origin 后
   // 鉴权依赖会话 cookie：fetch credentials:include + 手动补 chrome.cookies 取到的 WAF/会话 cookie
   async function postJson(siteOrigin, path, body, options = {}) {
+    await checkRelation(options.context);
     const origin = normalizeSiteUrl(siteOrigin);
     if (!origin) throw new Error('请先填写站点地址');
     const cleanPath = String(path || '').startsWith('/') ? path : `/${path || ''}`;
@@ -5675,14 +6843,17 @@ if (typeof module !== 'undefined' && module.exports) {
       }
     }
 
+    await checkRelation(options.context);
     const res = await fetch(url, {
       method: 'POST',
+      ...(options.context?.source === 'relations' ? { redirect: 'error' } : {}),
       credentials: 'include',
       headers,
       body: JSON.stringify(body ?? {}),
     });
 
     if (!res.ok) {
+      if (options.context?.source === 'relations') throw new Error('学生 APP 请求失败，HTTP ' + res.status);
       let extra = '';
       try {
         extra = await res.text();
@@ -5691,6 +6862,7 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     const text = await res.text();
+    await checkRelation(options.context);
     try {
       return text ? JSON.parse(text) : {};
     } catch (_) {
@@ -5800,7 +6972,7 @@ if (typeof module !== 'undefined' && module.exports) {
     return { siteUrl: finalSiteUrl, schools, defaultSchoolName: DEFAULT_SCHOOL_NAME };
   }
 
-  async function fetchUserDetail(siteUrl, token, userInfo) {
+  async function fetchUserDetail(siteUrl, token, userInfo, context) {
     const detailId = String(userInfo?.studentId ?? userInfo?.id ?? '').trim();
     if (!detailId) {
       throw new Error('登录接口未返回 studentId，无法获取用户详情');
@@ -5812,6 +6984,7 @@ if (typeof module !== 'undefined' && module.exports) {
       { id: detailId },
       {
         token,
+        context,
         anxunAuth: true,
         accept: '*/*',
       },
@@ -5827,8 +7000,11 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   // APP 一键登录：验证码 → studentLogin → user/detail
-  async function doLogin({ siteUrl, account, password, tenantId, tenantName } = {}) {
-    const creds = await getCredentials();
+  async function doLogin(context = {}) {
+    const { siteUrl, account, password, tenantId, tenantName } = context;
+    const creds = await getCredentials(context);
+    const relation = context.source === 'relations';
+    if (relation && (!account || !password || creds.siteDraft)) throw new Error('请确认站点并刷新学生列表后重试');
     const finalSiteUrl = normalizeSiteUrl(siteUrl || creds.siteUrl);
     if (!finalSiteUrl) {
       throw new Error('请先填写站点地址');
@@ -5845,14 +7021,14 @@ if (typeof module !== 'undefined' && module.exports) {
     }
     const finalTenantName = String(tenantName || '').trim();
 
-    // 登录前持久化当前输入，方便下次打开
-    await saveCredentials({
+    // 独立 APP 页保留原有表单。关系页在登录、详情和页面注入均成功后统一保存。
+    if (!relation) await saveCredentials({
       siteUrl: finalSiteUrl,
       account: finalAccount,
       password: finalPassword,
-    });
+    }, context);
 
-    const captcha = await postJson(finalSiteUrl, '/huayun-ai/app/auth/getCaptcha', {});
+    const captcha = await postJson(finalSiteUrl, '/huayun-ai/app/auth/getCaptcha', {}, { context });
     if (captcha && captcha.success === false) {
       throw new Error(extractErrorMessage(captcha) || '获取验证码失败');
     }
@@ -5871,6 +7047,7 @@ if (typeof module !== 'undefined' && module.exports) {
           ticket: String(ticket),
         },
       },
+      { context },
     );
     if (captchaValidation && captchaValidation.success === false) {
       throw new Error(extractErrorMessage(captchaValidation) || '验证码校验失败');
@@ -5884,9 +7061,9 @@ if (typeof module !== 'undefined' && module.exports) {
       tenantId: finalTenantId,
       moveLength,
       ticket: String(ticket),
-    });
+    }, { context });
 
-    if (loginRes && loginRes.success === false) {
+    if (loginRes?.success === false || (relation && loginRes?.code != null && ![0, 200].includes(Number(loginRes.code)))) {
       throw new Error(extractErrorMessage(loginRes) || '登录失败');
     }
 
@@ -5900,9 +7077,19 @@ if (typeof module !== 'undefined' && module.exports) {
       throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 userInfo');
     }
     const user = extractUserSummary(loginRes);
-    const userDetail = await fetchUserDetail(finalSiteUrl, token, userInfo);
+    const userDetail = await fetchUserDetail(finalSiteUrl, token, userInfo, context);
     const placement = extractStudentPlacement(userDetail);
-    await saveToken(token, userInfo, userDetail);
+    if (relation) {
+      const detail = userDetail?.data ?? userDetail?.result ?? userDetail;
+      if (!detail || typeof detail !== 'object' || Array.isArray(detail) ||
+          !Object.keys(detail).length || userDetail._raw !== undefined ||
+          [userInfo, detail].some(item => (item.tenantId && String(item.tenantId) !== finalTenantId) ||
+            (context.studentId && item.account && String(item.account) !== finalAccount) ||
+            (context.studentId && item.studentId && String(item.studentId) !== context.studentId)) ||
+          (context.studentId && detail.id && String(detail.id) !== context.studentId)) {
+        throw new Error('学生或租户信息不匹配，请刷新学生列表后重试');
+      }
+    } else await saveToken(token, userInfo, userDetail, context);
     return {
       token,
       user,
@@ -5942,25 +7129,25 @@ if (typeof module !== 'undefined' && module.exports) {
     }
   }
 
-  async function findSiteTab(siteUrl) {
+  async function findSiteTab(siteUrl, windowId) {
     const origin = normalizeSiteUrl(siteUrl);
     if (!origin) throw new Error('站点地址无效');
     if (typeof chrome === 'undefined' || !chrome.tabs?.query) {
       throw new Error('当前环境不支持访问网站标签页');
     }
 
-    const activeTabs = await queryTabs({ active: true, currentWindow: true });
+    const activeTabs = await queryTabs(windowId == null ? { active: true, currentWindow: true } : { active: true, windowId });
     const activeTab = activeTabs.find((tab) => tab?.id && tabMatchesOrigin(tab, origin));
     if (activeTab) return activeTab;
 
-    const allTabs = await queryTabs({});
+    const allTabs = await queryTabs(windowId == null ? {} : { windowId });
     const matchingTab = allTabs.find((tab) => tab?.id && tabMatchesOrigin(tab, origin));
     if (matchingTab) return matchingTab;
 
     throw new Error(`未找到已打开的 ${origin} 页面`);
   }
 
-  async function injectSiteSessionAndNavigateToRoot(siteUrl, token, userInfo) {
+  async function injectSiteSessionAndNavigateToRoot(siteUrl, token, userInfo, context) {
     if (!chrome.scripting?.executeScript) {
       throw new Error('当前环境不支持写入网站登录态');
     }
@@ -5970,31 +7157,61 @@ if (typeof module !== 'undefined' && module.exports) {
       throw new Error('缺少 userInfo');
     }
 
-    const tab = await findSiteTab(siteUrl);
-    await chrome.scripting.executeScript({
+    const tab = await findSiteTab(siteUrl, context?.windowId);
+    await checkRelation(context);
+    const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       world: 'MAIN',
-      func: (sessionToken, sessionUserInfo) => {
+      func: (sessionToken, sessionUserInfo, expectedOrigin) => {
+        if (window.location.origin !== expectedOrigin) throw new Error('APP 页面地址已变更，请重新登录');
         localStorage.setItem('token', sessionToken);
         localStorage.setItem('userInfo', JSON.stringify(sessionUserInfo));
         window.location.assign(`${window.location.origin}/`);
+        return true;
       },
-      args: [sessionToken, userInfo],
+      args: [sessionToken, userInfo, normalizeSiteUrl(siteUrl)],
     });
+    if (context?.source === 'relations' && results?.[0]?.result !== true) {
+      throw new Error('写入 APP 登录态失败，请核对站点后重试');
+    }
     return { tabId: tab.id };
   }
 
   async function loginAndInject(payload = {}) {
-    const creds = await getCredentials();
+    const creds = await getCredentials(payload);
     const finalSiteUrl = normalizeSiteUrl(payload.siteUrl || creds.siteUrl);
     if (!finalSiteUrl) {
       throw new Error('站点地址无效，请输入 HTTP(S) 地址');
     }
     // 登录前先确认存在可注入的同源页面，避免完成登录后才发现目标地址错误。
-    await findSiteTab(finalSiteUrl);
+    await findSiteTab(finalSiteUrl, payload.windowId);
 
     const shouldRecordHistory = payload.recordHistory !== false;
     const result = await doLogin({ ...payload, siteUrl: finalSiteUrl });
+    if (payload.source === 'relations') {
+      const common = globalThis.InternalDevToolkit;
+      const commit = async () => {
+        const key = name => common.adminEnvironment.key('relations:' + name, payload.scope);
+        const writes = {
+          [key(CRED_KEY)]: normalizeCreds(result),
+          [key(TOKEN_KEY)]: normalizeToken({
+            token: result.token, user: result.userInfo, userDetail: result.userDetail, updatedAt: Date.now(),
+          }),
+        };
+        if (shouldRecordHistory) {
+          const previous = await getHistory(payload);
+          const next = normalizeHistoryItem(result);
+          writes[key(HISTORY_KEY)] = [next, ...previous.filter(item =>
+            historyIdentity(item) !== historyIdentity(next))].slice(0, MAX_HISTORY);
+        }
+        const injected = await injectSiteSessionAndNavigateToRoot(result.siteUrl, result.token, result.userInfo, payload);
+        await checkRelation(payload);
+        await new Promise((resolve, reject) => chrome.storage.local.set(writes, () =>
+          chrome.runtime.lastError ? reject(new Error(chrome.runtime.lastError.message)) : resolve()));
+        return { ok: true, ...injected, token: result.token };
+      };
+      return common.adminEnvironment.exclusive ? common.adminEnvironment.exclusive(commit) : commit();
+    }
     if (shouldRecordHistory) {
       // 登录和用户详情获取成功后先落历史，再注入页面并跳转。
       await recordHistory({
@@ -6005,9 +7222,9 @@ if (typeof module !== 'undefined' && module.exports) {
         tenantName: result.tenantName,
         user: result.user,
         userDetail: result.userDetail,
-      });
+      }, payload);
     }
-    const injected = await injectSiteSessionAndNavigateToRoot(result.siteUrl, result.token, result.userInfo);
+    const injected = await injectSiteSessionAndNavigateToRoot(result.siteUrl, result.token, result.userInfo, payload);
     return { ...result, ...injected };
   }
 
@@ -6415,6 +7632,19 @@ if (typeof module !== 'undefined' && module.exports) {
   const projectChecks = new Map();
   const htmlIndexes = new Map();
   const vueIndexes = new Map();
+  let cacheGeneration = 0;
+  ns.clearComponentCache = () => {
+    cacheGeneration++;
+    snapshots.clear();
+    htmlIndexes.clear();
+    vueIndexes.clear();
+    projectChecks.clear();
+    ns.componentRuntime?.clearCache?.();
+    IDTComponentSources.clearSourceCache();
+  };
+  function checkCache(generation) {
+    if (generation !== cacheGeneration) throw new Error('定位缓存已清除，请重新选择组件');
+  }
   const MAX_HTML_BYTES = 8 * 1024 * 1024;
   const CHECK_INTERVAL = 15000;
   const retryDelay = (failures) => Math.min(1000 * 2 ** Math.min(Math.max(0, failures - 1), 4), CHECK_INTERVAL);
@@ -6614,6 +7844,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   async function startTab(tabId, origin, explicit, previous = {}) {
+    const started = cacheGeneration;
     if (uninstalling) throw new Error('辅助程序正在卸载，请稍候');
     const { tab, settings } = await assertTarget(tabId, origin, explicit);
     if (!await originEnabled(origin)) return readState(tabId);
@@ -6651,7 +7882,7 @@ if (typeof module !== 'undefined' && module.exports) {
             if (sources.size < 12) sources.set(JSON.stringify(source), { source, scripts: result.scripts });
           }
         }
-        const resolved = await withTimeout(Promise.allSettled([...sources.values()].map(({ source, scripts }) => IDTComponentSources.resolveComponentSource(source, origin, scripts))), 8000, '组件源码读取超时，请点击「检查连接」重试');
+        const resolved = started !== cacheGeneration ? [] : await withTimeout(Promise.allSettled([...sources.values()].map(({ source, scripts }) => IDTComponentSources.resolveComponentSource(source, origin, scripts))), 8000, '组件源码读取超时，请点击「检查连接」重试');
         for (const result of resolved) if (result.status === 'fulfilled' && result.value?.file) hints.add(result.value.file);
         try {
           ({ project } = await nativeRequest('identifyProject', {
@@ -6662,7 +7893,7 @@ if (typeof module !== 'undefined' && module.exports) {
           if (!frameworks.length && error.code === 'COMPONENT_HTML_NOT_FOUND' && !origin.startsWith('file:')) return waitForPage();
           throw error;
         }
-        projectChecks.set(projectCheckKey(origin, project.html), { projectId: project.id, project, promise: Promise.resolve({ project }), checkedAt: Date.now(), nextAt: Date.now() + CHECK_INTERVAL, failures: 0 });
+        if (started === cacheGeneration) projectChecks.set(projectCheckKey(origin, project.html), { projectId: project.id, project, promise: Promise.resolve({ project }), checkedAt: Date.now(), nextAt: Date.now() + CHECK_INTERVAL, failures: 0 });
       }
       if (uninstalling) throw new Error('辅助程序正在卸载，请稍候');
       const state = { ...initial, status: 'on', project, frameworks, retryAt: 0, retryCount: 0 };
@@ -6729,7 +7960,13 @@ if (typeof module !== 'undefined' && module.exports) {
           const restored = await writeState(tabId, { ...state, status: 'on', retryAt: 0, retryCount: 0, error: '' });
           return sender?.frameId > 0 ? {} : watchState(restored);
         }
-      } catch (error) { await pause(tabId, error.message); throw error; }
+      } catch (error) {
+        // 旧文档的检查可能在刷新提交后才报错。保留原项目，由排队中的导航事件核对服务。
+        const current = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+        if (current?.documentId !== frame.documentId) return {};
+        await pause(tabId, error.message);
+        throw error;
+      }
       return sender?.frameId > 0 ? {} : watchState(state);
     }
     if (sender?.frameId > 0) return {};
@@ -6742,9 +7979,10 @@ if (typeof module !== 'undefined' && module.exports) {
     return (await chrome.tabs.query({})).filter((tab) => policy.pageKey(tab.pendingUrl || tab.url) === origin);
   }
 
-  async function setOriginEnabled(tabId, origin, enabled) {
+  async function setOriginEnabled(tabId, origin, enabled, saved) {
     await assertTarget(tabId, origin, true);
     await chrome.storage.local.set({ [policy.ORIGIN_PREFIX + origin]: enabled });
+    saved();
     if (!enabled) {
       projectChecks.delete(origin);
       projectChecks.delete(projectCheckKey(origin, true));
@@ -6766,7 +8004,7 @@ if (typeof module !== 'undefined' && module.exports) {
     return current?.value || {};
   }
 
-  function toggleOrigin(tabId, origin, enabled) {
+  function toggleOrigin(tabId, origin, enabled, saved) {
     return lock(`origin:${origin}`, async () => {
       const toggle = { enabled };
       originToggles.set(origin, toggle);
@@ -6774,7 +8012,7 @@ if (typeof module !== 'undefined' && module.exports) {
       notify();
       try {
         toggle.previousEnabled = await originEnabled(origin);
-        return await setOriginEnabled(tabId, origin, enabled);
+        return await setOriginEnabled(tabId, origin, enabled, saved);
       } finally {
         originToggles.delete(origin);
         notify();
@@ -6795,15 +8033,20 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   async function resolvePageSource(source, state, scripts) {
+    const started = cacheGeneration;
     if (source?.vueElement?.length && !source.line) {
       const request = { origin: state.origin, projectId: state.project.id, file: source.file };
       const key = `${state.project.id}:${source.file}`;
       const previous = vueIndexes.get(key);
-      const fallback = () => IDTComponentSources.resolveComponentSource(source, state.origin, scripts);
+      const fallback = () => {
+        checkCache(started);
+        return IDTComponentSources.resolveComponentSource(source, state.origin, scripts);
+      };
       let part;
       try { part = await nativeRequest('readVueSource', { ...request, revision: previous?.revision }); }
       catch (_) { return fallback(); /* 某一层依赖缺少原始 .vue 文件时，仍可使用其他组件的位置。 */ }
       const { file, revision, size } = part;
+      checkCache(started);
       vueIndexes.delete(key);
       if (size > MAX_HTML_BYTES) return fallback();
       let index = previous?.revision === revision ? previous.index : null;
@@ -6821,6 +8064,7 @@ if (typeof module !== 'undefined' && module.exports) {
         try { index = IDTVueSource.indexVueTemplate(code); }
         catch (_) { return fallback(); }
       }
+      checkCache(started);
       let bytes = [...vueIndexes.values()].reduce((sum, entry) => sum + entry.size, 0);
       while (vueIndexes.size && (vueIndexes.size >= 8 || bytes + size > MAX_HTML_BYTES)) {
         const oldest = vueIndexes.keys().next().value;
@@ -6841,6 +8085,7 @@ if (typeof module !== 'undefined' && module.exports) {
       throw error;
     }
     const { file, revision, size } = part;
+    checkCache(started);
     htmlIndexes.delete(source.htmlUrl);
     let index = previous?.file === file && previous.revision === revision && previous.encoding === source.encoding ? previous.index : null;
     if (!index && size <= MAX_HTML_BYTES) {
@@ -6858,6 +8103,7 @@ if (typeof module !== 'undefined' && module.exports) {
       index = IDTHtmlSource.indexHtml(html);
     }
     if (index) {
+      checkCache(started);
       let cachedBytes = [...htmlIndexes.values()].reduce((sum, entry) => sum + entry.size, 0);
       while (htmlIndexes.size >= 4 || cachedBytes + size > MAX_HTML_BYTES) {
         const oldest = htmlIndexes.keys().next().value;
@@ -6871,6 +8117,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   async function inspect(sender, payload) {
+    const started = cacheGeneration;
     const tabId = sender.tab?.id;
     const state = await readState(tabId);
     if (state.status !== 'on' || state.generation !== payload.generation || !policy.matchesPage(state.origin, sender.url)) throw new Error('当前页面的组件定位已停止');
@@ -6892,6 +8139,7 @@ if (typeof module !== 'undefined' && module.exports) {
       }
     }
     const id = token();
+    checkCache(started);
     let entries = snapshots.get(tabId);
     if (!entries) { entries = new Map(); snapshots.set(tabId, entries); }
     const entry = { generation: state.generation, documentId: sender.documentId, frameId: sender.frameId || 0, created: Date.now(), rawComponents: result.components, scripts: result.scripts };
@@ -6908,6 +8156,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   async function useSnapshot(sender, payload, action) {
+    const started = cacheGeneration;
     const tabId = sender.tab?.id;
     const state = await readState(tabId);
     const entry = snapshots.get(tabId)?.get(payload.snapshotId);
@@ -6924,6 +8173,7 @@ if (typeof module !== 'undefined' && module.exports) {
     try {
       assertHostReady(await readyHost());
       let result;
+      checkCache(started);
       if (action === 'agentSource') entry.agentAttempted = true;
       try { result = await nativeRequest(action, { origin: state.origin, projectId: state.project.id, source, ...taskOptions }); }
       catch (error) {
@@ -6937,6 +8187,7 @@ if (typeof module !== 'undefined' && module.exports) {
         if (openingState.status !== 'on') throw Object.assign(new Error('正在等待开发服务恢复，恢复后会自动启用定位。'), { code: 'COMPONENT_SERVER_OFFLINE' });
         const frame = await chrome.webNavigation.getFrame({ tabId, frameId: sender.frameId || 0 });
         if (entry.documentId && entry.documentId !== frame?.documentId) throw new Error('页面已经切换，请重新选择组件');
+        checkCache(started);
         const rawSource = entry.rawComponents?.[payload.index]?.source;
         const refreshedSource = rawSource ? await resolvePageSource(rawSource, openingState, entry.scripts) : source;
         if (!refreshedSource?.file) throw new Error('此组件尚未提供源码位置');
@@ -6968,7 +8219,7 @@ if (typeof module !== 'undefined' && module.exports) {
     }
   }
 
-  async function handle(msg, sender) {
+  async function handle(msg, sender, saved = () => {}) {
     const payload = msg.payload || {};
     if (msg.type === 'COMPONENT_DOCUMENT_READY') {
       if (!sender.tab?.id) return {};
@@ -7040,6 +8291,7 @@ if (typeof module !== 'undefined' && module.exports) {
       case 'COMPONENT_CLEAR_EDITOR': {
         assertHostReady(await readyHost());
         const result = await nativeRequest('clearEditor');
+        saved();
         if ((await policy.getSettings()).clickAction === 'open') await pauseAll('请先选择编辑器，再启动当前页面');
         return result;
       }
@@ -7047,6 +8299,7 @@ if (typeof module !== 'undefined' && module.exports) {
         const previousSettings = await policy.getSettings();
         const settings = policy.normalizeSettings(payload);
         await chrome.storage.local.set({ [policy.SETTINGS_KEY]: settings });
+        saved();
         // 编辑器和发送偏好由后台在提交时读取，保存时保留页面中的草稿。
         if (['clickAction', 'origins', 'openShortcut', 'menuShortcut'].every((key) => JSON.stringify(previousSettings[key]) === JSON.stringify(settings[key]))) return { settings };
         const all = await chrome.storage.session.get(null);
@@ -7066,15 +8319,22 @@ if (typeof module !== 'undefined' && module.exports) {
         }
         return { settings };
       }
-      case 'COMPONENT_START': return toggleOrigin(payload.tabId, payload.origin, true);
-      case 'COMPONENT_STOP': return toggleOrigin(payload.tabId, payload.origin, false);
+      case 'COMPONENT_START': return toggleOrigin(payload.tabId, payload.origin, true, saved);
+      case 'COMPONENT_STOP': return toggleOrigin(payload.tabId, payload.origin, false, saved);
       default: throw new Error('未知组件定位操作');
     }
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     if (!msg?.type?.startsWith('COMPONENT_') || msg.type === 'COMPONENT_STATE_CHANGED') return false;
-    handle(msg, sender).then((result) => respond({ ...result, ok: true })).catch((error) => respond({ ok: false, error: error.message }));
+    // 开关和设置落盘后，识别项目、安装脚本仍可能失败。界面继续显示运行错误。
+    let persisted = false;
+    const run = () => handle(msg, sender, () => { persisted = true; });
+    const key = ['COMPONENT_CHOOSE_EDITOR', 'COMPONENT_CLEAR_EDITOR'].includes(msg.type) ? 'editor'
+      : msg.type === 'COMPONENT_SAVE_SETTINGS' ? policy.SETTINGS_KEY : '';
+    const operation = key ? lock(key, run) : run();
+    operation.then(result => respond({ ...result, ok: true }))
+      .catch(error => respond({ ok: false, error: error.message, persisted }));
     return true;
   });
   chrome.tabs.onRemoved.addListener((tabId) => { snapshots.delete(tabId); chrome.storage.session.remove(tabKey(tabId)).catch(() => {}); });
@@ -7114,6 +8374,67 @@ if (typeof module !== 'undefined' && module.exports) {
   chrome.runtime.onStartup.addListener(() => { restoreEnabledTabs().catch(() => {}); });
   chrome.runtime.onInstalled.addListener(() => { restoreEnabledTabs().catch(() => {}); });
   ns.componentInspectorBackground = { readState, handle, nativeRequest };
+})();
+
+
+/* ===== src/background/plugin-cache.js ===== */
+/* 全插件清理。通过版本通知所有窗口，网页日志另外逐页确认。 */
+(() => {
+  'use strict';
+  const bg = globalThis.InternalDevToolkitBg;
+  const common = globalThis.InternalDevToolkit;
+  let pending;
+
+  async function clearTab({ id, url, discarded }) {
+    if (discarded || id == null || !/^(https?|file):/.test(url || '')) return;
+    let timer;
+    try {
+      const result = await Promise.race([
+        chrome.tabs.sendMessage(id, { type: 'CLEAR_REQUEST_LOG' }, { frameId: 0 }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('网页未响应')), 5000);
+        }),
+      ]);
+      if (!result?.ok) throw new Error('网页未确认清理结果');
+    } catch (error) {
+      // 受限页面、未注入脚本的页面和已关闭的标签页没有可清理的日志。
+      if (/Receiving end does not exist|No tab with id|Frame with ID .* was removed/i.test(error.message)) return;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function clearAll() {
+    const failedModules = [];
+    async function attempt(label, action) {
+      try { await action(); }
+      catch (_) { failedModules.push(label); }
+    }
+    const revision = crypto.randomUUID();
+    await Promise.all([
+      attempt('师生关系', () => common.quickLoginStateStorage.clearAllQueryCaches(revision)),
+      attempt('高校和 APP 列表', () => chrome.storage.local.set({ pluginListRevision: revision })),
+      attempt('组件定位', () => common.clearComponentCache()),
+      attempt('接口捕获日志', async () => {
+        // 冻结的文档收不到标签页消息。先保存清理时间，供恢复时过滤旧记录和迟到响应。
+        await chrome.storage.local.set({ pluginLogClearedAt: Date.now() });
+        const tabs = await chrome.tabs.query({});
+        const results = await Promise.allSettled(tabs.map(clearTab));
+        // 在所有标签页回应后通知面板，阻止先前的轮询结果重新填入。
+        await chrome.storage.local.set({ pluginLogRevision: revision });
+        if (results.some(result => result.status === 'rejected')) throw new Error('部分网页清理失败');
+      }),
+    ]);
+    return { ok: !failedModules.length, failedModules, error: failedModules.length ? '请重试未完成的清理' : '' };
+  }
+
+  bg.pluginCache = {
+    clear() {
+      pending ||= clearAll().finally(() => { pending = null; });
+      return pending;
+    },
+  };
 })();
 
 
@@ -7172,6 +8493,17 @@ if (typeof module !== 'undefined' && module.exports) {
     console.log('[内部开发工具箱] Background 初始化完成，当前项目:', commonNs.currentProject.getName());
   })();
   ns.ready.catch((err) => console.error('[内部开发工具箱] Background 初始化失败:', err));
+
+  // 以输入时间区分各侧栏的版本。异步保存返回时再检查一次，旧请求不得覆盖后来的编辑。
+  const tokenEdits = new Map();
+  function tokenEdit(module, payload) {
+    const at = payload?.editedAt;
+    if (!Number.isFinite(at)) return;
+    tokenEdits.set(module, Math.max(at, tokenEdits.get(module) || 0));
+    return () => {
+      if (at < tokenEdits.get(module)) throw new Error('其他窗口已有更新的凭证，请核对后重新编辑');
+    };
+  }
 
   function handleMessage(msg, _sender, sendResponse) {
     if (!msg || !msg.type) return false;
@@ -7350,7 +8682,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
     if (msg.type === 'GET_QUICK_LOGIN_RECENT' && ns.quickLogin) {
       ns.quickLogin
-        .getRecent()
+        .getRecent(msg.payload)
         .then((records) => sendResponse({ ok: true, records }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
@@ -7366,7 +8698,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
     if (msg.type === 'OPEN_LOGIN_URL' && ns.quickLogin) {
       ns.quickLogin
-        .openLoginUrl(msg.payload.url, { reuseCurrentTab: msg.payload.reuseCurrentTab })
+        .openLoginUrl(msg.payload.url, msg.payload)
         .then((result) => sendResponse({ ok: true, tabId: result.tabId, reused: result.reused }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
@@ -7417,7 +8749,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
     if (msg.type === 'OTHER_SAVE_TOKEN' && ns.otherLogin) {
       ns.otherLogin
-        .saveToken(msg.payload?.token || '', msg.payload?.user || null)
+        .saveToken(msg.payload?.token || '', msg.payload?.user || null, tokenEdit('other', msg.payload))
         .then((state) => sendResponse({ ok: true, ...state }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
@@ -7425,7 +8757,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
     if (msg.type === 'OTHER_CLEAR_TOKEN' && ns.otherLogin) {
       ns.otherLogin
-        .clearToken()
+        .clearToken(tokenEdit('other', msg.payload))
         .then(() => sendResponse({ ok: true }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
@@ -7466,11 +8798,11 @@ if (typeof module !== 'undefined' && module.exports) {
       const handlers = {
         APP_LIST_SCHOOLS: (p) => ns.appLogin.listSchools(p),
         APP_LOGIN: (p) => ns.appLogin.loginAndInject(p),
-        APP_GET_CREDENTIALS: () => ns.appLogin.getCredentials(),
+        APP_GET_CREDENTIALS: (p) => ns.appLogin.getCredentials(p),
         APP_SAVE_CREDENTIALS: (p) => ns.appLogin.saveCredentials(p || {}),
         APP_GET_TOKEN: () => ns.appLogin.getToken(),
-        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null),
-        APP_CLEAR_TOKEN: () => ns.appLogin.clearToken(),
+        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null, null, { checkEdit: tokenEdit('app', p) }),
+        APP_CLEAR_TOKEN: (p) => ns.appLogin.clearToken({ checkEdit: tokenEdit('app', p) }),
         APP_GET_HISTORY: async () => ({ records: await ns.appLogin.getHistory() }),
         APP_DELETE_HISTORY: (p) => ns.appLogin.deleteHistory(p),
       };
@@ -7682,15 +9014,49 @@ if (typeof module !== 'undefined' && module.exports) {
     return false;
   }
 
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (typeof msg?.adminSessionId !== 'string') return handleMessage(msg, sender, sendResponse);
-    commonNs.adminLoginHistory.getSession().then((session) => {
-      if ((session?.id || '') !== msg.adminSessionId) {
-        sendResponse({ ok: false, error: '后台账号已切换，请重新查询' });
-        return;
+  const adminActions = new Set(['LOGIN_API', 'VERIFY_LOGIN_API', 'APPLY_ADMIN_LOGIN_HISTORY', 'INJECT_ADMIN_TOKEN']);
+  const relationActions = new Set(['SAVE_CLOSING_QUERY', 'QUICK_LOGIN', 'RESOLVE_USER_SESSION', 'OPEN_LOGIN_URL',
+    'GET_QUICK_LOGIN_RECENT', 'DELETE_QUICK_LOGIN_RECENT']);
+
+  async function dispatch(msg, sender, reply) {
+    await ns.ready;
+    const env = commonNs.adminEnvironment;
+    const payload = { ...msg.payload };
+    if (msg.type === 'GET_ADMIN_ENVIRONMENT') return reply({ ok: true, scope: env.current() });
+    if (msg.type === 'SET_ADMIN_ENVIRONMENT') {
+      if (!payload.scope) throw new Error('缺少原后台环境，请重试');
+      return reply({ ok: true, scope: await env.switchTo(payload.environment, payload.scope) });
+    }
+    if (msg.type === 'CLEAR_PLUGIN_CACHE') return reply(await ns.pluginCache.clear());
+    if (msg.type === 'REFRESH_BASE_URL') await env.assertCurrent(payload.scope);
+    const relation = relationActions.has(msg.type) || msg.type.startsWith('FETCH_') || payload.source === 'relations';
+    if (relation || adminActions.has(msg.type)) {
+      const context = await env.assertMessage(msg);
+      payload.scope = context.scope;
+      payload.adminSessionId = context.sessionId;
+      if (relation) {
+        payload.cacheRevision ??= msg.cacheRevision;
+        if (typeof payload.cacheRevision !== 'string' ||
+            (msg.cacheRevision !== undefined && payload.cacheRevision !== msg.cacheRevision)) {
+          throw new Error('查询已过期，请重新查询');
+        }
+        await commonNs.quickLoginStateStorage.assertContext(payload);
       }
-      if (!handleMessage(msg, sender, sendResponse)) sendResponse({ ok: false, error: '不支持的查询请求' });
-    }).catch((error) => sendResponse({ ok: false, error: error.message }));
+    }
+    if (msg.type === 'SAVE_CLOSING_QUERY') {
+      const store = commonNs.quickLoginStateStorage;
+      await store.save(payload.snapshot, payload);
+      return reply({ ok: true });
+    }
+    if (sender.tab?.windowId != null && !(msg.type === 'OPEN_LOGIN_URL' && payload.actionId)) {
+      payload.windowId = sender.tab.windowId;
+    }
+    if (!handleMessage({ ...msg, payload }, sender, reply)) reply({ ok: false, error: '不支持的请求' });
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (typeof msg?.type !== 'string' || msg.type.startsWith('COMPONENT_')) return false;
+    dispatch(msg, sender, sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   });
 })();

@@ -14,7 +14,7 @@
     }
   }
 
-  async function injectActiveTab({ token, siteToken, userInfo, origin }) {
+  async function injectActiveTab({ token, siteToken, userInfo, origin }, context) {
     const cleanToken = String(token || '').replace(/^Bearer\s+/i, '').trim();
     if (!cleanToken) throw new Error('尚未获取后台 Token，请先登录或填写 Token');
     const loginOrigin = httpOrigin(origin);
@@ -23,7 +23,7 @@
       throw new Error('当前环境不支持向网站注入 Token');
     }
 
-    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const tabs = await chrome.tabs.query(context.windowId == null ? { active: true, lastFocusedWindow: true } : { active: true, windowId: context.windowId });
     const tab = tabs.find((item) => item.id && item.active);
     if (!tab) return { injected: false, reason: 'no-active-tab' };
     const targetOrigin = httpOrigin(tab.pendingUrl || tab.url);
@@ -38,7 +38,7 @@
     const sessionToken = storedSiteToken.replace(/^Bearer\s+/i, '').trim() === cleanToken
       ? storedSiteToken
       : `Bearer ${cleanToken}`;
-    const results = await chrome.scripting.executeScript({
+    const execute = () => chrome.scripting.executeScript({
       target: { tabId: tab.id, frameIds: [0] },
       world: 'MAIN',
       func: (expectedOrigin, sessionToken, cleanToken, userInfo) => {
@@ -66,6 +66,11 @@
       },
       args: [targetOrigin, sessionToken, cleanToken, userInfo || null],
     });
+    const env = commonNs.adminEnvironment;
+    const results = await env.exclusive(async () => {
+      await env.capture(context);
+      return execute();
+    });
     const result = results?.find((item) => item.frameId === 0)?.result;
     if (!result) throw new Error('网站未完成 Token 注入，请重试');
     if (result.reason === 'missing-user-info') {
@@ -74,21 +79,23 @@
     return { ...result, tabId: tab.id };
   }
 
-  async function autoInject(state) {
+  async function autoInject(state, context) {
     try {
-      return await injectActiveTab(state);
+      const active = await commonNs.adminEnvironment.capture(context);
+      commonNs.token.assertSource(state, active.baseUrl);
+      return await injectActiveTab(state, { ...active, windowId: context?.windowId });
     } catch (error) {
       // 登录和保存已完成，页面注入失败不应要求用户重新验证登录。
       return { injected: false, error: error.message || '自动注入失败' };
     }
   }
 
-  async function injectStoredToken({ projectId, baseUrl } = {}) {
-    const state = await commonNs.token.getToken(projectId);
-    const result = await injectActiveTab({
-      ...state,
-      origin: state.origin || baseUrl || commonNs.currentProject.getBaseUrl(),
-    });
+  async function injectStoredToken(options = {}) {
+    const active = await commonNs.adminEnvironment.capture(options);
+    const state = await commonNs.token.getToken(active.scope);
+    if (!state.token) throw new Error('尚未获取后台 Token，请先登录或填写 Token');
+    commonNs.token.assertSource(state, active.baseUrl);
+    const result = await injectActiveTab(state, { ...active, windowId: options.windowId });
     if (!result.injected) {
       const errors = {
         'no-active-tab': '未找到当前激活的网站',

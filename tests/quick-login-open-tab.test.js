@@ -56,7 +56,7 @@ async function run() {
   reset([{ id: 11, active: true, url: 'https://tenant.example.test/home/index' }]);
   let result = await openLoginUrl('https://tenant.example.test/?token=abc', { reuseCurrentTab: true });
   assert.deepEqual(result, { tabId: 11, reused: true }, '同源应复用当前标签页');
-  assert.deepEqual(queries, [{ active: true, lastFocusedWindow: true }], '只应查询当前窗口的活动标签页');
+  assert.deepEqual(queries, [{ active: true, currentWindow: true }], '只应查询当前窗口的活动标签页');
   assert.deepEqual(updates, [{ tabId: 11, url: 'https://tenant.example.test/?token=abc', active: true }]);
   assert.equal(creates.length, 0, '同源时不得新开标签页');
 
@@ -107,6 +107,42 @@ async function run() {
   result = await openLoginUrl('https://tenant.example.test/?token=abc', { reuseCurrentTab: true });
   assert.equal(result.reused, false);
   assert.equal(creates.length, 1, '查询失败应回退为新开标签页');
+
+  const selected = { tenantId: 'a', selectedTenantId: 'a', tenantOrigin: 'https://a.test:8443/home' };
+  const target = 'https://reviews.test/eval';
+  reset([{ id: 14, url: 'https://a.test:8443/course' }]);
+  assert.deepEqual(await openLoginUrl(target, selected), { tabId: 14, reused: true });
+  assert.equal(updates[0].url, target);
+  for (const url of ['https://a.test:8444', 'https://a.test.evil.test:8443', 'http://a.test:8443', target, '']) {
+    reset([{ id: 15, url }]);
+    assert.equal((await openLoginUrl(target, selected)).reused, false);
+    assert.equal(creates.length, 1);
+    assert.equal(updates.length, 0);
+  }
+  reset([{ id: 17, url: selected.tenantOrigin }]);
+  for (const options of [{ tenantId: 'b' }, { tenantOrigin: '' }, { tenantOrigin: 'https://fake@a.test:8443' }]) {
+    assert.equal((await openLoginUrl(target, { ...selected, ...options, reuseCurrentTab: true })).reused, false);
+  }
+  reset([{ id: 18, url: 'http://localhost:5173/home' }]);
+  const local = { ...selected, env: 'dev', localPort: '5173' };
+  assert.equal((await openLoginUrl(target, local)).reused, true);
+  assert.equal((await openLoginUrl(target, { ...local, localPort: '5174' })).reused, false);
+  reset([{ id: 19, url: selected.tenantOrigin }]);
+  queryError = '受限';
+  assert.equal((await openLoginUrl(target, selected)).reused, false);
+  assert.equal(creates.length, 1);
+
+  const first = { id: 14, active: true, url: selected.tenantOrigin };
+  for (const changed of [{ ...first, id: 15 }, { ...first, active: false },
+    { ...first, pendingUrl: 'https://other.test/' }, { ...first, url: 'https://other.test/' }]) {
+    reset([first]);
+    InternalDevToolkit.adminEnvironment = { exclusive(run) { activeTabs = [changed]; return run(); } };
+    assert.equal((await openLoginUrl(target, { ...selected, windowId: 9 })).reused, false);
+    assert.deepEqual(queries, Array(2).fill({ active: true, windowId: 9 }));
+    assert.deepEqual(updates, []);
+    assert.deepEqual(creates, [{ url: target, active: true, windowId: 9 }]);
+  }
+  delete InternalDevToolkit.adminEnvironment;
 
   // 地址校验保持不变
   reset();

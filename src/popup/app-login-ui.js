@@ -68,13 +68,10 @@
     };
   }
 
-  const APP_ERROR_AUTO_HIDE_MS = 3200;
   const HISTORY_PAGE_SIZE = 5;
 
   function setStatus(text, kind) {
-    ns.ui.toast(text, kind, {
-      duration: kind === 'err' ? APP_ERROR_AUTO_HIDE_MS : undefined,
-    });
+    ns.ui.toast(text, kind);
   }
 
   function formatLoginError(error) {
@@ -152,7 +149,9 @@
   }
 
   // ── Token ──
+  let tokenEditor;
   async function renderToken() {
+    const version = tokenEditor?.revision;
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     if (!tokenEl || !tokenWrap) return;
@@ -177,6 +176,12 @@
       }
     } catch (_) {}
 
+    if (version === tokenEditor?.revision && !tokenEditor?.dirty) showToken(tokenState);
+  }
+
+  function showToken(tokenState) {
+    const tokenEl = $('tokenValue');
+    const tokenWrap = $('tokenWrap');
     lastSavedToken = tokenState.token || '';
     if (document.activeElement !== tokenEl) {
       setEditableText(tokenEl, lastSavedToken);
@@ -216,32 +221,6 @@
     }
   }
 
-  async function onTokenBlur() {
-    const tokenEl = $('tokenValue');
-    if (!tokenEl) return;
-    const next = getEditableText(tokenEl).trim();
-    if (next === lastSavedToken) {
-      await renderToken();
-      return true;
-    }
-    try {
-      if (!next) {
-        await messages.sendToBackground({ type: 'APP_CLEAR_TOKEN' });
-        setStatus('Token 已清除', 'ok');
-      } else {
-        await messages.sendToBackground({
-          type: 'APP_SAVE_TOKEN',
-          payload: { token: next },
-        });
-        setStatus('Token 已保存', 'ok');
-      }
-      await renderToken();
-      return true;
-    } catch (err) {
-      setStatus(`保存失败: ${err.message}`, 'err');
-      return false;
-    }
-  }
 
   // ── 学校列表 ──
   // 模糊匹配：按空格分词，所有分词都命中 tenantName 即算匹配
@@ -316,7 +295,9 @@
     }, 150);
   }
 
+  let schoolRevision = 0;
   async function loadSchools() {
+    const revision = ++schoolRevision;
     const siteUrl = ($('siteUrl')?.value || '').trim();
     if (!siteUrl) {
       state.schools = [];
@@ -330,6 +311,7 @@
         type: 'APP_LIST_SCHOOLS',
         payload: { siteUrl },
       });
+      if (revision !== schoolRevision) return;
       if (!res || !res.ok) throw new Error(res?.error || '获取学校列表失败');
       state.schools = Array.isArray(res.schools) ? res.schools : [];
       state.schoolsLoaded = true;
@@ -344,6 +326,7 @@
       if (search && target) search.value = target.tenantName || '';
       setStatus('', '');
     } catch (err) {
+      if (revision !== schoolRevision) return;
       state.schools = [];
       state.selectedSchool = null;
       state.schoolsLoaded = false;
@@ -650,7 +633,10 @@
     btn.innerHTML = '<span class="spinner" aria-hidden="true"></span>';
 
     try {
+      const revision = schoolRevision;
+      const view = ns.workspaceUi?.viewVersion;
       const record = await findHistoryRecord(siteUrl, account, tenantId);
+      if (state.loading || revision !== schoolRevision || view !== ns.workspaceUi?.viewVersion) return;
       if (!record?.password) {
         setStatus('历史记录缺少密码，请重新填写后登录', 'err');
         return;
@@ -759,31 +745,40 @@
         setStatus(`复制失败: ${err.message}`, 'err');
       }
     });
-    $('appClearTokenToolBtn')?.addEventListener('click', async () => {
-      try {
-        await messages.sendToBackground({ type: 'APP_CLEAR_TOKEN' });
-        await renderToken();
-        setStatus('Token 已清空', 'ok');
-      } catch (err) {
-        setStatus(`清除失败: ${err.message}`, 'err');
-      }
-    });
-
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     if (tokenEl && tokenWrap) {
       tokenEl.addEventListener('input', () => {
         syncEditableState(tokenEl, tokenWrap, getEditableText(tokenEl).trim());
       });
-      tokenEl.addEventListener('blur', onTokenBlur);
+      tokenEditor = ns.ui.bindTokenEditor({
+        input: tokenEl, saved: () => lastSavedToken, apply: showToken,
+        saveType: 'APP_SAVE_TOKEN', clearType: 'APP_CLEAR_TOKEN',
+      });
+      $('appClearTokenToolBtn')?.addEventListener('click', async () => {
+        setEditableText(tokenEl, '');
+        tokenEl.dispatchEvent(new Event('input'));
+        await tokenEditor.save();
+      });
     }
   }
 
   async function init() {
     if (initialized) return;
     initialized = true;
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !changes.pluginListRevision) return;
+      schoolRevision++;
+      activationPromise = null;
+      state.schools = [];
+      state.selectedSchool = null;
+      state.schoolsLoaded = false;
+      $('schoolSearch').value = '';
+      $('schoolList').replaceChildren();
+      collapseSchoolList();
+    });
     bindEvents();
-    ns.workspaceUi?.registerBeforeLeave('app-token', onTokenBlur);
+    ns.workspaceUi?.registerBeforeLeave('app-token', () => tokenEditor?.leave());
     await Promise.all([renderCredentials(), renderToken(), renderHistory()]);
   }
 
@@ -799,6 +794,8 @@
   ns.appLoginUi = {
     init,
     activate,
+    flushPersistedState: () => tokenEditor?.flush(),
+    get editVersion() { return tokenEditor?.revision || 0; },
     renderToken,
     renderCredentials,
     renderHistory,

@@ -15,6 +15,19 @@ async function testOtherAppsMessage() {
         async migrateOldStorageKeys() {},
         getName() { return 'test'; },
       },
+      adminEnvironment: {
+        async assertMessage({ payload }) {
+          assert.equal(payload.scope.environment, 'test');
+          return { scope: payload.scope, sessionId: 'fake' };
+        },
+        async capture(options) { return { scope: options.scope, sessionId: 'fake' }; },
+      },
+      quickLoginStateStorage: {
+        async assertContext(options) {
+          assert.equal(options.adminSessionId, 'fake');
+          assert.equal(options.cacheRevision, 'current');
+        },
+      },
       token: { getToken() { throw new Error('不得读取后台 token'); } },
     },
     InternalDevToolkitBg: {
@@ -31,7 +44,7 @@ async function testOtherAppsMessage() {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/background', file), 'utf8'), context);
   }
   const payload = { origin: 'https://tenant.example.test', aiToken: 'selected-user-token' };
-  const send = (value = payload) => new Promise(resolve => listener({ type: 'FETCH_OTHER_APPS', payload: value }, {}, resolve));
+  const send = (value = payload) => new Promise(resolve => listener({ type: 'FETCH_OTHER_APPS', payload: { ...value, scope: { environment: 'test' }, adminSessionId: 'fake', cacheRevision: 'current' } }, {}, resolve));
   const result = await send();
   assert.equal(result.ok, true);
   assert.equal(result.res.data[0].name, 'AI评价系统');
@@ -92,6 +105,79 @@ async function loadMessagesWithRuntime(sendMessage) {
     { ok: true, value: 1 },
   );
 
+  const responses = [];
+  const writes = await loadMessagesWithRuntime((message, callback) => responses.push(callback));
+  const slow = writes.sendToBackground({ type: 'COMPONENT_SAVE_SETTINGS' });
+  let completed = false;
+  const saving = writes.flushWrites().then(() => { completed = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(completed, false);
+  responses.shift()({ ok: true });
+  await Promise.all([saving, slow]);
+  const failed = writes.sendToBackground({ type: 'APP_SAVE_TOKEN' });
+  const flush = writes.flushWrites();
+  responses.shift()({ ok: false, error: '模拟写入失败' });
+  await assert.rejects(flush, /模拟写入失败/);
+  await failed;
+  await assert.rejects(writes.flushWrites(), /APP设置保存失败/);
+  const retry = writes.sendToBackground({ type: 'APP_SAVE_TOKEN' });
+  const other = writes.sendToBackground({ type: 'COMPONENT_SAVE_SETTINGS' });
+  assert.deepEqual(writes.writesForReload().map(([, label]) => label), ['APP', '组件定位']);
+  responses.shift()({ ok: true });
+  responses.shift()({ ok: true });
+  await Promise.all([retry, other, writes.flushWrites()]);
+  assert.deepEqual(writes.writesForReload(), []);
+  const peer = await loadMessagesWithRuntime((message, callback) => responses.push(callback));
+  chrome.extension = { getViews: () => [writes, peer].map(messages => ({ InternalDevToolkit: { messages } })) };
+  const send = (client, type, origin) => client.sendToBackground({ type, payload: { origin } });
+  const run = async (client, type, result, origin) => {
+    const operation = send(client, type, origin);
+    responses.shift()(result);
+    await operation;
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const a = 'http://localhost:6134', b = 'http://localhost:6234';
+  const failure = { ok: false, error: '模拟失败' }, ok = { ok: true };
+  await run(writes, 'COMPONENT_START', { ...failure, persisted: true }, a);
+  await writes.flushWrites();
+  await run(writes, 'COMPONENT_STOP', failure, a);
+  await run(writes, 'COMPONENT_START', failure, b);
+  await run(writes, 'COMPONENT_SAVE_SETTINGS', failure);
+  await run(peer, 'COMPONENT_START', ok, a);
+  assert.equal(writes.writesForReload().length, 2);
+  await run(peer, 'COMPONENT_STOP', ok, b);
+  await assert.rejects(writes.flushWrites(), /组件定位/);
+  await run(writes, 'COMPONENT_SAVE_SETTINGS', ok);
+  await writes.flushWrites();
+  for (const [first, second] of [
+    ['COMPONENT_START', 'COMPONENT_STOP'], ['COMPONENT_STOP', 'COMPONENT_START'],
+    ['COMPONENT_CHOOSE_EDITOR', 'COMPONENT_CLEAR_EDITOR'], ['COMPONENT_CLEAR_EDITOR', 'COMPONENT_CHOOSE_EDITOR'],
+    ['APP_SAVE_TOKEN', 'APP_CLEAR_TOKEN'], ['OTHER_CLEAR_TOKEN', 'OTHER_SAVE_TOKEN'],
+  ]) {
+    for (const lateFailure of [true, false]) {
+      const old = send(writes, first, a);
+      const reply = responses.shift();
+      const waiting = writes.flushWrites();
+      await run(peer, second, lateFailure ? ok : failure, a);
+      reply(lateFailure ? failure : ok);
+      await Promise.all([old, waiting]);
+      assert.equal(peer.writesForReload().length, Number(!lateFailure));
+      await run(writes, first, ok, a);
+      await Promise.all([writes.flushWrites(), peer.flushWrites()]);
+    }
+  }
+  await run(writes, 'COMPONENT_CLEAR_EDITOR', failure);
+  await run(peer, 'COMPONENT_CHOOSE_EDITOR', { ...ok, cancelled: true });
+  await assert.rejects(peer.flushWrites(), /组件定位/);
+  await run(writes, 'COMPONENT_CLEAR_EDITOR', ok);
+  await run(writes, 'APP_SAVE_CREDENTIALS', failure);
+  await run(writes, 'APP_SAVE_TOKEN', failure);
+  await run(peer, 'OTHER_CLEAR_TOKEN', ok);
+  assert.equal(writes.writesForReload().length, 2);
+  await run(peer, 'APP_CLEAR_TOKEN', ok);
+  assert.equal(writes.writesForReload().length, 1);
+  await run(peer, 'APP_SAVE_CREDENTIALS', ok);
+  await Promise.all([writes.flushWrites(), peer.flushWrites()]);
   await testOtherAppsMessage();
   console.log('message transport tests passed');
 })().catch((error) => {

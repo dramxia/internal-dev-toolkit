@@ -83,7 +83,7 @@ async function until(check, message, timeout = 15000) {
       nativeFixture, await read('src/background/component-inspector.js'),
     ].join('\n'));
     await fs.writeFile(path.join(extension, 'component-inspector.js'), [
-      await read('src/common/component-settings.js'), await read('src/inspector/content.js'),
+      await read('src/common/component-settings.js'), await read('src/common/toast.js'), await read('src/inspector/content.js'),
     ].join('\n'));
     await fs.writeFile(path.join(extension, 'component-document-ready.js'), await read('src/inspector/document-ready.js'));
     context = await chromium.launchPersistentContext(path.join(root, 'profile'), {

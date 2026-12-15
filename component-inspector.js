@@ -99,6 +99,104 @@
 })();
 
 
+/* ===== src/common/toast.js ===== */
+/* 侧栏、网页、定位浮层与开发者工具共用的悬浮提示。 */
+(() => {
+  'use strict';
+
+  const ns = globalThis.InternalDevToolkit || (globalThis.InternalDevToolkit = {});
+  // 网页脚本和定位脚本可能在同一个标签页先后注入。
+  if (ns.toast) return;
+
+  const durations = { ok: 1800, info: 2200, err: 3200 };
+  let sheet;
+  function applyStyle(root) {
+    if (!sheet) {
+      sheet = new CSSStyleSheet();
+      sheet.replaceSync(`
+        .idt-toast {
+          box-sizing: border-box;
+          position: fixed;
+          top: 12px;
+          left: 50%;
+          z-index: 2147483647;
+          transform: translateX(-50%);
+          width: max-content;
+          max-width: min(520px, calc(100vw - 24px));
+          padding: 9px 16px;
+          border: 1px solid rgba(74,124,89,.16);
+          border-radius: 18px;
+          background: rgba(253,254,252,.96);
+          color: #46584b;
+          box-shadow: 0 2px 6px rgba(28,46,32,.04), 0 8px 24px rgba(28,46,32,.12);
+          backdrop-filter: blur(12px);
+          font: 500 12px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+          text-align: center;
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+          pointer-events: none;
+          opacity: 0;
+        }
+        .idt-toast.show { opacity: 1; }
+        .idt-toast.ok { background: rgba(240,245,238,.96); color: #3f6b4e; border-color: rgba(74,124,89,.26); }
+        .idt-toast.err { background: rgba(253,245,241,.96); color: #9e4423; border-color: rgba(176,85,47,.26); }
+      `);
+    }
+    if (!root.adoptedStyleSheets.includes(sheet)) root.adoptedStyleSheets.push(sheet);
+  }
+
+  // mount 返回已挂载的节点。固定容器只清空内容，临时容器由 unmount 回收。
+  function create(mount, unmount) {
+    let active = null;
+    function clear() {
+      if (!active) return;
+      const { element, timer } = active;
+      active = null;
+      clearTimeout(timer);
+      window.removeEventListener('pagehide', clear);
+      element.classList.remove('show', 'ok', 'err');
+      element.textContent = '';
+      unmount?.(element);
+    }
+
+    function show(text, kind, options) {
+      const message = String(text ?? '').trim();
+      if (!message) return clear();
+      if (active && !active.element.isConnected) clear();
+      const element = active?.element || mount();
+      if (!element) return;
+      if (active) clearTimeout(active.timer);
+      else {
+        applyStyle(element.getRootNode());
+        element.setAttribute('role', 'status');
+        element.setAttribute('aria-live', 'polite');
+        window.addEventListener('pagehide', clear);
+      }
+
+      const type = kind === 'ok' || kind === 'err' ? kind : 'info';
+      element.classList.remove('ok', 'err');
+      if (type !== 'info') element.classList.add(type);
+      element.classList.add('idt-toast', 'show');
+      element.textContent = message;
+
+      // 超出浏览器定时器范围的值会溢出，导致提示一闪而过。
+      const ms = options?.duration;
+      const duration = Number.isInteger(ms) && ms > 0 && ms <= 0x7fffffff ? ms : durations[type];
+      const current = { element };
+      active = current;
+      current.timer = setTimeout(() => {
+        // 即使旧回调已进入任务队列，也只允许最后一次显示的提示关闭。
+        if (active === current) clear();
+      }, duration);
+    }
+    show.clear = clear;
+    return show;
+  }
+
+  ns.toast = { create };
+})();
+
+
 /* ===== src/inspector/content.js ===== */
 /* 按标签页启用的定位界面。样式与交互沿用 click-to-react-component，主题色改为绿色。
  * Copyright (c) 2022 Eric Clemmons, MIT；见 THIRD_PARTY_NOTICES.md。
@@ -113,7 +211,7 @@
   let config, controller, host, shadow, menu, list, arrow;
   let point = null, target = null, highlighted = null, data = null, selected = -1, previousFocus = null;
   let held = false, busy = false, menuOpen = false, epoch = 0;
-  let toastTimer = null, animationFrame = null, indicatorFrame = null, restoreScroll = null;
+  let animationFrame = null, indicatorFrame = null, restoreScroll = null;
   let indicatorState = null;
   let menuEntries = [];
   let draftInput = null, draftStatus = null, draftIndex = -1;
@@ -148,7 +246,6 @@
       copy: ['M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2Z', 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2'],
       check: ['M20 6 9 17l-5-5'],
       send: ['M7 7h10v10', 'M7 17 17 7'],
-      success: ['M9 12l2 2 4-4', 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0'],
     };
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     for (const [key, value] of Object.entries({ width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' })) icon.setAttribute(key, value);
@@ -172,8 +269,6 @@
     style.textContent = `
       :host{color-scheme:light}
       *{box-sizing:border-box} [hidden]{display:none!important}
-      .toast{position:fixed;padding:5px 9px;border-radius:5px;background:#1d3928;color:#fff;font:12px/1.5 -apple-system,sans-serif;max-width:min(460px,calc(100vw - 16px));overflow-wrap:anywhere}
-      .toast{bottom:18px;left:50%;transform:translateX(-50%);box-shadow:0 4px 18px #0002}
       .backdrop{position:fixed;inset:0;pointer-events:auto}
       .menu{all:unset;box-sizing:border-box;position:fixed;outline:0;background:#fff;color:#000;font-weight:bold;overflow:visible;padding:5px;font-size:13px;border-radius:6px;border:none;pointer-events:auto;
         --shadow-elevation-medium:0px 1px 0.8px rgb(0 0 0 / 11%),0px 1.5px 1.1px -1.7px rgb(0 0 0 / 8%),0px 5.1px 3.8px -3.3px rgb(0 0 0 / 5%),0px 15px 11.3px -5px rgb(0 0 0 / 3%);
@@ -198,7 +293,7 @@
       .arrow{position:absolute;background:inherit;width:8px;height:8px;transform:rotate(45deg);pointer-events:none}
       .empty{padding:5px;font-weight:normal}
       /* 任务浮框与 popup.html 的 panel、sage、text、border、error 和 shadow-md 保持一致。 */
-      .draft,.draft-toast{--draft-paper:#FDFEFC;--draft-soft:#F0F5EE;--draft-ink:#1C2E20;--draft-text:#46584B;--draft-muted:#72826F;--draft-line:rgba(74,124,89,.12);--draft-green:#4A7C59;--draft-green-hover:#3F6B4E;--draft-green-ink:#FAFCF8;--draft-tint:#EAF2E8;--draft-error:#B0552F;--draft-shadow:0 2px 6px rgba(28,46,32,.04),0 18px 40px rgba(74,124,89,.10);color-scheme:light;
+      .draft{--draft-paper:#FDFEFC;--draft-soft:#F0F5EE;--draft-ink:#1C2E20;--draft-text:#46584B;--draft-muted:#72826F;--draft-line:rgba(74,124,89,.12);--draft-green:#4A7C59;--draft-green-hover:#3F6B4E;--draft-green-ink:#FAFCF8;--draft-tint:#EAF2E8;--draft-error:#B0552F;--draft-shadow:0 2px 6px rgba(28,46,32,.04),0 18px 40px rgba(74,124,89,.10);color-scheme:light;
         font:400 13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
       .menu.draft{width:min(406px,calc(100vw - 24px));padding:17px 20px 15px;max-height:calc(100vh - 24px);overflow:auto;border:1px solid var(--draft-line);border-radius:22px;background:var(--draft-paper);color:var(--draft-ink);box-shadow:var(--draft-shadow);filter:none}
       .draft>.arrow{display:none}.draft .list{max-height:none;overflow:visible}
@@ -230,8 +325,6 @@
       .draft-hint{font-size:11px;color:var(--draft-muted);line-height:1.65}.draft-hint span{display:block}
       .draft button.draft-send{display:inline-flex;justify-content:center;align-items:center;gap:7px;min-height:34px;padding:7px 14px;border:0;border-radius:11px;background:var(--draft-green);color:var(--draft-green-ink);font-weight:400;white-space:nowrap;transition:background .16s ease,color .16s ease,opacity .16s ease,transform .16s ease}
       .draft-send:hover:not(:disabled){background:var(--draft-green-hover)}.draft-send:active{transform:translateY(1px)}.draft-send:disabled{opacity:.4}
-      .toast.draft-toast{display:flex;align-items:flex-start;gap:9px;width:max-content;max-width:min(520px,calc(100vw - 32px));padding:11px 16px;background:var(--draft-paper);color:var(--draft-ink);border:1px solid var(--draft-line);border-radius:14px;box-shadow:var(--draft-shadow);font-size:12px}
-      .draft-toast svg{margin-top:2px;color:var(--draft-green);flex:0 0 auto}
       @media(pointer:coarse){.draft textarea{font-size:16px}.draft .draft-icon-button,.draft button.draft-send{min-width:44px;min-height:44px}.draft-address-row{grid-template-columns:minmax(0,1fr) 44px}}
       @media(prefers-reduced-motion:reduce){.draft *{transition:none!important}}
     `;
@@ -295,7 +388,7 @@
   function cleanupInteraction(restoreFocus = true, { keepToast = false } = {}) {
     epoch++;
     const toast = keepToast && shadow?.querySelector('.toast');
-    if (!toast) { clearTimeout(toastTimer); toastTimer = null; }
+    if (!toast) notify.clear();
     cancelAnimationFrame(animationFrame); cancelAnimationFrame(indicatorFrame);
     animationFrame = indicatorFrame = null;
     stopDraftDrag(); draftPosition = null;
@@ -317,17 +410,17 @@
     } else removeOverlay();
     if (restoreFocus && focus?.isConnected) focus.focus?.({ preventScroll: true });
   }
-  function notify(message, task = false) {
+  const notify = globalThis.InternalDevToolkit.toast.create(() => {
     ensureOverlay();
-    shadow.querySelector('.toast')?.remove();
-    const toast = node('div', task ? 'toast draft-toast' : 'toast');
-    if (task) toast.append(draftIcon('success'), node('span', '', message));
-    else toast.textContent = message;
-    toast.setAttribute('role', 'status');
-    shadow.append(toast);
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toast.remove(); if (!held && !menuOpen) removeOverlay(); }, 3200);
-  }
+    const element = node('div', 'toast');
+    shadow.append(element);
+    return element;
+  }, (element) => {
+    const root = element.getRootNode();
+    element.remove();
+    // 提示期间可能又按下了快捷键、打开了菜单或在写草稿。
+    if (root === shadow && !held && !busy && !menuOpen && !highlighted) removeOverlay();
+  });
 
   function hot(event, shortcut) { return policy.matchesShortcut(event, shortcut, pressed); }
   function anyHot(event) { return hot(event, config.openShortcut) || hot(event, config.menuShortcut); }
@@ -654,7 +747,8 @@
         timeout: '自动发送等待超时',
         automation: '自动发送脚本运行失败',
       };
-      notify(result.sendStatus === 'pressed' ? '已打开编辑器并点击发送' : `${reasons[result.reason] || '自动发送未完成'}，草稿已保留，请在桌面发送`, true);
+      if (result.sendStatus === 'pressed') notify('已打开编辑器并点击发送', 'ok');
+      else notify(`${reasons[result.reason] || '自动发送未完成'}，草稿已保留，请在桌面发送`, result.reason === 'disabled' ? 'info' : 'err');
     } catch (error) {
       if (interaction === epoch) {
         setDraftStatus(error.message, 'error');
@@ -672,11 +766,11 @@
       const result = await send(action === 'copy' ? 'COMPONENT_COPY' : 'COMPONENT_OPEN', { snapshotId: data.snapshotId, index });
       if (interaction !== epoch) return;
       cleanupInteraction();
-      if (action === 'copy') notify(`已复制：${result.location}`);
+      if (action === 'copy') notify(`已复制：${result.location}`, 'ok');
     } catch (error) {
       if (interaction === epoch) {
-        if (action === 'copy') cleanupInteraction(false);
-        notify(error.message);
+        if (action === 'copy' || (!menuOpen && !pressed.size)) cleanupInteraction(false);
+        notify(error.message, 'err');
       }
     } finally { if (interaction === epoch) busy = false; }
   }
@@ -714,7 +808,7 @@
         }
         else await openSelected(index, config.clickAction);
       }
-    } catch (error) { if (interaction === epoch) { cleanupInteraction(false); notify(error.message); } }
+    } catch (error) { if (interaction === epoch) { cleanupInteraction(false); notify(error.message, 'err'); } }
     finally { element.removeAttribute(marker); markers.delete(marker); if (interaction === epoch) busy = false; }
   }
 
@@ -793,6 +887,11 @@
     touchGesture = lastTouch = null;
     config = value; controller = new AbortController();
     const capture = { capture: true, signal: controller.signal };
+    const changed = (changes, area) => {
+      if (area === 'local' && changes.pluginCacheRevision && !draftInput) cleanupInteraction(false);
+    };
+    chrome.storage?.onChanged?.addListener(changed);
+    controller.signal.addEventListener('abort', () => chrome.storage?.onChanged?.removeListener(changed));
     window.addEventListener(REPLACE_EVENT, destroy, capture);
     window.addEventListener('mousemove', onMove, capture);
     window.addEventListener('keydown', onKeyDown, capture);

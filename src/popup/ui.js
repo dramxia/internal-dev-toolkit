@@ -4,10 +4,13 @@
 
   const ns = globalThis.InternalDevToolkit || (globalThis.InternalDevToolkit = {});
 
-  const TOAST_ID = 'globalToast';
-  let hideTimer = 0;
-  // 默认仅 ok 自动消失；调用方可通过 duration 为其它类型设置关闭时间。
-  const OK_AUTO_HIDE_MS = 1800;
+  ns.ui?.toast?.clear?.();
+  const showToast = ns.toast.create(() => document.getElementById('globalToast'));
+  // 登录和查询可能在设置页打开后才返回，保留设置页自己的保存、重载和清理提示。
+  function toast(text, kind, options) {
+    if (!ns.workspaceUi?.inSettings || options?.settings) showToast(text, kind, options);
+  }
+  toast.clear = showToast.clear;
   let activeContentAnimation = null;
 
   function transitionTarget(kind) {
@@ -22,6 +25,8 @@
     // finish 而非 cancel：被打断的动画落到自然终态，连点时不会先弹回起点再重放。
     activeContentAnimation?.finish();
     activeContentAnimation = null;
+    closeActionMenu(false);
+    ns.userCard?.closeMenu();
     update();
     if (!animate) return null;
 
@@ -45,39 +50,25 @@
     return animation;
   }
 
-  function toast(text, kind, options = {}) {
-    const el = document.getElementById(TOAST_ID);
-    if (!el) return;
-    clearTimeout(hideTimer);
-
-    const t = text == null ? '' : String(text);
-    if (!t) {
-      el.classList.remove('show', 'ok', 'err');
-      el.textContent = '';
-      return;
-    }
-
-    el.textContent = t;
-    el.classList.remove('ok', 'err');
-    if (kind === 'ok' || kind === 'err') el.classList.add(kind);
-    el.classList.add('show');
-
-    const hasCustomDuration = options.duration != null && Number.isFinite(Number(options.duration));
-    const autoHideMs = hasCustomDuration
-      ? Math.max(0, Number(options.duration))
-      : (kind === 'ok' ? OK_AUTO_HIDE_MS : 0);
-    if (autoHideMs > 0) {
-      hideTimer = setTimeout(() => {
-        el.classList.remove('show', 'ok', 'err');
-        el.textContent = '';
-      }, autoHideMs);
-    }
-  }
-
   let menu = null;
   let menuTrigger = null;
+  let menuRow = null;
   let observed = false;
   let compactScheduled = false;
+
+  function enabled(button) {
+    return button?.isConnected && !button.matches(':disabled, [aria-disabled="true"]');
+  }
+
+  function validMenu() {
+    if (!enabled(menuTrigger) || !menuTrigger.getClientRects().length) return false;
+    const row = menuTrigger.closest(COMPACT_ROW_SELECTOR);
+    return row && row === menuRow && menu.__sources.every((source, index) =>
+      source.isConnected && source.closest(COMPACT_ROW_SELECTOR) === row &&
+      source.dataset.compactedAction === 'true' && source.hidden &&
+      menu.children[index]?.disabled === !enabled(source) &&
+      menu.children[index].textContent === actionLabel(source));
+  }
 
   function ensureActionMenu() {
     if (menu) return menu;
@@ -89,12 +80,14 @@
     document.body.appendChild(menu);
     menu.addEventListener('click', (event) => {
       const item = event.target.closest('[data-action-index]');
-      if (!item || item.disabled) return;
+      if (!item || item.parentNode !== menu || item.disabled) return;
+      if (!validMenu()) return closeActionMenu(false);
       const sources = menu.__sources || [];
       const source = sources[Number(item.dataset.actionIndex)];
       const trigger = menuTrigger;
       const scope = source?.closest('.utility-screen, .panel');
       closeActionMenu(true);
+      if (!enabled(source) || !enabled(trigger) || !trigger.getClientRects().length) return;
       source?.click();
       const restoreFallback = () => {
         const active = document.activeElement;
@@ -133,30 +126,35 @@
   }
 
   function closeActionMenu(restoreFocus = true) {
-    if (!menu || menu.hidden) return;
+    if (!menu) return;
     const trigger = menuTrigger;
     menu.hidden = true;
     menu.innerHTML = '';
     menu.__sources = [];
     trigger?.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) trigger?.focus?.({ preventScroll: true });
     menuTrigger = null;
+    menuRow = null;
+    if (restoreFocus && enabled(trigger)) trigger.focus({ preventScroll: true });
   }
 
   function openActionMenu(trigger, sources) {
+    if (!enabled(trigger) || !trigger.getClientRects().length) return;
     const popup = ensureActionMenu();
+    ns.userCard?.closeMenu();
     const actions = sources.filter(Boolean);
     if (!actions.length) return;
     closeActionMenu(false);
     menuTrigger = trigger;
+    menuRow = trigger.closest(COMPACT_ROW_SELECTOR);
     trigger.setAttribute('aria-expanded', 'true');
     popup.__sources = actions;
     popup.innerHTML = actions.map((button, index) => {
       const danger = button.classList.contains('danger') || button.dataset.action === 'delete';
       return `<button type="button" role="menuitem" data-action-index="${index}"` +
-        `${button.disabled ? ' disabled' : ''} class="${danger ? 'danger' : ''}">` +
-        `${actionLabel(button)}</button>`;
+        `${!enabled(button) ? ' disabled' : ''} class="${danger ? 'danger' : ''}">` +
+        '</button>';
     }).join('');
+    actions.forEach((button, index) => { popup.children[index].textContent = actionLabel(button); });
     popup.hidden = false;
     const rect = trigger.getBoundingClientRect();
     const width = Math.min(220, window.innerWidth - 16);
@@ -178,10 +176,20 @@
       '.action-btn:not(.action-overflow-btn), .recent-action-btn:not(.action-overflow-btn), ' +
       '.student-app-login-btn, .student-copy-btn'
     )].filter((button) => !button.closest('.quick-user-card'));
-    if (sources.length < 2) return;
+    if (sources.length < 2) {
+      if (row === menuRow) closeActionMenu(false);
+      row.querySelector('.action-overflow-btn')?.remove();
+      for (const button of sources) {
+        if (button.dataset.compactedAction === 'true') button.hidden = false;
+        delete button.dataset.compactedAction;
+      }
+      return;
+    }
     const signature = sources.map((button) => `${button.dataset.action || button.className}:${actionLabel(button)}`).join('|');
-    if (row.dataset.compactSignature === signature && row.querySelector('.action-overflow-btn')) return;
+    if (row.dataset.compactSignature === signature && row.querySelector('.action-overflow-btn') &&
+        sources.every(button => button.dataset.compactedAction !== undefined)) return;
 
+    if (row === menuRow) closeActionMenu(false);
     row.querySelectorAll('.action-overflow-btn').forEach((button) => button.remove());
     sources.forEach((button) => {
       button.hidden = false;
@@ -217,7 +225,8 @@
     more.addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
-      openActionMenu(more, secondary);
+      if (menuTrigger === more) return closeActionMenu();
+      openActionMenu(more, [...row.querySelectorAll('[data-compacted-action="true"]')]);
     });
     group.appendChild(more);
     row.querySelectorAll('.recent-item-actions').forEach((container) => {
@@ -233,6 +242,7 @@
     root.querySelectorAll(COMPACT_ROW_SELECTOR).forEach(compactRowActions);
     // 传入的 root 本身可能就是一行（来自 MutationObserver 的局部扫描）。
     if (typeof root.matches === 'function' && root.matches(COMPACT_ROW_SELECTOR)) compactRowActions(root);
+    if (menuTrigger && !validMenu()) closeActionMenu(false);
   }
 
   function observeActions() {
@@ -240,9 +250,10 @@
     observed = true;
     const pendingRoots = new Set();
     const observer = new MutationObserver((mutations) => {
+      if (menuTrigger && !validMenu()) closeActionMenu(false);
       mutations.forEach((mutation) => {
         const target = mutation.target?.nodeType === 1 ? mutation.target : null;
-        if (target) pendingRoots.add(target);
+        if (target && mutation.type === 'childList') pendingRoots.add(target.closest(COMPACT_ROW_SELECTOR) || target);
       });
       if (compactScheduled || !pendingRoots.size) return;
       compactScheduled = true;
@@ -257,7 +268,11 @@
         observer.takeRecords();
       });
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: true,
+      attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class', 'aria-hidden'] });
+    document.addEventListener('focusin', (event) => {
+      if (menuTrigger && event.target !== menuTrigger && !menu.contains(event.target)) closeActionMenu(false);
+    });
     compactActions();
     document.addEventListener('pointerdown', (event) => {
       if (menu && !menu.hidden && !menu.contains(event.target) && event.target !== menuTrigger) closeActionMenu(false);
@@ -266,5 +281,87 @@
     document.addEventListener('scroll', () => closeActionMenu(false), true);
   }
 
-  ns.ui = { toast, transitionView, compactActions, observeActions, closeActionMenu };
+  // 同一版编辑只提交一次。离开超时只结束导航等待，原请求继续跟踪到后台确认。
+  function bindTokenEditor({ input, saved, apply, saveType, clearType }) {
+    let revision = 0;
+    let editedAt = 0;
+    let dirty = false;
+    let pending;
+    let failed = false;
+    let uncertain = false;
+    input.addEventListener('input', () => {
+      revision++;
+      editedAt = Math.max(editedAt + 0.001, performance.timeOrigin + performance.now());
+      dirty = true;
+      failed = false;
+    });
+
+    function save({ reload = false } = {}) {
+      if (pending?.version === revision) {
+        if (reload) pending.silent = true;
+        return pending.write;
+      }
+      if (!dirty) return true;
+      const value = input.textContent.trim();
+      if (value === saved() && !uncertain && !pending) {
+        dirty = false;
+        return true;
+      }
+      const request = { version: revision, silent: reload };
+      pending = request;
+      uncertain = true;
+      let timer;
+      request.timeout = new Promise(resolve => {
+        timer = setTimeout(() => {
+          if (!request.silent && request.version === revision) {
+            toast('后台未响应，凭证尚未确认保存。可进入设置重新加载。', 'err');
+          }
+          request.silent = true;
+          resolve(false);
+        }, 5000);
+      });
+      const message = { type: value ? saveType : clearType, payload: { token: value, editedAt } };
+      request.write = ns.messages.sendToBackground(message, { track: false }).then(result => {
+        if (request.version !== revision) return false;
+        if (!result?.ok) throw new Error(result?.error || '后台未确认保存');
+        dirty = failed = uncertain = false;
+        apply({ ...result, token: value });
+        if (!request.silent) toast(value ? 'Token 已保存' : 'Token 已清除', 'ok');
+        return true;
+      }).catch(error => {
+        if (request.version === revision) {
+          failed = !request.silent;
+          if (!request.silent) toast('保存失败，请重试。' + error.message, 'err');
+        }
+        return false;
+      }).finally(() => {
+        clearTimeout(timer);
+        if (pending === request) pending = null;
+      });
+      return request.write;
+    }
+
+    input.addEventListener('blur', () => save());
+    return {
+      save,
+      async leave() {
+        const version = revision;
+        const write = save();
+        const ok = pending ? await Promise.race([write, pending.timeout]) : await write;
+        return ok && version === revision;
+      },
+      flush() {
+        // 已失败的失焦写入先告知重载窗口。再次点击重载时再提交这份草稿。
+        if (failed && !pending) {
+          failed = false;
+          return false;
+        }
+        return save({ reload: true });
+      },
+      get dirty() { return dirty; },
+      get revision() { return revision; },
+    };
+  }
+
+  ns.ui = { bindTokenEditor, toast, transitionView, compactActions, observeActions, closeActionMenu };
 })();

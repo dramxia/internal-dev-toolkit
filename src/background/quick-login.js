@@ -27,12 +27,16 @@
     return normalizeEnv(env) === 'local' ? normalizeLocalPort(localPort) : validLocalPort(localPort);
   }
 
-  function recentIdentityKey(record = {}) {
+  function userKey(record = {}) {
     return [
       String(record.tenantId || ''),
       String(record.id || ''),
       record.role === 'student' ? 'student' : 'teacher',
-    ].join('|');
+    ].map(encodeURIComponent).join('|');
+  }
+
+  function recentIdentityKey(record = {}) {
+    return userKey(record) + '|' + normalizeEnv(record.env);
   }
 
   function sameRecentIdentity(left = {}, right = {}) {
@@ -42,31 +46,35 @@
   // 最近记录只保存可重新定位用户所需的元数据；兼容清理旧版本可能落盘的 token/url。
   function normalizeRecentRecord(record = {}, fallbackLocalPort = '8088') {
     const metadata = {};
-    Object.entries(record || {}).forEach(([key, value]) => {
-      // 兼容清理旧版本可能保存的各种凭据、URL、响应或会话字段，避免只依赖固定字段名。
-      if (/(token|authorization|jwt|password|secret|url|origin|session)/i.test(key)) return;
-      metadata[key] = value;
-    });
-    const phone = commonNs.tenant?.resolveUserPhone(metadata);
+    for (const key of ['tenantId', 'tenantName', 'id', 'userId', 'userName', 'account', 'phone',
+      'mobile', 'roleName', 'industry', 'domain', 'at', 'projectId']) {
+      const value = record[key];
+      if (typeof value === 'number' || typeof value === 'string' && !/[?&#](?:token|access_token|authorization)=/i.test(value)) {
+        metadata[key] = value;
+      }
+    }
+    const phone = commonNs.tenant?.resolveUserPhone?.(metadata);
     if (phone) metadata.phone = phone;
     return {
       ...metadata,
-      env: normalizeEnv(metadata.env),
-      // 环境切换是每条记录的 UI 状态。即使当前为线上，也保留最近一次有效本地端口。
-      localPort: normalizeLocalPort(metadata.localPort, fallbackLocalPort),
-      role: metadata.role === 'student' ? 'student' : 'teacher',
+      env: normalizeEnv(record.env),
+      localPort: normalizeLocalPort(validLocalPort(record.localPort) || record.devPort, fallbackLocalPort),
+      role: record.role === 'student' ? 'student' : 'teacher',
     };
   }
 
   function compactRecentRecords(records = []) {
-    const source = Array.isArray(records) ? records : [];
+    const source = Array.isArray(records) ? records.filter(Boolean) : [];
+    source.sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0));
     const localPorts = new Map();
+    const websitePorts = new Map();
     const contacts = new Map();
     source.forEach((record) => {
       const normalized = normalizeRecentRecord(record);
-      const explicitPort = validLocalPort(record?.localPort);
+      const explicitPort = validLocalPort(record.localPort) || validLocalPort(record.devPort);
       const key = recentIdentityKey(normalized);
-      if (explicitPort && !localPorts.has(key)) localPorts.set(key, explicitPort);
+      const ports = normalized.env === 'local' ? localPorts : websitePorts;
+      if (explicitPort && !ports.has(userKey(record))) ports.set(userKey(record), explicitPort);
       const contact = contacts.get(key) || {};
       for (const field of ['phone', 'account', 'roleName']) {
         if (!contact[field] && normalized[field]) contact[field] = normalized[field];
@@ -76,24 +84,38 @@
 
     const seen = new Set();
     const compacted = [];
+    const counts = { online: 0, local: 0 };
     source.forEach((record) => {
       const initial = normalizeRecentRecord(record);
       const key = recentIdentityKey(initial);
-      if (seen.has(key)) return;
+      if (seen.has(key) || counts[initial.env] >= MAX_RECENT) return;
+      counts[initial.env]++;
       seen.add(key);
-      compacted.push(normalizeRecentRecord({ ...record, ...contacts.get(key) }, localPorts.get(key)));
+      const fallback = localPorts.get(userKey(record)) || websitePorts.get(userKey(record));
+      compacted.push(normalizeRecentRecord({ ...record, ...contacts.get(key) }, fallback));
     });
-    return compacted.slice(0, MAX_RECENT);
+    return compacted;
   }
 
-  async function getStorageContext(projectId) {
+  async function checkContext(context) {
+    if (commonNs.quickLoginStateStorage) return commonNs.quickLoginStateStorage.assertContext(context);
+    if (context.scope) throw new Error('关系查询模块尚未就绪');
+    if (context.adminSessionId !== undefined && commonNs.adminLoginHistory &&
+        context.adminSessionId !== ((await commonNs.adminLoginHistory.getSession())?.id || '')) {
+      throw new Error('后台账号已切换，请重新查询');
+    }
+  }
+
+  async function getStorageContext(options) {
     await ns.ready;
-    projectId = projectId || await commonNs.currentProject.getCurrentProjectId();
+    await checkContext(options);
+    const projectId = options.scope?.projectId || options.projectId || await commonNs.currentProject.getCurrentProjectId();
     const history = commonNs.adminLoginHistory;
     const context = history?.getRecentContext
-      ? await history.getRecentContext(projectId)
+      ? await history.getRecentContext(options.scope || projectId)
       : { key: `${RECENT_KEY_PREFIX}:${projectId}`, sessionId: (await history?.getSession(projectId))?.id || '' };
-    return { ...context, projectId };
+    if (options.adminSessionId !== undefined && options.adminSessionId !== context.sessionId) throw new Error('后台账号已切换，请重新查询');
+    return { ...options, key: context.key, adminSessionId: context.sessionId, projectId };
   }
 
   function extractVirtualLoginUrl(response) {
@@ -118,36 +140,41 @@
     return '';
   }
 
-  async function quickLogin({ tenantId, id, tenantName = '', userName = '', account = '', phone = '', roleName = '', domain = '', industry = '', env = 'online', localPort = '', role = 'teacher' }) {
+  async function quickLogin(options) {
+    const { tenantId, id, tenantName = '', userName = '', account = '', phone = '', roleName = '', domain = '', industry = '', env = 'online', localPort = '', role = 'teacher' } = options;
     if (!id) throw new Error('缺少 id');
     if (!tenantId) throw new Error('缺少 tenantId');
     if (!ns.tenantApi) throw new Error('tenantApi 模块未加载');
 
-    const projectId = await commonNs.currentProject.getCurrentProjectId();
-    const adminContextId = (await commonNs.adminLoginHistory?.getSession(projectId))?.id || '';
-    const res = await ns.tenantApi.quickLogin({ tenantId, id, industry });
-    const url = extractVirtualLoginUrl(res);
-    if (!url || typeof url !== 'string') {
-      throw new Error('virtualLogin 未返回有效 URL');
-    }
+    const context = await getStorageContext(options);
+    const { projectId, adminSessionId } = context;
+    const url = await loginLink(options, context);
 
     const normalizedEnv = normalizeEnv(env);
     const normalizedPort = normalizePort(normalizedEnv, localPort);
-    await recordRecent({ tenantId: String(tenantId), tenantName, id: String(id), userName, ...(account ? { account } : {}), ...(phone ? { phone } : {}), ...(roleName ? { roleName } : {}), domain, industry, role, env: normalizedEnv, localPort: normalizedPort, projectId, ...(adminContextId ? { adminContextId } : {}) });
+    await recordRecent({ tenantId: String(tenantId), tenantName, id: String(id), userName, ...(account ? { account } : {}), ...(phone ? { phone } : {}), ...(roleName ? { roleName } : {}), domain, industry, role, env: normalizedEnv, localPort: normalizedPort, projectId, adminContextId: adminSessionId }, context);
     return { ok: true, url, tenantId, id };
   }
 
-  // 仅获取选中用户的会话（virtualLogin → 解析 origin + AI token），不记录最近登录
-  async function resolveUserSession({ tenantId, id, industry }) {
-    if (!id) throw new Error('缺少 id');
-    if (!tenantId) throw new Error('缺少 tenantId');
-    if (!ns.tenantApi) throw new Error('tenantApi 模块未加载');
-
-    const res = await ns.tenantApi.quickLogin({ tenantId, id, industry });
-    const url = extractVirtualLoginUrl(res);
-    if (!url || typeof url !== 'string') {
-      throw new Error('virtualLogin 未返回有效 URL');
+  async function loginLink({ tenantId, id, industry }, context) {
+    await checkContext(context);
+    const { scope, adminSessionId, cacheRevision } = context;
+    const res = await ns.tenantApi.quickLogin({ tenantId, id, industry, scope, adminSessionId, cacheRevision });
+    await checkContext(context);
+    for (const part of [res, res?.data, res?.result]) {
+      if (part?.tenantId != null && String(part.tenantId).trim() !== String(tenantId)) {
+        throw new Error('登录链接与租户不匹配，请重新查询');
+      }
     }
+    const url = extractVirtualLoginUrl(res);
+    if (!httpOrigin(url)) throw new Error('登录地址无效，请使用 HTTP(S) 地址');
+    return url;
+  }
+
+  // 查询及复制使用独立的临时会话，无需更新最近使用。
+  async function resolveUserSession(options) {
+    if (!options.id || !options.tenantId) throw new Error('缺少租户或用户编号');
+    const url = await loginLink(options, options);
     const helpers = globalThis.InternalDevToolkit?.tenant;
     const parsed = helpers?.parseVirtualLoginUrl
       ? helpers.parseVirtualLoginUrl(url)
@@ -160,8 +187,9 @@
 
   function httpOrigin(value) {
     try {
-      const url = new URL(String(value || ''));
-      return ['http:', 'https:'].includes(url.protocol) ? url.origin : '';
+      if (!/^https?:\/\//i.test(String(value || '').trim())) return '';
+      const url = new URL(String(value));
+      return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.origin : '';
     } catch (_) {
       return '';
     }
@@ -181,12 +209,13 @@
     });
   }
 
-  // 当前标签页与目标同源（协议 + 域名 + 端口全部一致）时，说明用户正停在同一环境：
-  // 线上停在该租户线上域名，或本地停在同一端口的开发页。此时原地跳转比新开标签页更符合预期。
-  async function findSameOriginActiveTab(origin) {
+  async function findSameOriginActiveTab(origin, windowId) {
     if (!origin || !chrome.tabs?.query) return null;
-    const tabs = await queryTabs({ active: true, lastFocusedWindow: true });
-    return tabs.find((tab) => tab?.id && httpOrigin(tab.pendingUrl || tab.url) === origin) || null;
+    const tabs = await queryTabs(windowId == null ? { active: true, currentWindow: true } : { active: true, windowId });
+    const tab = tabs[0];
+    if (tabs.length !== 1 || !tab?.id || tab.active === false) return null;
+    if (tab.pendingUrl && tab.url && httpOrigin(tab.url) !== origin) return null;
+    return httpOrigin(tab.pendingUrl || tab.url) === origin ? tab : null;
   }
 
   function updateTabUrl(tabId, url) {
@@ -198,16 +227,17 @@
     });
   }
 
-  function createTab(url) {
+  function createTab(url, windowId) {
     return new Promise((resolve, reject) => {
-      chrome.tabs.create({ url, active: true }, (tab) => {
+      chrome.tabs.create({ url, active: true, ...(windowId == null ? {} : { windowId }) }, (tab) => {
         if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
         else resolve(tab);
       });
     });
   }
 
-  async function openLoginUrl(url, { reuseCurrentTab = false } = {}) {
+  async function openLoginUrl(url, options = {}) {
+    const { reuseCurrentTab, selectedTenantId, tenantId, tenantOrigin, env, localPort } = options;
     if (!url) throw new Error('缺少 URL');
     let parsed;
     try {
@@ -218,84 +248,103 @@
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       throw new Error('仅允许打开 HTTP(S) 登录地址');
     }
-    if (reuseCurrentTab) {
-      const tab = await findSameOriginActiveTab(parsed.origin);
-      if (tab) {
+    if (!httpOrigin(url)) throw new Error('登录地址无效');
+    await checkContext(options);
+    let origin = reuseCurrentTab ? parsed.origin : '';
+    if (selectedTenantId) {
+      const port = validLocalPort(localPort);
+      const expected = normalizeEnv(env) === 'local'
+        ? (port && httpOrigin('http://localhost:' + port)) : httpOrigin(tenantOrigin);
+      origin = String(tenantId) === String(selectedTenantId) ? expected : '';
+    }
+    const tab = await findSameOriginActiveTab(origin, options.windowId);
+    const navigate = async () => {
+      await checkContext(options);
+      // 等锁期间用户可能已经切走。只复用发起窗口内仍在显示该租户的原标签页。
+      const current = tab && commonNs.adminEnvironment?.exclusive
+        ? await findSameOriginActiveTab(origin, options.windowId ?? tab.windowId) : tab;
+      let reuse = current && current.id === tab.id && current.url === tab.url && current.pendingUrl === tab.pendingUrl;
+      if (options.actionId) {
+        // 等锁后再向发起侧栏确认选择和原页。地址仅在本次消息中比对，不进入最近记录。
+        const action = await chrome.runtime.sendMessage({ type: 'CHECK_LOGIN_ACTION', actionId: options.actionId })
+          .catch(() => null);
+        if (action?.valid === false) throw new Error('租户选择已更改，请重新打开');
+        const page = action?.page;
+        reuse = reuse && page?.documentId && page.windowId === options.windowId &&
+          page.id === current.id && page.url === current.url && !current.pendingUrl;
+        if (reuse) {
+          const frame = await chrome.webNavigation.getFrame({ tabId: current.id, frameId: 0 }).catch(() => null);
+          const active = await findSameOriginActiveTab(origin, options.windowId);
+          reuse = frame?.documentId === page.documentId && frame.url === page.url &&
+            active?.id === page.id && active.url === page.url && !active.pendingUrl;
+        }
+      }
+      if (reuse) {
         const updated = await updateTabUrl(tab.id, url);
         return { tabId: updated?.id ?? tab.id, reused: true };
       }
-    }
-    const created = await createTab(url);
-    return { tabId: created?.id, reused: false };
+      const created = await createTab(url, options.windowId);
+      return { tabId: created?.id, reused: false };
+    };
+    return commonNs.adminEnvironment?.exclusive ? commonNs.adminEnvironment.exclusive(navigate) : navigate();
   }
 
-  async function recordRecent(item) {
-    if (!item) return;
-    const context = await getStorageContext(item.projectId);
-    const { key, sessionId, projectId } = context;
-    if ((item.adminContextId || '') !== sessionId) throw new Error('后台账号已切换，请重新查询');
-    const records = await readRecent(key);
-    const initial = normalizeRecentRecord(item);
-    const previous = records.find((record) => sameRecentIdentity(record, initial));
-    const contact = {};
-    for (const field of ['account', 'phone', 'roleName']) {
-      if (item[field] || previous?.[field]) contact[field] = item[field] || previous[field];
-    }
-    const normalizedItem = normalizeRecentRecord({ ...item, ...contact }, previous?.localPort);
-    const adminContextId = (await commonNs.adminLoginHistory?.getSession(projectId))?.id || '';
-    if (sessionId !== adminContextId) throw new Error('后台账号已切换，请重新查询');
-    const next = [
-      { ...normalizedItem, at: Date.now() },
-      ...records.filter((record) => !sameRecentIdentity(record, normalizedItem)),
-    ].slice(0, MAX_RECENT);
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: next }, () => {
-        if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve(next);
+  // 多个侧栏都通过后台更新最近使用，串行执行读改写，防止并发操作互相覆盖。
+  let recentQueue = Promise.resolve();
+
+  function withRecent(options, change) {
+    const run = async () => {
+      const context = await getStorageContext(options);
+      const { key } = context;
+      const records = await new Promise((resolve, reject) => {
+        chrome.storage.local.get(key, (items) => {
+          if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
+          else resolve(Array.isArray(items[key]) ? items[key] : []);
+        });
       });
-    });
-  }
-
-  // 最近记录按项目、后台账号和 API 地址保存，会话标识仅用于校验在途请求。
-  // 每次操作固定使用开始时取得的存储键，避免切换期间读写到其他环境。
-  function readRecent(key) {
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.get(key, (items) => {
-        if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
-        const records = Array.isArray(items[key]) ? items[key] : [];
-        const cleaned = compactRecentRecords(records);
-        // 读取时清理旧凭据，并把旧版按环境/端口拆分的同一身份合并成一条。
-        if (JSON.stringify(cleaned) !== JSON.stringify(records)) {
-          chrome.storage.local.set({ [key]: cleaned }, () => {
+      const cleaned = compactRecentRecords(records);
+      const next = change ? change(cleaned) : cleaned;
+      await checkContext(context);
+      if (JSON.stringify(next) !== JSON.stringify(records)) {
+        await new Promise((resolve, reject) => {
+          chrome.storage.local.set({ [key]: next }, () => {
             if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
-            else resolve(cleaned);
+            else resolve();
           });
-          return;
-        }
-        resolve(cleaned);
-      });
+        });
+      }
+      return next;
+    };
+    const result = recentQueue.then(async () => {
+      await ns.ready;
+      return commonNs.adminEnvironment?.exclusive ? commonNs.adminEnvironment.exclusive(run) : run();
+    });
+    recentQueue = result.catch(() => {});
+    return result;
+  }
+
+  async function recordRecent(item, context = {}) {
+    if (!item) return;
+    return withRecent({ ...context, projectId: item.projectId, adminSessionId: item.adminContextId || '' }, (records) => {
+      const previous = records.find((record) => userKey(record) === userKey(item));
+      const sameTarget = records.find((record) => sameRecentIdentity(record, item));
+      const contact = {};
+      for (const field of ['account', 'phone', 'roleName']) {
+        const value = item[field] || sameTarget?.[field] || previous?.[field];
+        if (value) contact[field] = value;
+      }
+      const next = normalizeRecentRecord({ ...item, ...contact, at: Date.now() }, previous?.localPort);
+      return compactRecentRecords([next, ...records.filter((record) => !sameRecentIdentity(record, item))]);
     });
   }
 
-  async function getRecent() {
-    const { key } = await getStorageContext();
-    return readRecent(key);
+  function getRecent(options = {}) {
+    return withRecent(options);
   }
 
-  async function deleteRecent({ tenantId, id, role = '' } = {}) {
-    const { key } = await getStorageContext();
-    const records = await readRecent(key);
-    const filtered = records.filter((record) => {
-      const sameIdentity = String(record.tenantId) === String(tenantId) && String(record.id) === String(id);
-      const sameRole = !role || !record.role || record.role === role;
-      return !(sameIdentity && sameRole);
-    });
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: filtered }, () => {
-        if (chrome.runtime?.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve({ ok: true });
-      });
-    });
+  async function deleteRecent(options = {}) {
+    await withRecent(options, (records) => records.filter((record) => !sameRecentIdentity(record, options)));
+    return { ok: true };
   }
 
   ns.quickLogin = { quickLogin, resolveUserSession, openLoginUrl, getRecent, deleteRecent };

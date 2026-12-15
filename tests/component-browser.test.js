@@ -251,6 +251,18 @@ renderRoute();
     await until(async () => (await state()).status === 'on', '首次启动失败');
     assert.equal((await state()).project.root, webRoot);
     await assertLocatorWorks(page, 'React19.jsx', 'hello React 19');
+    // 缓存清理应使当前菜单失效，但保留同一页面和已启用的定位功能。
+    const activeGeneration = (await state()).generation;
+    await page.keyboard.down('Meta');
+    await rightClick(page);
+    await page.keyboard.up('Meta');
+    await page.locator('[data-idt-component-overlay] .item').first().waitFor();
+    const cleared = await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'CLEAR_PLUGIN_CACHE' }));
+    assert.equal(cleared.ok, true);
+    await page.locator('[data-idt-component-overlay]').waitFor({ state: 'detached' });
+    assert.equal((await state()).generation, activeGeneration);
+    assert.equal(await installed(), true);
+    await assertLocatorWorks(page, 'React19.jsx', 'hello React 19');
     // 图片持续加载时也应沿用项目，立即恢复定位，避免停在加载状态。
     const slowResourceUrl = `${origin}/component-refresh-pending.svg`;
     let releaseSlowResource, finishSlowResource;
@@ -420,7 +432,13 @@ renderRoute();
     const beforeCustom = (await opened()).length;
     await page.keyboard.down('Alt'); await page.locator('#target').click(); await page.keyboard.up('Alt');
     await until(async () => (await opened()).length > beforeCustom, '自定义快捷键未生效');
-    await panel.evaluate(() => document.getElementById('componentCheckHost').click());
+    await until(() => panel.locator('#componentCheckHost').isEnabled(), '录制后检查连接按钮未恢复');
+    const reconnect = await panel.evaluate(() => {
+      componentCheckHost.click();
+      return { vue: componentPageUrl.textContent.endsWith('/vue3'), copyDisabled: componentCopyInstall.disabled };
+    });
+    assert.equal(reconnect.copyDisabled, true, '重连中复制按钮应禁用');
+    console.log('检查连接开始时', reconnect);
     await until(async () => (await panel.locator('#componentPageUrl').textContent()).endsWith('/vue3'), '面板地址未同步');
     await fs.mkdir(path.join(repo, 'test-results'), { recursive: true });
     await panel.screenshot({ path: path.join(repo, 'test-results/component-inspector-panel.png'), fullPage: true });
@@ -428,8 +446,20 @@ renderRoute();
     assert.equal(await panel.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '窄侧栏出现横向溢出');
     assert.equal(await panel.locator('.workspace-dock-item').count(), 5);
     await panel.screenshot({ path: path.join(repo, 'test-results/component-inspector-narrow.png'), fullPage: true });
-    await panel.evaluate(() => document.getElementById('componentCopyInstall').click());
-    await until(async () => (await panel.locator('#componentSetupMessage').textContent()).includes('安装命令已复制') && !(await panel.locator('#componentCheckHost').isDisabled()), '重装命令生成后操作未恢复');
+    // 页面地址在重连前就可能正确。禁用状态下调用 click() 会直接丢掉这次操作。
+    try {
+      await until(() => panel.locator('#componentCopyInstall').isEnabled(), '重连后复制按钮未恢复');
+      await panel.evaluate(() => { window.componentClipboard = ''; componentCopyInstall.click(); });
+      await until(async () => (await panel.locator('#componentSetupMessage').textContent()).includes('安装命令已复制') && !(await panel.locator('#componentCheckHost').isDisabled()), '重装命令生成后操作未恢复');
+      assert.ok(await panel.evaluate(() => window.componentClipboard.includes('installer.install')), '应实际复制重装命令');
+    } catch (error) {
+      console.error('重装命令', await panel.evaluate(() => ({
+        copyDisabled: componentCopyInstall.disabled, checkDisabled: componentCheckHost.disabled,
+        copied: Boolean(window.componentClipboard), notice: componentSetupMessage.textContent,
+        refreshFailed: !componentRefreshError.hidden,
+      })));
+      throw error;
+    }
     await panel.evaluate(() => document.getElementById('componentCheckHost').click());
     await until(() => panel.locator('#componentInstallGuide').isHidden(), '重新连接后应收起已完成的安装步骤');
     assert.equal(await panel.locator('#componentSetupMessage').isHidden(), true, '已选择编辑器后应清除旧的第 2 步提示');
@@ -470,7 +500,9 @@ renderRoute();
     console.log('new tabs, same-address reloads, delayed mounting, returning to the origin and browser restart all pass real highlight, menu and source-opening checks');
     panel = await context.newPage();
     await panel.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { async writeText(text) { window.componentClipboard = text; } } }));
-    await panel.goto(`chrome-extension://${extensionId}/popup.html`); await page.bringToFront();
+    await panel.goto(`chrome-extension://${extensionId}/popup.html`);
+    await panel.locator('[data-workspace-id="global:component"]').waitFor();
+    await page.bringToFront();
     await panel.evaluate(() => document.querySelector('[data-workspace-id="global:component"]').click());
     await until(() => panel.locator('#componentUninstallHost').isEnabled(), '重启后设置尚未就绪');
 

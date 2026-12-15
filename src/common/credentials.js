@@ -1,67 +1,39 @@
-/* 内部开发工具箱 — 后台登录凭据模块 */
-/* 注意：账号密码以明文存储于 chrome.storage.local，仅供公司内部开发自用，
-   请勿在公开环境或他人电脑上保存敏感凭据。 */
+/* 账号密码仅用于内部调试，明文保存在扩展本地。 */
 (() => {
   'use strict';
-
-  const namespace = (globalThis.InternalDevToolkit = globalThis.InternalDevToolkit || {});
-
-  const KEY_PREFIX = 'adminCredentials'; // { account: string, password: string }
-
+  const ns = globalThis.InternalDevToolkit;
   const EMPTY = Object.freeze({ account: '', password: '' });
 
-  function hasChromeStorage() {
-    return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
+  async function getCredentials(target) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    const key = env.key('adminCredentials', scope);
+    const value = (await chrome.storage.local.get(key))[key];
+    const { baseUrl, session } = await env.assertCurrent(scope);
+    if (!value || value.baseUrl !== baseUrl || (session?.account != null && session.account !== value.account)) return EMPTY;
+    return { account: value.account || '', password: value.password || '' };
   }
 
-  function normalize(value = {}) {
-    return {
-      account: typeof value.account === 'string' ? value.account : '',
-      password: typeof value.password === 'string' ? value.password : '',
-    };
-  }
-
-  async function getStorageKey() {
-    const projectId = await namespace.currentProject.getCurrentProjectId();
-    return `${KEY_PREFIX}:${projectId}`;
-  }
-
-  async function getCredentials() {
-    if (!hasChromeStorage()) return normalize();
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
-      chrome.storage.local.get(key, (items) => {
-        if (chrome.runtime?.lastError) {
-          resolve(normalize());
-          return;
-        }
-        resolve(normalize(items[key]));
-      });
+  function saveCredentials(value, target, sessionId) {
+    const env = ns.adminEnvironment;
+    const scope = env.resolve(target);
+    const baseUrl = ns.currentProject.getBaseUrl();
+    const account = String(value?.account || '').trim();
+    const password = String(value?.password || '');
+    return env.exclusive(async () => {
+      const previous = await getCredentials(scope);
+      const { session } = await env.capture({ scope, baseUrl, sessionId });
+      const changes = { [env.key('adminCredentials', scope)]: account ? { account, password, baseUrl } : null };
+      if ((session?.account || '') !== account || previous.password !== password || !account) {
+        Object.assign(changes, env.resetSession(scope, account, baseUrl), { [env.key('adminToken', scope)]: null });
+      }
+      await chrome.storage.local.set(changes);
+      return { account, password };
     });
   }
 
-  async function saveCredentials(partial) {
-    const next = normalize(partial);
-    if (!hasChromeStorage()) return next;
-    const key = await getStorageKey();
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: next }, () => {
-        if (chrome.runtime?.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        resolve(next);
-      });
-    });
-  }
-
-  async function clearCredentials() {
-    if (!hasChromeStorage()) return;
-    const key = await getStorageKey();
-    return new Promise((resolve) => {
-      chrome.storage.local.remove(key, () => resolve());
-    });
-  }
-
-  namespace.credentials = { EMPTY, getCredentials, saveCredentials, clearCredentials };
+  ns.credentials = {
+    EMPTY, getCredentials, saveCredentials,
+    clearCredentials: (scope, sessionId) => saveCredentials(null, scope, sessionId),
+  };
 })();

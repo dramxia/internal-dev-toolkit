@@ -38,6 +38,7 @@
   let loading = false;
   let historyExpanded = false;
   let teacherLoading = false;
+  let teacherRevision = 0;
   let initialized = false;
   let activationPromise = null;
   let teacherState = {
@@ -142,7 +143,9 @@
     } catch (_) {}
   }
 
+  let tokenEditor;
   async function renderToken() {
+    const version = tokenEditor?.revision;
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     if (!tokenEl || !tokenWrap) return;
@@ -159,6 +162,12 @@
       }
     } catch (_) {}
 
+    if (version === tokenEditor?.revision && !tokenEditor?.dirty) showToken(tokenState);
+  }
+
+  function showToken(tokenState) {
+    const tokenEl = $('tokenValue');
+    const tokenWrap = $('tokenWrap');
     lastSavedToken = tokenState.token || '';
     if (document.activeElement !== tokenEl) {
       setEditableText(tokenEl, lastSavedToken);
@@ -196,35 +205,10 @@
     }
   }
 
-  async function onTokenBlur() {
-    const tokenEl = $('tokenValue');
-    if (!tokenEl) return;
-    const next = getEditableText(tokenEl).trim();
-    if (next === lastSavedToken) {
-      await renderToken();
-      return true;
-    }
-    try {
-      if (!next) {
-        await messages.sendToBackground({ type: 'OTHER_CLEAR_TOKEN' });
-        setStatus('Token 已清除', 'ok');
-      } else {
-        await messages.sendToBackground({
-          type: 'OTHER_SAVE_TOKEN',
-          payload: { token: next },
-        });
-        setStatus('Token 已保存', 'ok');
-      }
-      await renderToken();
-      return true;
-    } catch (err) {
-      setStatus(`保存失败: ${err.message}`, 'err');
-      return false;
-    }
-  }
 
   async function handleLoginOnly() {
     if (loading) return;
+    const listRevision = teacherRevision;
     const form = validateForm();
     if (!form) return;
 
@@ -244,7 +228,7 @@
       }
       const name = res.user?.username || res.user?.account || '';
       setStatus(name ? `登录成功：${name}` : '登录成功，token 已保存', 'ok');
-      await loadTeachers(true);
+      if (teacherRevision === listRevision) await loadTeachers(true);
     } catch (err) {
       setStatus(`登录失败: ${err.message}`, 'err');
     } finally {
@@ -254,6 +238,7 @@
 
   async function handleEnter(formOverride) {
     if (loading) return;
+    const listRevision = teacherRevision;
     const form = formOverride || validateForm();
     if (!form) return;
 
@@ -271,7 +256,7 @@
       const name = res.user?.username || res.user?.account || '';
       setStatus(name ? `已登入：${name}` : '已获取 token 并打开系统', 'ok');
       await renderHistory();
-      await loadTeachers(true);
+      if (teacherRevision === listRevision) await loadTeachers(true);
     } catch (err) {
       await renderToken();
       setStatus(err.message || '一键登入失败', 'err');
@@ -283,6 +268,7 @@
   // 对齐教师端「AI数字课」：登录 → zhique/redirectUrl → OAuth SSO → a.zhique.cn/home
   async function handleZhiqueEnter(formOverride) {
     if (loading) return;
+    const listRevision = teacherRevision;
     const form = formOverride || validateForm();
     if (!form) return;
 
@@ -299,7 +285,7 @@
       const name = res.user?.username || res.user?.account || '';
       setStatus(name ? `已跳转知雀：${name}` : '已打开知雀 SSO 链接', 'ok');
       await renderHistory();
-      await loadTeachers(true);
+      if (teacherRevision === listRevision) await loadTeachers(true);
     } catch (err) {
       await renderToken();
       setStatus(err.message || '知雀跳转失败', 'err');
@@ -410,7 +396,9 @@
     }
     if (loading) return;
 
+    const view = ns.workspaceUi?.viewVersion;
     const record = await findHistoryRecord(siteUrl, account);
+    if (loading || view !== ns.workspaceUi?.viewVersion) return;
     if (!record?.password) {
       setStatus('历史记录缺少密码，请重新填写后登录', 'err');
       if (record) fillForm({ siteUrl: record.siteUrl, account: record.account, password: '' });
@@ -500,6 +488,7 @@
 
   async function loadTeachers(reset = false) {
     if (teacherLoading) return;
+    const revision = teacherRevision;
 
     const list = $('teacherList');
     const empty = $('teacherEmpty');
@@ -516,6 +505,7 @@
     try {
       // 无 token 时不请求，保持引导文案
       const tokenRes = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
+      if (revision !== teacherRevision) return;
       const token = tokenRes?.token || '';
       if (!token) {
         resetTeacherState('登录后可加载教师列表');
@@ -547,6 +537,7 @@
           size: teacherState.size || TEACHER_PAGE_SIZE,
         },
       });
+      if (revision !== teacherRevision) return;
       if (!res || !res.ok) throw new Error(res?.error || '获取教师列表失败');
 
       const pageRecords = Array.isArray(res.records) ? res.records : [];
@@ -560,11 +551,13 @@
       };
       renderTeacherList(reset ? '暂无教师数据' : '暂无更多教师');
     } catch (err) {
+      if (revision !== teacherRevision) return;
       if (reset || !teacherState.records.length) {
         resetTeacherState(err.message || '获取教师列表失败');
       }
       setStatus(err.message || '获取教师列表失败', 'err');
     } finally {
+      if (revision !== teacherRevision) return;
       teacherLoading = false;
       if (refreshBtn) refreshBtn.disabled = false;
       if (loadMore) {
@@ -647,32 +640,37 @@
         setStatus(`复制失败: ${err.message}`, 'err');
       }
     });
-    $('otherClearTokenToolBtn')?.addEventListener('click', async () => {
-      try {
-        await messages.sendToBackground({ type: 'OTHER_CLEAR_TOKEN' });
-        await renderToken();
-        resetTeacherState();
-        setStatus('Token 已清空', 'ok');
-      } catch (err) {
-        setStatus(`清除失败: ${err.message}`, 'err');
-      }
-    });
-
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     if (tokenEl && tokenWrap) {
       tokenEl.addEventListener('input', () => {
         syncEditableState(tokenEl, tokenWrap, getEditableText(tokenEl).trim());
       });
-      tokenEl.addEventListener('blur', onTokenBlur);
+      tokenEditor = ns.ui.bindTokenEditor({
+        input: tokenEl, saved: () => lastSavedToken, apply: showToken,
+        saveType: 'OTHER_SAVE_TOKEN', clearType: 'OTHER_CLEAR_TOKEN',
+      });
+      $('otherClearTokenToolBtn')?.addEventListener('click', async () => {
+        setEditableText(tokenEl, '');
+        tokenEl.dispatchEvent(new Event('input'));
+        if (await tokenEditor.save() === true) resetTeacherState();
+      });
     }
   }
 
   async function init() {
     if (initialized) return;
     initialized = true;
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !changes.pluginListRevision) return;
+      teacherRevision++;
+      teacherLoading = false;
+      activationPromise = null;
+      $('teacherRefreshBtn').disabled = false;
+      resetTeacherState('缓存已清除，点击刷新重新加载');
+    });
     bindEvents();
-    ns.workspaceUi?.registerBeforeLeave('other-token', onTokenBlur);
+    ns.workspaceUi?.registerBeforeLeave('other-token', () => tokenEditor?.leave());
     await Promise.all([renderCredentials(), renderToken(), renderHistory()]);
   }
 
@@ -684,6 +682,8 @@
   ns.otherLoginUi = {
     init,
     activate,
+    flushPersistedState: () => tokenEditor?.flush(),
+    get editVersion() { return tokenEditor?.revision || 0; },
     renderToken,
     renderCredentials,
     renderHistory,

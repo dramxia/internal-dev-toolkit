@@ -4,7 +4,7 @@ const path = require('node:path');
 const { chromium } = require('@playwright/test');
 
 const root = path.join(__dirname, '..');
-const sources = ['src/common/tenant.js', 'src/popup/ui.js', 'src/popup/user-card.js', 'src/popup/quick-login-ui.js'];
+const sources = ['src/common/tenant.js', 'src/common/toast.js', 'src/popup/ui.js', 'src/popup/user-card.js', 'src/popup/quick-login-ui.js'];
 const cards = [
   '#userList .quick-user-card', '#teacherUserSummary', '#accountList .quick-user-card',
   '#studentAccountSummary', '#lookupTeacherList .quick-user-card', '#recentList .quick-user-card',
@@ -22,10 +22,24 @@ const cards = [
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     const html = fs.readFileSync(path.join(root, 'popup.html'), 'utf8').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '');
-    await page.setContent(html);
+    await page.route('**/*', route => route.request().isNavigationRequest()
+      ? route.fulfill({ contentType: 'text/html', body: html }) : route.abort());
+    await page.goto('https://card.invalid/');
     await page.evaluate(() => {
       window.module = { exports: {} };
       window.calls = [];
+      const listener = () => ({
+        items: new Set(), addListener(fn) { this.items.add(fn); }, removeListener(fn) { this.items.delete(fn); },
+      });
+      const tab = { id: 9, windowId: 7, url: 'https://school.example.test/original' };
+      window.chrome = {
+        runtime: { onMessage: listener() },
+        tabs: {
+          onActivated: listener(), onUpdated: listener(),
+          query: async () => { calls.push({ type: 'READ_ACTIVE' }); return [tab]; },
+        },
+        webNavigation: { getFrame: async () => ({ documentId: 'original', url: tab.url }) },
+      };
       window.copied = [];
       window.recentRecords = [{
         id: 'recent-1', tenantId: 'tenant-1', tenantName: '明德学校', userName: '陈老师',
@@ -242,6 +256,12 @@ const cards = [
     }
     assert.deepEqual(await page.evaluate(() => [ui.state.teacher.selectedUser.localPort, ui.state.student.selectedAccount.localPort]), ['5101', '5103']);
 
+    for (const [index, expected] of [[0, '5101'], [2, '5103']]) {
+      const row = page.locator(cards[index]);
+      assert.equal(await row.locator('.quick-user-port').inputValue(), expected);
+      assert.equal(await row.locator('[data-action="open"]').getAttribute('data-local-port'), expected);
+    }
+
     // 输入中的数字保持原样，提交后再规范端口；重复同步标签时保留一份环境说明。
     await page.locator(cards[0]).evaluate((card) => {
       const input = card.querySelector('.quick-user-port');
@@ -260,7 +280,7 @@ const cards = [
     await page.locator(cards[0] + ' .quick-user-port').fill('80');
     await page.locator(cards[0] + ' .quick-user-port').dispatchEvent('change');
     const label = await page.locator(cards[0] + ' [data-action="open"]').getAttribute('aria-label');
-    assert.equal(label, '打开 AI 平台（本地端口 80）');
+    assert.equal(label, '打开 AI 平台（本地服务端口 80）');
 
     // 六个入口的五项公共操作都走相同处理器，逐项验证账号、环境和打开地址。
     for (const selector of cards) {
@@ -278,6 +298,9 @@ const cards = [
         await page.waitForFunction(() => !ui.state.loadingLogin);
         const calls = await page.evaluate(() => window.calls);
         const request = calls.find((call) => call.type === (action === 'copy' ? 'RESOLVE_USER_SESSION' : 'QUICK_LOGIN'));
+        assert.equal(calls.filter(call => call.type === 'READ_ACTIVE').length, action === 'copy' ? 0 : 1);
+        if (action !== 'copy') assert.ok(calls.findIndex(call => call.type === 'READ_ACTIVE') < calls.indexOf(request));
+        assert.equal(await page.evaluate(() => chrome.tabs.onActivated.items.size + chrome.tabs.onUpdated.items.size), 0);
         assert.equal(request.payload.id, meta.id, `${selector} 的 ${action} 应使用当前账号`);
         assert.equal(request.payload.tenantId, 'tenant-1');
         if (action === 'copy') assert.equal(await page.evaluate(() => copied.at(-1)), '?token=test-token');
@@ -356,7 +379,21 @@ const cards = [
     assert.equal(await noPhoneCard.locator('.quick-user-phone-copy').count(), 0);
     await page.evaluate(() => { recentRecords = recentRecords.filter((item) => item.id !== 'no-phone'); });
 
-    // 学生历史记录保留删除，应用入口禁用；后台凭证失效时仍可管理历史记录。
+    await page.evaluate(async () => {
+      recentRecords.push({ userName: '同名学生', tenantId: 'tenant-1', role: 'student' });
+      ui.state.adminTokenAvailable = true;
+      await ui.renderRecent();
+    });
+    const incomplete = page.locator('#recentList .quick-user-card').last();
+    const sessions = () => page.evaluate(() => calls.filter(item => item.type === 'RESOLVE_USER_SESSION').length);
+    const beforeApply = await sessions();
+    await openCardMenu(incomplete);
+    await incomplete.locator('[data-card-action="apply"]').click();
+    assert.match(await page.locator('#quickActionStatus').textContent(), /缺少租户或账号编号/);
+    assert.equal(await sessions(), beforeApply);
+    await page.evaluate(() => { recentRecords.pop(); });
+
+    // 后台凭证失效时，学生记录仍可删除，应用和打开均禁用。
     await page.evaluate(async () => {
       recentRecords.push({ ...recentRecords[0], id: 'recent-student', role: 'student' });
       ui.state.adminTokenAvailable = false;
@@ -404,6 +441,25 @@ const cards = [
     assert.match(await page.locator(cards[4]).textContent(), /班主任.*数学教师/);
     assert.equal(await page.locator(cards[4] + ' [data-action="open"]').isDisabled(), true);
     assert.equal(await page.locator(cards[4] + ' .quick-user-env-select').isDisabled(), true);
+
+    // 关系行与缓存里即使出现同一编号，也只能匹配当前租户的账号。
+    await page.evaluate(async () => {
+      const s = ui.state.student;
+      const row = s.classTeacherMap['class-1'][0];
+      s.regularAccountsByTenant['tenant-1'] = ['tenant-2', 'tenant-1'].map(tenantId =>
+        ({ tenantId, loginId: tenantId, userId: row.userId }));
+      await ui.renderRelationTeachers('class-1', { force: true });
+    });
+    assert.equal(await page.locator(cards[4] + ' [data-action="open"]').getAttribute('data-id'), 'tenant-1');
+    await page.evaluate(async () => {
+      ui.state.student.classTeacherMap['class-1'][0].tenantId = 'tenant-2';
+      await ui.renderRelationTeachers('class-1', { force: true });
+    });
+    const foreign = page.locator(cards[4] + ' [data-action="open"]');
+    assert.equal(await foreign.isDisabled(), true);
+    assert.equal(await foreign.getAttribute('data-tenant-id'), 'tenant-2');
+    assert.equal(await foreign.getAttribute('data-domain'), '');
+    assert.match(await page.locator(cards[4]).textContent(), /其他租户/);
 
     // 使用实际生成的六张卡片核对宽、窄侧栏的尺寸和溢出，并保存预览。
     await page.evaluate(async () => {

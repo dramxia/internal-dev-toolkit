@@ -45,6 +45,7 @@
   });
 
   const UTILITY_META = Object.freeze({
+    settings: { title: '设置' },
     'admin-history': { title: '后台登录历史', sourceId: 'adminHistorySection' },
     'admin-token': { title: '后台 Token 与 API 域名', sourceIds: ['adminTokenSection', 'adminDomainSection'] },
     'quick-history': { title: '最近使用', sourceId: 'quickHistorySection' },
@@ -69,12 +70,17 @@
   let activeWorkspace = null;
   let activeUtility = '';
   let returnState = null;
+  let viewVersion = 0;
   const beforeLeave = new Map();
   const featureLifecycles = new Map();
   const featureInitPromises = new Map();
   const workspaceScroll = new Map();
   const otherViewScroll = new Map([['account', 0], ['teachers', 0]]);
   let activeOtherView = 'account';
+  let shellBound = false;
+  let environment = '';
+  let environmentState = '';
+  let workspaceWrite = Promise.resolve();
 
   function createNavigationGate() {
     let active = false;
@@ -162,8 +168,162 @@
     return String(result?.[STORAGE_KEY] || '');
   }
 
-  async function storeWorkspace(workspaceId) {
-    await chrome.storage.local.set({ [STORAGE_KEY]: workspaceId });
+  let failedWorkspace;
+  function storeWorkspace(workspaceId) {
+    failedWorkspace = null;
+    workspaceWrite = workspaceWrite.catch(() => {}).then(() =>
+      chrome.storage.local.set({ [STORAGE_KEY]: workspaceId }));
+    const write = workspaceWrite;
+    write.catch(() => {
+      if (workspaceWrite === write) failedWorkspace = workspaceId;
+    });
+    return write;
+  }
+
+  // 每页只收集自己的写入。正在启动的侧栏也可以参与，无需等待网络或功能初始化。
+  function localWrites() {
+    if (failedWorkspace) storeWorkspace(failedWorkspace);
+    const writes = [[workspaceWrite, '工作区']];
+    for (const [feature, lifecycle] of featureLifecycles) {
+      if (!featureInitPromises.has(feature) || !lifecycle.flushPersistedState) continue;
+      const label = feature === 'quickLogin' ? '师生关系' : FEATURE_META[feature]?.shortLabel || '组件定位';
+      try {
+        writes.push([lifecycle.flushPersistedState({ reload: true }), label]);
+      } catch (error) {
+        writes.push([Promise.reject(error), label]);
+      }
+    }
+    return writes.concat(ns.messages?.writesForReload?.() || []);
+  }
+
+  function localVersion() {
+    return [workspaceWrite, ns.messages?.writeVersion, ns.quickLoginUi?.writeNumber,
+      ...['adminPanel', 'appLogin', 'otherLogin'].map(feature => featureLifecycles.get(feature)?.editVersion || 0)];
+  }
+
+  function sidebars() {
+    const pages = new Set([ns.workspaceUi]);
+    for (const view of chrome.extension?.getViews?.() || []) {
+      if (view.closed) continue;
+      const page = view.InternalDevToolkit?.workspaceUi;
+      if (page?.localWrites) pages.add(page);
+    }
+    return pages;
+  }
+
+  const timedOut = new WeakSet();
+
+  async function prepareReload() {
+    const pending = new Set();
+    const snapshots = new Map();
+    let failure, timer, expired = false;
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => { expired = true; resolve(); }, 5000);
+    });
+    function watch([operation, label]) {
+      const entry = { operation, label };
+      pending.add(entry);
+      function finish(error) {
+        pending.delete(entry);
+        timedOut.delete(operation);
+        if (error) {
+          failure ||= new Error(label + '保存失败。' + (error.message || '请到原窗口检查并重试'));
+          throw failure;
+        }
+      }
+      const waiting = Promise.resolve(operation).then(result => {
+        if (result?.unconfirmed) return;
+        finish(result === false || result?.ok === false);
+      }, error => finish(error || true));
+      if (!timedOut.has(operation)) return waiting;
+      waiting.catch(() => {});
+    }
+    function changed(page) {
+      const before = snapshots.get(page);
+      return !before || page.localVersion().some((value, i) => value !== before[i]);
+    }
+    function check() {
+      if (failure) throw failure;
+      if ([...sidebars()].some(changed)) {
+        throw new Error('等待期间有新的操作，请再次点击“重新加载”保存最新更改');
+      }
+    }
+
+    try {
+      let pages = [...sidebars()];
+      while (pages.length) {
+        const writes = [];
+        for (const page of pages) {
+          writes.push(...page.localWrites());
+          snapshots.set(page, page.localVersion());
+        }
+        const saved = Promise.all(writes.map(watch));
+        if (expired) {
+          // 例如超时前刚返回的查询。只收集新增项的结果，不再为它们延长等待时间。
+          saved.catch(() => {});
+          await new Promise(resolve => setTimeout(resolve, 0));
+          break;
+        }
+        await Promise.race([saved, deadline]);
+        if (!expired) {
+          // 最后等待此前排队的后台操作。超时后锁回调没有副作用。
+          await Promise.race([watch([ns.adminEnvironment?.exclusive?.(() => {}), '后台环境和查询']), deadline]);
+        }
+        pages = [...sidebars()].filter(changed);
+      }
+      check();
+      const modules = new Set();
+      for (const { operation, label } of pending) {
+        modules.add(label);
+        if (operation?.then) timedOut.add(operation);
+      }
+      return { modules: [...modules], check };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function adminVersion() {
+    return featureLifecycles.get('adminPanel')?.editVersion || 0;
+  }
+
+  async function saveBeforeSwitch(peer) {
+    // 其他窗口沿用重载前的保存规则，未确认的接口地址留给原窗口处理。
+    for (const feature of ['quickLogin', 'adminPanel']) {
+      if (!featureInitPromises.has(feature)) continue;
+      const saved = await featureLifecycles.get(feature)?.flushPersistedState?.({ reload: peer });
+      if (saved === false) throw new Error('请在原窗口核对后台凭证和查询后重试');
+    }
+  }
+
+  // 最后一次核对和后台确认之间，其他窗口仍可操作独立模块和设置。
+  function pauseAdminInput(initiator) {
+    const scope = ns.adminEnvironment.current();
+    const release = () => document.removeEventListener('beforeinput', block, true);
+    const block = event => {
+      if (initiator.closed || !ns.adminEnvironment.isCurrent(scope)) return release();
+      if (!event.target.closest('#account, #password, #domainValue, #tokenValue')) return;
+      event.preventDefault();
+      ns.ui.toast('正在同步后台环境，请稍后再编辑');
+    };
+    document.addEventListener('beforeinput', block, true);
+    return release;
+  }
+
+  async function flushPersistedState({ adminOnly = false, protectEdits = false } = {}) {
+    if (!adminOnly) return prepareReload();
+    if (failedWorkspace) storeWorkspace(failedWorkspace);
+    await workspaceWrite;
+    const versions = new Map([...sidebars()].map(page => [page, page.adminVersion()]));
+    await Promise.all([...versions.keys()].map(page => page.saveBeforeSwitch(page !== ns.workspaceUi)));
+    await ns.adminEnvironment?.exclusive?.(() => {});
+    if ([...sidebars()].some(page => page.adminVersion() !== versions.get(page))) {
+      throw new Error('等待期间后台有新编辑，请核对后重试');
+    }
+    if (protectEdits) {
+      const resume = [...sidebars()].map(page => page.pauseAdminInput(window));
+      return () => resume.forEach(release => release());
+    }
   }
 
   function workspaceForId(workspaceId) {
@@ -186,6 +346,7 @@
     const host = $('utilityHost');
     if (!host) return;
     Object.entries(UTILITY_META).forEach(([id, meta]) => {
+      if ($(`utility-${id}`)) return;
       const sources = (meta.sourceIds || [meta.sourceId]).map($).filter(Boolean);
       if (!sources.length) return;
       const screen = document.createElement('section');
@@ -226,12 +387,47 @@
     return shell && !shell.classList.contains('empty') ? 'Token 就绪' : '未登录';
   }
 
+  function syncEnvironment() {
+    const bar = $('adminEnvironmentBar');
+    if (!bar) return;
+    bar.hidden = !activeWorkspace?.usesProjectContext || activeUtility === 'settings' || !environment;
+    const options = $('adminEnvironmentOptions');
+    const pending = environmentState === 'pending';
+    const failed = environmentState === 'failed';
+    const restoring = environmentState === 'relations' && activeWorkspace?.feature === 'quickLogin';
+    const label = environment === 'production' ? '生产环境' : '测试环境';
+    bar.dataset.environment = environment;
+    let text = label;
+    if (pending) text = '正在同步后台环境…';
+    if (failed) text = '环境同步失败';
+    if (restoring) text += ' · 正在恢复查询…';
+    $('adminEnvironmentLabel').textContent = text;
+    $('retryEnvironmentBtn').hidden = !failed;
+    options.hidden = failed || activeWorkspace?.feature !== 'adminPanel' || Boolean(activeUtility);
+    options.querySelectorAll('button').forEach((button) => {
+      button.setAttribute('aria-pressed', String(button.dataset.environment === environment));
+      button.disabled = pending;
+    });
+  }
+
+  function setEnvironment(scope, state = '') {
+    environment = scope.environment;
+    environmentState = state;
+    document.body.classList.toggle('environment-pending', state === 'pending' || state === 'failed');
+    document.body.classList.toggle('relations-pending', state === 'relations');
+    syncHeader();
+  }
+
   function syncHeader() {
+    syncEnvironment();
     if (!activeWorkspace || activeUtility) return;
+    $('workspaceSettingsBtn').hidden = false;
     $('workspaceTitle').textContent = activeWorkspace.label;
     $('workspaceProject').textContent = activeWorkspace.projectName;
     $('workspacePath').textContent = activeWorkspace.path;
-    $('workspaceStatus').textContent = currentWorkspaceStatus();
+    const waiting = environmentState === 'relations' ? activeWorkspace.feature === 'quickLogin'
+      : activeWorkspace.usesProjectContext && environmentState;
+    $('workspaceStatus').textContent = waiting ? '' : currentWorkspaceStatus();
     setHeaderAction('workspaceHistoryBtn', activeWorkspace.utilities.history);
     setHeaderAction('workspaceTokenBtn', activeWorkspace.utilities.token);
   }
@@ -250,6 +446,9 @@
     const main = $('workspaceMain');
     if (activeWorkspace && main && !activeUtility) workspaceScroll.set(activeWorkspace.workspaceId, main.scrollTop);
     if (activeWorkspace?.feature !== workspace.feature) featureLifecycles.get(activeWorkspace?.feature)?.deactivate?.();
+    ns.ui?.closeActionMenu?.(false);
+    ns.userCard?.closeMenu();
+    viewVersion++;
     activeWorkspace = workspace;
     activeUtility = '';
     document.body.classList.remove('utility-open');
@@ -281,12 +480,15 @@
 
   async function ensureProjectContext(projectId) {
     if (!projectId || projectId === ns.currentProject.getCachedProjectId()) return;
+    await flushPersistedState({ adminOnly: true });
     const response = await ns.messages.sendToBackground({
       type: 'SET_PROJECT_CONTEXT',
       payload: { projectId },
     });
     if (!response?.ok) throw new Error(response?.error || '后端项目上下文切换失败');
-    await ns.currentProject.switchProjectContext(projectId);
+    await ns.currentProject.loadCurrentProject();
+    if (ns.currentProject.getCachedProjectId() !== projectId) throw new Error('项目已切换，请重试');
+    if (ns.adminEnvironment) setEnvironment(ns.adminEnvironment.current());
   }
 
   async function runBeforeLeave(key) {
@@ -303,36 +505,84 @@
   async function openUtility(utilityId, trigger = document.activeElement) {
     const screen = $(`utility-${utilityId}`);
     const meta = UTILITY_META[utilityId];
-    if (!screen || !meta || !activeWorkspace) return false;
-    if (activeUtility && !(await runBeforeLeave(activeUtility))) return false;
+    if (!screen || !meta || (!activeWorkspace && utilityId !== 'settings')) return false;
+    if (activeUtility === 'settings') return false;
+    const origin = viewVersion;
+    if (utilityId.startsWith('admin-')) {
+      try {
+        await ensureFeatureInitialized('adminPanel');
+        if (viewVersion !== origin || activeUtility) return false;
+      } catch (error) {
+        ns.ui.toast(error.message || '后台信息加载失败', 'err');
+        return false;
+      }
+    }
+    // 设置临时盖在原工具页上，保留草稿和在途操作。真正离开工具页时再检查保存和登录状态。
+    const nested = utilityId === 'settings' && activeUtility;
+    if (!nested && activeUtility && !(await runBeforeLeave(activeUtility))) return false;
+    if (viewVersion !== origin) return false;
+    viewVersion++;
     returnState = {
-      workspaceId: activeWorkspace.workspaceId,
+      parent: nested ? { utility: activeUtility, state: returnState } : null,
+      workspaceId: activeWorkspace?.workspaceId,
       scrollTop: $('workspaceMain')?.scrollTop || 0,
       trigger,
     };
+    ns.ui?.closeActionMenu?.(false);
+    ns.userCard?.closeMenu();
     activeUtility = utilityId;
+    if (utilityId === 'settings') ns.ui?.toast?.clear?.();
     document.body.classList.add('utility-open');
     document.querySelectorAll('.panel').forEach((panel) => panel.classList.remove('active'));
     document.querySelectorAll('.utility-screen').forEach((item) => { item.hidden = item !== screen; });
     $('workspaceBackBtn').hidden = false;
     $('workspaceTitle').textContent = meta.title;
-    $('workspaceProject').textContent = activeWorkspace.projectName;
-    $('workspacePath').textContent = '工具屏';
+    $('workspaceProject').textContent = utilityId === 'settings' ? '' : activeWorkspace.projectName;
+    $('workspacePath').textContent = utilityId === 'settings' ? '内部开发工具箱' : '工具屏';
+    $('workspaceSettingsBtn').hidden = utilityId === 'settings';
+    syncEnvironment();
     $('workspaceStatus').textContent = '';
     ['workspaceHistoryBtn', 'workspaceTokenBtn'].forEach((id) => { $(id).hidden = true; });
     if ($('workspaceMain')) $('workspaceMain').scrollTop = 0;
-    requestAnimationFrame(() => screen.querySelector('button, input, [contenteditable="true"]')?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => !screen.hidden && screen.querySelector('button, input, [contenteditable="true"]')?.focus({ preventScroll: true }));
     return true;
   }
 
   async function back() {
     if (!activeUtility || !returnState) return false;
-    if (!(await runBeforeLeave(activeUtility))) return false;
     const previous = returnState;
+    if (!(await runBeforeLeave(activeUtility)) || previous !== returnState) return false;
+    if (previous.parent) {
+      viewVersion++;
+      const { utility, state } = previous.parent;
+      activeUtility = utility;
+      returnState = { ...state };
+      $('utility-settings').hidden = true;
+      $('utility-' + utility).hidden = false;
+      $('workspaceTitle').textContent = UTILITY_META[utility].title;
+      $('workspaceProject').textContent = activeWorkspace.projectName;
+      $('workspacePath').textContent = '工具屏';
+      $('workspaceSettingsBtn').hidden = false;
+      syncEnvironment();
+      $('workspaceMain').scrollTop = previous.scrollTop;
+      previous.trigger?.focus?.({ preventScroll: true });
+      return true;
+    }
     const workspace = workspaceForId(previous.workspaceId) || activeWorkspace;
     returnState = null;
-    commitWorkspace(workspace, { restoreScroll: previous.scrollTop });
-    requestAnimationFrame(() => previous.trigger?.focus?.({ preventScroll: true }));
+    if (workspace) {
+      commitWorkspace(workspace, { restoreScroll: previous.scrollTop });
+    } else {
+      // 后台仍在启动，允许先打开设置再返回等待页。
+      activeUtility = '';
+      document.body.classList.remove('utility-open');
+      $('utility-settings').hidden = true;
+      $('workspaceSettingsBtn').hidden = false;
+      $('workspaceBackBtn').hidden = true;
+      $('workspaceTitle').textContent = '内部开发工具箱';
+      $('workspacePath').textContent = '';
+    }
+    requestAnimationFrame(() => !activeUtility && previous.trigger?.focus?.({ preventScroll: true }));
     return true;
   }
 
@@ -345,7 +595,9 @@
     }
     try {
       if (activeUtility && !(await back())) return;
+      const origin = viewVersion;
       await ensureProjectContext(target.contextProjectId);
+      if (origin !== viewVersion) return;
       commitWorkspace(target);
       storeWorkspace(target.workspaceId).catch(() => {});
     } catch (error) {
@@ -380,7 +632,9 @@
     else update();
   }
 
-  function bindEvents() {
+  function bindShell() {
+    if (shellBound) return;
+    shellBound = true;
     $('workspaceDock')?.addEventListener('click', (event) => {
       const button = event.target.closest('.workspace-dock-item');
       if (button) switchWorkspace(button.dataset.workspaceId);
@@ -441,17 +695,34 @@
     const workspace = selectInitialWorkspace(definitions, currentProjectId, storedWorkspaceId);
     renderDock();
     createUtilityScreens();
-    bindEvents();
-    commitWorkspace(workspace, { transition: false });
+    bindShell();
+    $('startupStatus').hidden = true;
+    if (activeUtility === 'settings') {
+      activeWorkspace = workspace;
+      returnState.workspaceId = workspace.workspaceId;
+    } else {
+      commitWorkspace(workspace, { transition: false });
+    }
     if (workspace) {
       try { await storeWorkspace(workspace.workspaceId); } catch (_) {}
     }
     observeStatus();
-    warmInactiveFeatures(workspace?.feature);
+    warmInactiveFeatures(activeUtility ? '' : workspace?.feature);
   }
 
   ns.workspaceUi = {
     init,
+    bindShell,
+    setEnvironment,
+    flushPersistedState,
+    adminVersion,
+    saveBeforeSwitch,
+    pauseAdminInput,
+    localWrites,
+    localVersion,
+    get viewVersion() { return viewVersion; },
+    get inSettings() { return activeUtility === 'settings'; },
+    hasStarted: (feature) => featureInitPromises.has(feature),
     back,
     openUtility,
     setPath,

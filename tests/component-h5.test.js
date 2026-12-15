@@ -44,7 +44,7 @@ const bundle = esbuild.buildSync({
       async function setup() {
         await page.addScriptTag({ content: bundle });
         await page.waitForSelector('#target');
-        for (const file of ['src/inspector/page-probe.js', 'src/common/component-settings.js']) await page.addScriptTag({ path: path.join(repo, file) });
+        for (const file of ['src/inspector/page-probe.js', 'src/common/component-settings.js', 'src/common/toast.js']) await page.addScriptTag({ path: path.join(repo, file) });
         await page.evaluate(() => {
           window.audit = { actions: [], components: [] };
           window.chrome = { runtime: { id: 'h5-test', async sendMessage({ type, payload }) {

@@ -61,7 +61,7 @@ const repo = path.join(__dirname, '..');
       } } };
       document.getElementById('previous').focus();
     });
-    for (const file of ['src/common/component-settings.js', 'src/inspector/content.js']) await page.addScriptTag({ path: path.join(repo, file) });
+    for (const file of ['src/common/component-settings.js', 'src/common/toast.js', 'src/inspector/content.js']) await page.addScriptTag({ path: path.join(repo, file) });
     const start = (custom = false, clickAction = 'open') => page.evaluate(({ custom, clickAction }) => {
       const policy = InternalDevToolkit.componentSettings;
       __IDT_COMPONENT_INSPECTOR__.start({ origin: location.origin, generation: 'fixture', clickAction,

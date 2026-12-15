@@ -73,7 +73,7 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
         } },
       };
     });
-    for (const file of ['src/common/component-settings.js', 'src/popup/ui.js', 'src/popup/component-inspector-ui.js']) await page.addScriptTag({ content: read(file) });
+    for (const file of ['src/common/component-settings.js', 'src/common/toast.js', 'src/popup/ui.js', 'src/popup/component-inspector-ui.js']) await page.addScriptTag({ content: read(file) });
     await page.evaluate(() => {
       const toast = InternalDevToolkit.ui.toast;
       InternalDevToolkit.ui.toast = (...args) => { fixture.toasts.push(args); toast(...args); };
@@ -264,6 +264,8 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     assert.equal(await value('componentClickActionCopy').isEnabled(), true);
     assert.deepEqual(await page.evaluate(() => fixture.toasts.at(-1)), ['测试设置保存失败', 'err']);
     assert.equal(await page.locator('#globalToast.show.err').count(), 1);
+    await page.locator('#globalToast.show').waitFor({ state: 'detached', timeout: 5000 });
+    assert.equal(await value('globalToast').textContent(), '');
     await page.evaluate(() => { fixture.failSave = false; });
 
     // 复制模式在辅助程序就绪后即可开启，窄侧栏仍保留并排按钮。

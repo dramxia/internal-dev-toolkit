@@ -105,13 +105,14 @@
     });
   }
 
-  async function saveToken(token, user = null) {
+  async function saveToken(token, user = null, checkEdit) {
     const next = {
       token: String(token || ''),
       updatedAt: Date.now(),
       user: user && typeof user === 'object' ? user : null,
     };
     if (!hasChromeStorage()) return next;
+    checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.set({ [TOKEN_KEY]: next }, () => {
         if (chrome.runtime?.lastError) {
@@ -123,10 +124,12 @@
     });
   }
 
-  async function clearToken() {
+  async function clearToken(checkEdit) {
     if (!hasChromeStorage()) return;
-    return new Promise((resolve) => {
-      chrome.storage.local.remove(TOKEN_KEY, () => resolve());
+    checkEdit?.();
+    return new Promise((resolve, reject) => {
+      chrome.storage.local.remove(TOKEN_KEY, () => chrome.runtime?.lastError
+        ? reject(new Error(chrome.runtime.lastError.message)) : resolve());
     });
   }
 

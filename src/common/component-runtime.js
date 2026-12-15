@@ -16,9 +16,10 @@
         const hash = await crypto.subtle.digest('SHA-256', bytes);
         return { revision: [...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, '0')).join(''), files: Object.fromEntries(entries) };
       })();
-      cached.catch(() => { cached = null; });
+      const active = cached;
+      active.catch(() => { if (cached === active) cached = null; });
     }
     return cached;
   }
-  (globalThis.InternalDevToolkit ||= {}).componentRuntime = { loadBundle };
+  (globalThis.InternalDevToolkit ||= {}).componentRuntime = { loadBundle, clearCache() { cached = null; } };
 })();

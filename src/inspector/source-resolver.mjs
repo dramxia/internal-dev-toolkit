@@ -6,6 +6,7 @@ const MAX_CACHE_ENTRIES = 32;
 const CACHE_IDLE_TIME = 5 * 60 * 1000;
 const cache = new Map();
 const pending = new Map();
+let generation = 0;
 let cacheBytes = 0, expiryTimer = null;
 
 function removeCached(url) {
@@ -106,6 +107,7 @@ async function readResource(value, origin) {
 }
 
 export function clearSourceCache(origin) {
+  if (!origin) generation++;
   for (const key of cache.keys()) if (!origin || key.startsWith(origin + '/')) removeCached(key);
   for (const [key, request] of pending) if (!origin || key.startsWith(origin + '/')) {
     pending.delete(key); request.controller.abort();
@@ -136,7 +138,7 @@ function sourcePath(value, origin) {
   return value;
 }
 
-async function resolveFrame(frame, origin, scripts) {
+async function resolveFrame(frame, origin, scripts, started) {
   if (frame.file.startsWith('file://') || frame.file.startsWith('/')) return { ...frame, precision: frame.line ? 'line' : 'file' };
   let code, generatedUrl = frame.file;
   if (/^https?:/.test(frame.file)) {
@@ -146,6 +148,7 @@ async function resolveFrame(frame, origin, scripts) {
     const wanted = frame.file.replace(/^webpack(?:-internal)?:\/\/[^/]*\//, '').replace(/^\.\//, '');
     for (const script of scripts.slice(-20).reverse()) {
       if (!allowedResource(script, origin)) continue;
+      if (started !== generation) return null;
       const bundle = await readResource(script, origin);
       for (const match of bundle.matchAll(/\beval\(("(?:[^"\\]|\\.)*")\)/g)) {
         let moduleCode;
@@ -159,6 +162,7 @@ async function resolveFrame(frame, origin, scripts) {
     }
   }
   if (code) {
+    if (started !== generation) return null;
     const map = await mapFromCode(code, generatedUrl, origin);
     if (map) {
       const original = originalPositionFor(map, { line: frame.line, column: Math.max(0, (frame.column || 1) - 1) });
@@ -177,10 +181,13 @@ export async function resolveComponentSource(source, origin, scripts = []) {
     const endLine = Number.isSafeInteger(source.endLine) && source.endLine > source.line ? source.endLine : null;
     return { file: sourcePath(source.file, origin), line: source.line || null, column: source.column || null, ...(endLine ? { endLine } : {}), precision: source.line ? 'line' : 'file' };
   }
+  const started = generation;
   const frames = parseStack(source.stack);
   for (const frame of frames.slice(0, 12)) {
     try {
-      const resolved = await resolveFrame(frame, origin, scripts);
+      if (started !== generation) return null;
+      const resolved = await resolveFrame(frame, origin, scripts, started);
+      if (started !== generation) return null;
       // 打包后的栈帧都指向同一个 bundle，映射后才能排除 React 自身的创建栈。
       if (/(?:^|\/)node_modules\/(?:react(?:-dom)?|scheduler)\//.test(resolved.file)) continue;
       return resolved;
