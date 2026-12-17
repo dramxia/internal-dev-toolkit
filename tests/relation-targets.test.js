@@ -141,7 +141,7 @@ async function switchTo(environment) {
   await reloadContext();
 }
 function changeTarget(row, value) {
-  const select = { value, closest: () => row };
+  const select = { dataset: { val: value }, closest: () => row };
   ui.onActionTargetChange({ target: { closest: () => select }, stopPropagation() {} });
 }
 function changePort(row, value) {
@@ -201,8 +201,14 @@ function changePort(row, value) {
   const row = card.create(ui.cardOptions(options));
   const other = card.create(ui.cardOptions({ scene: 'relationTeacher', meta }));
   changeTarget(row, 'local');
-  changePort(row, '6100');
-  changePort(row, '65536');
+  for (const edge of ['1', '65535', '6100']) {
+    changePort(row, edge);
+    assert.equal(ui.cardOptions(options).meta.localPort, edge);
+  }
+  for (const invalid of ['', '0', '1.1', 'text', '65536']) {
+    changePort(row, invalid);
+    assert.equal(ui.cardOptions(options).meta.localPort, '6100', '非法端口保留上次有效值');
+  }
   changeTarget(row, 'online');
   changeTarget(row, 'local');
   assert.equal(row.dataset.localPort, '6100');
@@ -286,7 +292,7 @@ function changePort(row, value) {
   assert.equal(elements.recentList.children.length, 1);
   assert.equal(elements.recentList.children[0].dataset.recordEnv, 'local');
   assert.equal(elements.recentList.children[0].dataset.env, 'online');
-  const button = { dataset: { ...meta, cardAction: 'delete' }, closest: () => elements.recentList.children[0] };
+  const button = { ...node(), dataset: { ...meta, cardAction: 'delete' }, closest: () => elements.recentList.children[0] };
   await ui.onUserCardExtraClick({ target: { closest: () => button }, preventDefault() {}, stopPropagation() {} });
   const records = await bg.quickLogin.getRecent(context());
   assert.ok(records.some((item) => item.tenantId === 'school' && item.env === 'online'));

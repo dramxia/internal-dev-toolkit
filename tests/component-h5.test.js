@@ -88,7 +88,19 @@ const bundle = esbuild.buildSync({
           const draft = page.locator('[data-idt-component-overlay] textarea');
           await draft.fill('调整登录页面');
           const send = page.locator('[data-idt-component-overlay] .draft-send');
-          if (mobile) await send.tap(); else await send.click();
+          if (mobile) {
+            const overlay = page.locator('[data-idt-component-overlay]');
+            const top = await overlay.locator('.draft-top').boundingBox();
+            const point = { x: top.x + 40, y: top.y + 20, id: 1 };
+            await touch('touchStart', [point], 0);
+            await touch('touchMove', [{ ...point, y: point.y + 120 }], 0);
+            await touch('touchEnd', [], 0);
+            const moved = await overlay.locator('.draft-top').boundingBox();
+            assert.ok(Math.abs(moved.y - top.y - 120) < 1, '触摸拖动标题栏时草稿跟随手指');
+            assert.equal(await draft.inputValue(), '调整登录页面');
+            assert.ok((await send.boundingBox()).height >= 44);
+            await send.tap();
+          } else await send.click();
           await page.waitForFunction(() => audit.actions.some(a => a.type === 'COMPONENT_AGENT'));
           assert.equal((await page.evaluate(() => audit.actions)).at(-1).file, panelFile);
         }
@@ -100,6 +112,11 @@ const bundle = esbuild.buildSync({
       assert.equal(await items.count(), 4, '菜单保留依赖、业务组件、页面和 App');
       if (mobile) {
         const rect = await page.locator('[data-idt-component-overlay] .menu').boundingBox();
+        assert.equal(rect.width, 360);
+        await page.setViewportSize({ width: 844, height: 390 });
+        const landscape = await page.locator('[data-idt-component-overlay] .menu').boundingBox();
+        assert.equal(landscape.width, 360, '手机横屏也按触摸设备限制菜单宽度');
+        await page.setViewportSize({ width: 390, height: 844 });
         assert.ok(rect.x >= 8 && rect.x + rect.width <= 382 && rect.y >= 8 && rect.y + rect.height <= 836);
         assert.ok(await page.locator('[data-idt-component-overlay] .path').evaluateAll(elements => elements.every(e => e.scrollWidth <= e.clientWidth + 1)), '组件库长路径完整换行');
       }

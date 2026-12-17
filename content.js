@@ -3402,26 +3402,62 @@ if (typeof module !== 'undefined' && module.exports) {
           top: 12px;
           left: 50%;
           z-index: 2147483647;
-          transform: translateX(-50%);
+          display: flex;
+          direction: ltr;
+          -webkit-text-size-adjust: 100%;
+          align-items: center;
+          gap: 7px;
           width: max-content;
           max-width: min(520px, calc(100vw - 24px));
-          padding: 9px 16px;
-          border: 1px solid rgba(74,124,89,.16);
-          border-radius: 18px;
-          background: rgba(253,254,252,.96);
-          color: #46584b;
-          box-shadow: 0 2px 6px rgba(28,46,32,.04), 0 8px 24px rgba(28,46,32,.12);
-          backdrop-filter: blur(12px);
-          font: 500 12px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+          padding: 7px 14px;
+          border: 1px solid transparent;
+          border-radius: 999px;
+          --toast-aura: linear-gradient(125deg, #B4A0FA, #F794B4 38%, #FDBB8C 72%, #FBE08A);
+          --toast-dot: var(--toast-aura);
+          background: linear-gradient(#1B1A19, #1B1A19) padding-box, var(--toast-aura) border-box #1B1A19;
+          color: #fff;
+          box-shadow: 0 10px 26px -8px rgba(24, 23, 22, .34);
+          font: 600 12px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
           text-align: center;
           white-space: pre-wrap;
           overflow-wrap: anywhere;
           pointer-events: none;
+          transform: translate3d(-50%, 0, 0);
           opacity: 0;
         }
-        .idt-toast.show { opacity: 1; }
-        .idt-toast.ok { background: rgba(240,245,238,.96); color: #3f6b4e; border-color: rgba(74,124,89,.26); }
-        .idt-toast.err { background: rgba(253,245,241,.96); color: #9e4423; border-color: rgba(176,85,47,.26); }
+        /* 长文案会贴近上下圆角，保留足够的黑色底衬。 */
+        .idt-toast.multiline { corner-shape: superellipse(3); }
+        @supports not (corner-shape: superellipse(3)) {
+          .idt-toast.multiline { border-radius: 20px; }
+        }
+        .idt-toast::before {
+          content: "";
+          flex: 0 0 6px;
+          height: 6px;
+          border-radius: 50%;
+          background: var(--toast-dot);
+        }
+        .idt-toast.ok {
+          --toast-dot: #20A06B;
+          background: #1B1A19 padding-box;
+          border-color: rgba(32, 160, 107, .45);
+        }
+        .idt-toast.err {
+          --toast-dot: #E05238;
+          background: #1B1A19 padding-box;
+          border-color: rgba(224, 82, 56, .45);
+        }
+        .idt-toast.show {
+          opacity: 1;
+          animation: idt-toast-enter 200ms cubic-bezier(.22, 1, .36, 1);
+        }
+        @keyframes idt-toast-enter {
+          from { opacity: 0; transform: translate3d(-50%, -10px, 0); }
+          to { opacity: 1; transform: translate3d(-50%, 0, 0); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .idt-toast.show { animation: none; }
+        }
       `);
     }
     if (!root.adoptedStyleSheets.includes(sheet)) root.adoptedStyleSheets.push(sheet);
@@ -3430,13 +3466,19 @@ if (typeof module !== 'undefined' && module.exports) {
   // mount 返回已挂载的节点。固定容器只清空内容，临时容器由 unmount 回收。
   function create(mount, unmount) {
     let active = null;
+    const resize = new ResizeObserver(entries => {
+      for (const { target, contentRect } of entries) {
+        if (target === active?.element) target.classList.toggle('multiline', contentRect.height > 3 * 18);
+      }
+    });
     function clear() {
       if (!active) return;
       const { element, timer } = active;
       active = null;
       clearTimeout(timer);
       window.removeEventListener('pagehide', clear);
-      element.classList.remove('show', 'ok', 'err');
+      resize.disconnect();
+      element.classList.remove('show', 'ok', 'err', 'multiline');
       element.textContent = '';
       unmount?.(element);
     }
@@ -3450,8 +3492,10 @@ if (typeof module !== 'undefined' && module.exports) {
       if (active) clearTimeout(active.timer);
       else {
         applyStyle(element.getRootNode());
+        resize.observe(element);
         element.setAttribute('role', 'status');
         element.setAttribute('aria-live', 'polite');
+        element.setAttribute('aria-atomic', 'true');
         window.addEventListener('pagehide', clear);
       }
 
@@ -3554,6 +3598,7 @@ if (typeof module !== 'undefined' && module.exports) {
       case 'APP_SAVE_CREDENTIALS': return 'appLoginCredentials';
       case 'APP_SAVE_TOKEN':
       case 'APP_CLEAR_TOKEN': return 'appLoginToken';
+      case 'OTHER_SAVE_CREDENTIALS': return 'otherLoginCredentials';
       case 'OTHER_SAVE_TOKEN':
       case 'OTHER_CLEAR_TOKEN': return 'otherLoginToken';
       default: return '';

@@ -238,7 +238,9 @@ function harness(tree = deptTree) {
   const tags = harness();
   await tags.ui.selectTeacher({ id: 'teacher-1', name: '李老师' });
   const tagState = tags.ui.state.teacher;
-  const badges = tags.elements.get('teacherDuties').children;
+  const [allClasses, ...badges] = tags.elements.get('teacherDuties').children;
+  assert.equal(allClasses.textContent, '全部班级');
+  assert.equal(allClasses.getAttribute('aria-pressed'), 'true');
   assert.equal(badges.length, 3);
   assert.equal(badges.every((badge) => badge.tagName === 'BUTTON'), true, '有明确教学范围的标签使用原生按钮');
   assert.equal(badges.every((badge) => badge.getAttribute('aria-pressed') === 'false'), true);
@@ -259,7 +261,7 @@ function harness(tree = deptTree) {
   assert.equal(tags.elements.get('studentScopeCount').textContent, '3');
   assert.equal(tags.elements.get('studentScopeFilters').classList.contains('hidden'), true, '点击标签保持下拉筛选原有的收起状态');
   assert.equal(badges[0].getAttribute('aria-pressed'), 'true');
-  assert.strictEqual(tags.elements.get('teacherDuties').children[0], badges[0], '选中标签后复用原按钮，保留焦点');
+  assert.strictEqual(tags.elements.get('teacherDuties').children[1], badges[0], '选中标签后复用原按钮，保留焦点');
 
   await badges[1].click();
   assert.deepEqual(clone(tagState.scopeFilter), { subject: '语文', stageId: '2', gradeId: '5', classId: '2989' });
@@ -276,6 +278,11 @@ function harness(tree = deptTree) {
   assert.deepEqual(tags.lastStudentCall().payload.clazzIds, ['2979', '2980', '2989', '3001'], '再次点击恢复该教师的全部相关班级');
   assert.equal(badges.every((badge) => badge.getAttribute('aria-pressed') === 'false'), true);
   assert.equal(tags.elements.get('studentScopeCount').hidden, true);
+  assert.equal(allClasses.getAttribute('aria-pressed'), 'true');
+  await badges[0].click();
+  assert.equal(allClasses.getAttribute('aria-pressed'), 'false');
+  await allClasses.click();
+  assert.deepEqual(tags.lastStudentCall().payload.clazzIds, ['2979', '2980', '2989', '3001']);
   assert.equal(tags.lastStudentCall().payload.name, '学生');
   assert.equal(tags.lastStudentCall().payload.code, '2026');
 
@@ -288,12 +295,12 @@ function harness(tree = deptTree) {
   tags.ui.resetForAdminSession({ id: 'another-admin' }, true);
   tags.ui.restorePersistedState(tagSnapshot);
   tags.ui.renderTeacherShell();
-  assert.equal(tags.elements.get('teacherDuties').children[1].getAttribute('aria-pressed'), 'true', '恢复侧栏后保留标签选中状态');
+  assert.equal(tags.elements.get('teacherDuties').children[2].getAttribute('aria-pressed'), 'true', '恢复侧栏后保留标签选中状态');
   assert.equal(tags.elements.get('studentClassFilter').value, '2989');
   delete tagState.selectedTeacher.detailDutyOptions;
   tags.ui.renderTeacherShell();
-  assert.equal(tags.elements.get('teacherDuties').children[1].tagName, 'BUTTON', '旧查询记录从班级路径恢复标签关联');
-  await tags.elements.get('teacherDuties').children[1].click();
+  assert.equal(tags.elements.get('teacherDuties').children[2].tagName, 'BUTTON', '旧查询记录从班级路径恢复标签关联');
+  await tags.elements.get('teacherDuties').children[2].click();
   assert.deepEqual(clone(tagState.scopeFilter), { subject: '', stageId: '', gradeId: '', classId: '' });
 
   // 快速切换标签时，较晚返回的旧请求应被忽略。
@@ -302,8 +309,8 @@ function harness(tree = deptTree) {
     assert.equal(message.type, 'FETCH_STUDENTS');
     return new Promise((resolve) => pending.push({ payload: message.payload, resolve }));
   };
-  const oldClick = tags.elements.get('teacherDuties').children[1].click();
-  const newClick = tags.elements.get('teacherDuties').children[2].click();
+  const oldClick = tags.elements.get('teacherDuties').children[2].click();
+  const newClick = tags.elements.get('teacherDuties').children[3].click();
   assert.equal(pending.length, 2);
   const reply = (student) => ({ ok: true, res: { code: 200, data: { records: [student], total: 1 } } });
   pending[1].resolve(reply(roster[3]));
@@ -327,7 +334,7 @@ function harness(tree = deptTree) {
     if (message.type === 'FETCH_STUDENTS') return { ok: true, res: { data: { records: [roster[3]], total: 1 } } };
     return defaultRespond(message);
   };
-  const oldTeacherQuery = teacherRace.elements.get('teacherDuties').children[0].click();
+  const oldTeacherQuery = teacherRace.elements.get('teacherDuties').children[1].click();
   await new Promise(setImmediate);
   assert.equal(typeof failOldScan, 'function', '旧请求已进入补充分页扫描');
   const newTeacherQuery = teacherRace.ui.selectTeacher({ id: 'teacher-new', name: '新老师' });

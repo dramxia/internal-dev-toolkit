@@ -23,8 +23,8 @@
     delete: '<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>',
   };
   const LOGIN_ACTIONS = Object.freeze([
-    { action: 'open', label: 'AI 平台', full: '打开 AI 平台', icon: 'open' },
-    { action: 'copy', label: '复制Token', full: '复制 Token', icon: 'token' },
+    { action: 'open', label: '打开平台', full: '打开 AI 平台', icon: 'open' },
+    { action: 'copy', label: '复制 Token', full: '复制 Token', icon: 'token' },
   ]);
   const REVIEW_ACTIONS = Object.freeze([
     { action: 'student', label: '学生评价', full: '学生评价', icon: 'student' },
@@ -66,7 +66,7 @@
     return Object.entries(values).map(([key, value]) => ' data-' + key + '="' + escapeHtml(value) + '"').join('');
   }
   function actionButton(meta, spec, disabled, busy, inMenu = false) {
-    return '<button class="action-btn ' + (inMenu ? 'quick-user-menu-item' : 'quick-user-action') + '" type="button" data-action="' + spec.action +
+    return '<button class="action-btn ' + (inMenu ? 'quick-user-menu-item' : 'quick-user-action d-dock-btn' + (spec.action === 'open' ? ' main' : '')) + '" type="button" data-action="' + spec.action +
       '" data-base-label="' + spec.full + '" data-card-disabled="' + Boolean(disabled) + '"' + metaAttrs(meta) + disabledAttr(disabled || busy) +
       ' aria-label="' + spec.full + '">' +
       '<span class="' + (inMenu ? 'quick-user-menu-symbol' : 'quick-user-action-mark') + '">' + icons[spec.icon] + '</span>' +
@@ -79,50 +79,69 @@
     const phone = String(options.phone ?? meta.phone ?? '').trim();
     const account = String(options.account ?? meta.account ?? '').trim();
     const details = [accountMatchesPhone(account, phone) ? '' : account, options.details].filter(Boolean).join(options.detailsSeparator || ' · ');
-    const unavailable = options.disabled || !meta.id || !meta.tenantId || options.adminTokenAvailable === false;
+    const reason = options.reason || (options.adminTokenAvailable === false ? '请先在后台登录' :
+      options.adminTokenAvailable === null ? '正在检查后台 Token…' :
+      !meta.tenantId ? '缺少租户编号，请重新查询' :
+      !meta.id && !options.resolveOnDemand ? '缺少后台用户编号，请重新查询' : '');
+    const unavailable = Boolean(options.disabled || reason);
+    const disabledTarget = ' data-card-disabled="' + unavailable + '"' + disabledAttr(unavailable || options.busy);
+    const roleLabel = options.roleLabel || (meta.role === 'student' ? '学生' : '教师');
+    const tags = options.duties?.length ? options.duties : [meta.tenantName].filter(Boolean);
     const tag = options.selectable ? 'button' : 'div';
     const attrs = options.selectable ? ' type="button" aria-pressed="' + Boolean(options.selected) + '" data-card-disabled="' + Boolean(options.selectionDisabled) + '"' + disabledAttr(options.selectionDisabled) : '';
     const currentMenuId = 'quick-user-menu-' + (++menuId);
     const extraButton = (extra) => {
-      const direct = extra.placement === 'toolbar';
-      return '<button class="quick-user-extra-btn ' + (direct ? 'quick-user-action quick-user-direct-action' : 'quick-user-menu-item') + (extra.danger ? ' danger' : '') + '" type="button"' + idAttr(extra.id) +
+      const direct = extra.placement === 'target';
+      return '<button class="quick-user-extra-btn ' + escapeHtml(extra.className || '') + ' ' + (direct ? 'quick-user-action quick-user-direct-action' : 'quick-user-menu-item') + (extra.danger ? ' danger' : '') + '" type="button"' + idAttr(extra.id) +
         ' data-card-action="' + escapeHtml(extra.action) + '" data-card-disabled="' + Boolean(extra.disabled) + '"' + metaAttrs(meta) +
         disabledAttr(extra.disabled || options.busy) + ' aria-label="' + escapeHtml(extra.ariaLabel || extra.label) + '">' +
         '<span class="' + (direct ? 'quick-user-action-mark' : 'quick-user-menu-symbol') + '">' + (icons[extra.icon] || '') + '</span><span class="' + (direct ? 'quick-user-action-label' : 'quick-user-menu-name') + '">' + escapeHtml(extra.label) + '</span></button>';
     };
-    const extras = (options.extraActions || []).filter((extra) => extra.placement !== 'toolbar').map(extraButton).join('');
-    const directActions = (options.extraActions || []).filter((extra) => extra.placement === 'toolbar').map(extraButton).join('');
-    return '<div class="quick-user-header"><' + tag + ' class="quick-user-identity' + (options.selectable ? ' quick-row-select' : '') + '"' + attrs + '>' +
-      '<span class="quick-user-avatar" aria-hidden="true">' + escapeHtml(avatar.toUpperCase()) + '</span>' +
-      '<span class="list-item-content"><span class="list-item-title"><span class="quick-user-name">' + escapeHtml(name) + '</span>' +
-      (options.roleLabel ? '<span class="list-item-role">' + escapeHtml(options.roleLabel) + '</span>' : '') +
-      '<span class="quick-user-selected"' + (options.selected ? '' : ' hidden') + '>' + icons.check + '</span></span>' +
-      (details ? '<span class="list-item-meta" title="' + escapeHtml(details) + '">' + escapeHtml(details) + '</span>' : '') + '</span></' + tag + '>' +
-      '<label class="quick-user-env-field"><select class="quick-user-env-select" aria-label="' + escapeHtml(name) + '的登录目标" data-card-disabled="' + Boolean(unavailable) + '"' + disabledAttr(unavailable || options.busy) + '>' +
-      '<option value="online">租户网站</option><option value="local">本地服务</option></select><span class="quick-user-env-chevron">' + icons.chevronDown + '</span></label>' +
-      '<div class="quick-user-phone-row">' + (phone ? '<span class="quick-user-phone">' + escapeHtml(phone) + '</span>' +
+    const actions = [...(options.extraActions || [])];
+    if (meta.account) actions.push({ action: 'copyAccount', label: '复制账号', icon: 'clipboard' });
+    if (phone) actions.push({ action: 'copyPhone', label: '复制手机号', icon: 'clipboard' });
+    const extras = actions.filter(extra => extra.placement !== 'target').map(extraButton).join('');
+    const direct = actions.filter(extra => extra.placement === 'target').map(extraButton).join('');
+    const target = (value, label, full) => '<button type="button" class="env-opt" data-val="' + value +
+      '" title="' + full + '" aria-label="' + full + '"' + disabledTarget + '>' + label + '</button>';
+    return '<div class="quick-user-header d-top"><' + tag + ' class="quick-user-identity d-left' + (options.selectable ? ' quick-row-select' : '') + '"' + attrs + '>' +
+      '<span class="quick-user-avatar d-av" aria-hidden="true">' + escapeHtml(avatar.toUpperCase()) + '</span>' +
+      '<span class="list-item-content"><span class="list-item-title"><span class="quick-user-name d-name' + (options.resolveOnDemand ? ' student-item-name' : '') + '">' + escapeHtml(name) + '</span>' +
+      '<span class="list-item-role d-role">' + escapeHtml(roleLabel) + '</span>' +
+      (options.status ? '<span class="d-tag ' + (options.statusOn ? 'status-on' : 'status-off') + '">' + escapeHtml(options.status) + '</span>' : '') +
+      '</span></span></' + tag + '>' +
+      '<div class="d-duties">' + (options.time ? '<span class="quick-user-time">' + escapeHtml(options.time) + '</span>' : '') +
+      tags.map(text => '<span class="d-tag">' + escapeHtml(text) + '</span>').join('') + '</div>' +
+      '<div class="quick-user-phone-row">' + (phone ? '<span class="quick-user-phone d-meta">' + escapeHtml(phone) + '</span>' +
       '<button class="quick-user-phone-copy" type="button" data-phone="' + escapeHtml(phone) + '" data-copied="false" aria-label="复制' + escapeHtml(name) + '的手机号" title="复制手机号">' + icons.clipboard + '</button>' : '<span class="quick-user-phone-missing">未提供手机号</span>') + '</div>' +
-      '<label class="quick-user-port-field hidden" title="本地服务端口"><span>端口</span><input class="quick-user-port" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="' + escapeHtml(name) + '的本地服务端口" data-card-disabled="' + Boolean(unavailable) + '"' + disabledAttr(unavailable || options.busy) + '></label></div>' +
-      (options.duties?.length ? '<div class="quick-user-duties">' + options.duties.map(escapeHtml).join(' · ') + '</div>' : '') +
-      (options.time ? '<div class="quick-user-time">' + escapeHtml(options.time) + '</div>' : '') +
-      (options.note ? '<div class="quick-user-note">' + escapeHtml(options.note) + '</div>' : '') +
-      '<div class="quick-user-port-error hidden" role="alert">端口范围为 1～65535</div>' +
-      '<div class="quick-user-toolbar" role="group" aria-label="' + escapeHtml(name) + '的常用操作">' + LOGIN_ACTIONS.map((spec) => actionButton(meta, spec, unavailable, options.busy)).join('') + directActions +
-      '<button class="quick-user-action quick-user-more-btn" type="button" aria-controls="' + currentMenuId + '" aria-expanded="false" aria-label="' + escapeHtml(name) + '的更多操作" data-card-disabled="false"' + disabledAttr(options.busy) + '><span class="quick-user-action-mark">' + icons.more + '</span><span class="quick-user-action-label">更多</span></button></div>' +
-      '<div class="quick-user-more-menu" id="' + currentMenuId + '" popover="manual" hidden role="group" aria-label="' + escapeHtml(name) + '的更多功能">' + REVIEW_ACTIONS.map((spec) => actionButton(meta, spec, unavailable, options.busy, true)).join('') +
-      (extras ? '<div class="quick-user-extra-actions">' + extras + '</div>' : '') + '</div>';
+      (details ? '<span class="list-item-meta" title="' + escapeHtml(details) + '">' + escapeHtml(details) + '</span>' : '') + '</div>' +
+      '<div class="env-row"><div class="env-ctrl"><div class="env-switch" role="group" aria-label="' + escapeHtml(name) + '的登录目标">' +
+      '<span class="env-thumb"></span>' + target('online', '租户', '租户网站') + target('local', '本地', '本地服务') + '</div>' +
+      '<label class="quick-user-port-field port-inline" title="本地服务端口"><span>:</span><input class="quick-user-port port-inp" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-describedby="' + currentMenuId + '-error" aria-label="' + escapeHtml(name) + '的本地服务端口"' + disabledTarget + '></label></div>' + direct + '</div>' +
+      '<div class="quick-user-port-error" role="alert" id="' + currentMenuId + '-error"><span>端口范围为 1～65535</span></div>' +
+      (options.note || reason ? '<div class="quick-user-note">' + escapeHtml(options.note || reason) + '</div>' : '') +
+      '<div class="quick-user-toolbar d-dock" role="group" aria-label="' + escapeHtml(name) + '的常用操作">' + LOGIN_ACTIONS.map((spec) => actionButton(meta, spec, unavailable, options.busy)).join('') +
+      '<button class="quick-user-action quick-user-more-btn d-dock-btn" type="button" aria-controls="' + currentMenuId + '" aria-expanded="false" aria-label="' + escapeHtml(name) + '的更多操作" data-card-disabled="false"' + disabledAttr(options.busy) + '><span class="quick-user-action-mark">' + icons.more + '</span><span class="quick-user-action-label">更多</span></button></div>' +
+      '<div class="quick-user-more-menu" id="' + currentMenuId + '" popover="manual" hidden role="group" aria-label="' + escapeHtml(name) + '的更多功能">' +
+      (extras ? '<div class="quick-user-extra-actions">' + extras + '</div>' : '') +
+      REVIEW_ACTIONS.map((spec) => actionButton(meta, spec, unavailable, options.busy, true)).join('') + '</div>';
   }
 
   function stateFor(doc) { return documents.get(doc); }
   function closeMenu(card = null, restoreFocus = false, doc = card?.ownerDocument || globalThis.document) {
     const state = doc && stateFor(doc);
     if (!state?.menu || (card && state.card !== card)) return;
-    const { menu, trigger } = state;
+    const { menu, trigger, card: owner } = state;
+    state.card = state.menu = state.trigger = state.scroller = null;
     if (typeof menu.hidePopover === 'function') { try { menu.hidePopover(); } catch (_) {} }
     menu.hidden = true;
+    const pending = menu.querySelector('[data-pending="true"]');
+    if (pending) {
+      restoreAction(pending);
+      setActionPending(trigger, '正在' + pending.getAttribute('aria-label'));
+    }
     trigger.setAttribute('aria-expanded', 'false');
-    state.card?.classList.remove('is-menu-open');
-    state.card = state.menu = state.trigger = null;
+    owner.classList.remove('is-menu-open');
     if (restoreFocus && trigger.isConnected) trigger.focus();
   }
   function positionMenu(state) {
@@ -148,17 +167,19 @@
     const trigger = card.querySelector('.quick-user-more-btn');
     const menu = card.querySelector('.quick-user-more-menu');
     if (!state || !menu || trigger?.disabled) return;
-    if (state.card === card) { closeMenu(card); return; }
+    if (state.card === card) { closeMenu(card, true); return; }
     closeMenu(null, false, doc);
     if (!card.isConnected || !trigger?.isConnected) return;
     ns.ui?.closeActionMenu?.(false);
     state.card = card; state.menu = menu; state.trigger = trigger;
+    state.scroller = card.closest('.sp-scroll');
+    state.scrollTop = state.scroller?.scrollTop;
     menu.hidden = false;
     if (typeof menu.showPopover === 'function') menu.showPopover();
     trigger.setAttribute('aria-expanded', 'true');
     card.classList.add('is-menu-open');
     positionMenu(state);
-    if (focusFirst) menu.querySelector('.quick-user-menu-item:not(:disabled)')?.focus();
+    if (focusFirst) menu.querySelector('.quick-user-menu-item:not(:disabled)')?.focus({ preventScroll: true });
   }
   function installEvents(doc) {
     if (!doc?.addEventListener || documents.has(doc)) return;
@@ -166,16 +187,26 @@
     documents.set(doc, state);
     if (doc.defaultView?.MutationObserver) {
       const observer = new doc.defaultView.MutationObserver(() => {
+        for (const [row, copy] of copies) {
+          if (!row.isConnected || !copy.current()) copy.finish();
+        }
         if (state.card && (!state.card.contains(state.trigger) || !state.card.contains(state.menu) ||
             !state.trigger.isConnected || !state.trigger.getClientRects().length)) closeMenu(null, false, doc);
       });
       observer.observe(doc.body, { childList: true, subtree: true, attributeFilter: ['hidden', 'class'] });
     }
+    // 再点同一触发器时由 click 关闭，避免它先获得焦点导致菜单关了又开。
+    doc.addEventListener('mousedown', (event) => {
+      if (event.button === 0 && state.trigger?.contains(event.target)) event.preventDefault();
+    });
+    doc.addEventListener('focusin', (event) => {
+      if (state.menu && !state.menu.contains(event.target)) closeMenu(null, false, doc);
+    });
     doc.addEventListener('click', (event) => {
       const trigger = event.target.closest?.('.quick-user-more-btn');
       if (trigger) {
         event.preventDefault();
-        toggleMenu(trigger.closest('.quick-user-card'));
+        toggleMenu(trigger.closest('.quick-user-card'), true);
       } else if (state.menu && !event.composedPath().includes(state.menu)) {
         closeMenu(null, false, doc);
       }
@@ -204,7 +235,12 @@
       const next = event.key === 'ArrowDown' ? (current + 1) % items.length : (current < 0 ? items.length - 1 : (current + items.length - 1) % items.length);
       items[next].focus();
     }, true); // 先处理卡片菜单的 Escape，再交给工作台的返回快捷键。
-    doc.addEventListener('scroll', (event) => { if (state.menu && !state.menu.contains(event.target)) closeMenu(null, false, doc); }, true);
+    doc.addEventListener('scroll', (event) => {
+      if (!state.menu || state.menu.contains(event.target)) return;
+      // 浏览器将触发按钮滚入视口后，上一帧的滚动事件可能晚于点击送达。
+      if (event.target === state.scroller && state.scroller.scrollTop === state.scrollTop) return;
+      closeMenu(null, false, doc);
+    }, true);
     doc.defaultView?.addEventListener('resize', () => positionMenu(state));
   }
 
@@ -215,16 +251,31 @@
     const port = validPort(rawPort) ? normalizePort(rawPort) : rawPort;
     container.dataset.env = normalizedEnv;
     container.dataset.localPort = port;
-    if (validPort(port)) container.dataset.validLocalPort = port;
-    const select = container.querySelector('.quick-user-env-select');
-    if (select) select.value = normalizedEnv;
-    container.querySelector('.quick-user-port-field')?.classList.toggle('hidden', normalizedEnv !== 'local');
+    if (syncInput && validPort(port)) {
+      container.dataset.validLocalPort = port;
+      delete container.dataset.portDraft;
+    }
+    const local = normalizedEnv === 'local';
+    const invalid = local && !validPort(port);
+    const group = container.querySelector('.env-switch');
+    if (group) group.dataset.env = normalizedEnv;
+    container.querySelectorAll('.env-opt').forEach(button => {
+      const selected = button.dataset.val === normalizedEnv;
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    });
+    const field = container.querySelector('.port-inline');
+    if (field) {
+      field.inert = !local;
+      field.classList.toggle('show', local);
+      field.classList.toggle('err', invalid);
+    }
     const input = container.querySelector('.quick-user-port');
     if (input && syncInput) input.value = port;
-    if (normalizedEnv === 'online' || validPort(port)) {
-      container.querySelector('.quick-user-port-error')?.classList.add('hidden');
-      input?.setAttribute('aria-invalid', 'false');
-    }
+    input?.setAttribute('aria-invalid', String(invalid));
+    const error = container.querySelector('.quick-user-port-error');
+    error?.classList.toggle('open', invalid);
+    error?.setAttribute('aria-hidden', String(!invalid));
     for (const selector of ['.action-btn', '.quick-user-extra-btn']) {
       container.querySelectorAll(selector).forEach((button) => {
         button.dataset.env = normalizedEnv;
@@ -239,8 +290,7 @@
     if (!container || container.dataset.env !== 'local') return true;
     const input = container.querySelector('.quick-user-port');
     if (validPort(input?.value)) { syncTarget(container, 'local', normalizePort(input.value)); return true; }
-    container.querySelector('.quick-user-port-error')?.classList.remove('hidden');
-    input?.setAttribute('aria-invalid', 'true');
+    syncTarget(container, 'local', input?.value ?? '', false);
     input?.focus();
     return false;
   }
@@ -259,40 +309,78 @@
   function setSelected(container, selected) {
     container.classList.toggle('active', Boolean(selected));
     container.querySelector('.quick-row-select')?.setAttribute('aria-pressed', String(Boolean(selected)));
-    const check = container.querySelector('.quick-user-selected');
-    if (check) check.hidden = !selected;
+    container.classList.toggle('selected', Boolean(selected));
+  }
+  // 菜单收起后由“更多”显示进度。其它卡片发起或结束登录时，分别保留两种等待状态。
+  const copies = new Map();
+  function beginMenuCopy(row, button) {
+    const trigger = row.querySelector('.quick-user-more-btn');
+    if (!trigger || trigger.disabled || copies.has(row)) return;
+    const copy = {
+      button,
+      current: () => copies.get(row) === copy && row.contains(button),
+      finish() {
+        if (copies.get(row) !== copy) return;
+        copies.delete(row);
+        row.removeAttribute('aria-busy');
+        restoreAction(trigger);
+        setBusy(row, copy.otherBusy);
+      },
+    };
+    copies.set(row, copy);
+    row.setAttribute('aria-busy', 'true');
+    applyBusy(row, true, button);
+    setActionPending(trigger, '正在' + button.getAttribute('aria-label'));
+    return copy;
+  }
+  function cancelMenuCopies() {
+    for (const copy of copies.values()) copy.finish();
   }
   function setBusy(container, busy) {
+    const copy = copies.get(container);
+    if (copy) copy.otherBusy = busy;
+    applyBusy(container, busy || Boolean(copy), copy?.button);
+  }
+  function applyBusy(container, busy, copyButton) {
     container.querySelectorAll('[data-card-disabled]').forEach((control) => {
-      if (!busy && control.dataset.pending === 'true') {
-        control.innerHTML = control.__idleHtml;
-        control.setAttribute('aria-label', control.__idleLabel);
-        control.removeAttribute('aria-busy');
-        delete control.dataset.pending;
-        delete control.__idleHtml;
-        delete control.__idleLabel;
-      }
+      if (!busy) restoreAction(control);
       const disabled = Boolean(busy) || control.dataset.cardDisabled === 'true';
       control.disabled = disabled;
-      control.setAttribute('aria-disabled', String(disabled));
+      // 原按钮用原生 disabled 防连点，保留业务层另行设置的 aria-disabled 校验。
+      if (control === copyButton && control.dataset.cardDisabled === 'false') {
+        if (control.getAttribute('aria-disabled') === 'false') control.removeAttribute('aria-disabled');
+      } else control.setAttribute('aria-disabled', String(disabled));
     });
   }
-  function setActionPending(button) {
+  function restoreAction(control) {
+    if (control.dataset.pending !== 'true') return;
+    control.innerHTML = control.__idleHtml;
+    control.setAttribute('aria-label', control.__idleLabel);
+    control.removeAttribute('aria-busy');
+    delete control.dataset.pending;
+    delete control.__idleHtml;
+    delete control.__idleLabel;
+  }
+  function setActionPending(button, labelText = '处理中') {
+    if (button?.closest?.('.quick-user-more-menu')?.hidden) {
+      labelText = '正在' + button.getAttribute('aria-label');
+      button = button.closest('.quick-user-card').querySelector('.quick-user-more-btn');
+    }
     if (!button || button.dataset.pending === 'true') return;
     button.__idleHtml = button.innerHTML;
     button.__idleLabel = button.getAttribute('aria-label') || '';
     button.dataset.pending = 'true';
-    button.setAttribute('aria-label', '处理中');
+    button.setAttribute('aria-label', labelText);
     button.setAttribute('aria-busy', 'true');
     const mark = button.querySelector('.quick-user-action-mark, .quick-user-menu-symbol');
     if (mark) mark.innerHTML = icons.loading;
-    const label = button.querySelector('.quick-user-action-label');
-    if (label) label.textContent = '处理中';
+    const label = button.querySelector('.quick-user-action-label, .quick-user-menu-name');
+    if (label) label.textContent = button.classList.contains('quick-user-more-btn') ? '稍候' : '处理中';
   }
   function render(container, options, doc = container?.ownerDocument) {
     if (!container) return;
     installEvents(doc);
-    container.classList.add('list-item', 'quick-user-card', 'quick-action-row', 'quick-target-container');
+    container.classList.add('list-item', 'quick-user-card', 'd-card', 'quick-action-row', 'quick-target-container');
     if (options.preferenceKey) {
       container.dataset.preferenceKey = options.preferenceKey;
       container.dataset.portKey = options.portKey;
@@ -300,6 +388,7 @@
     if (options.recordEnv) container.dataset.recordEnv = options.recordEnv;
     const signature = JSON.stringify(Object.assign({}, options, { busy: undefined, pendingAction: undefined }));
     if (container.dataset.cardSignature !== signature) {
+      copies.get(container)?.finish();
       closeMenu(container);
       container.dataset.cardSignature = signature;
       container.innerHTML = content(options);
@@ -308,6 +397,7 @@
       // 手动改过摘要后，再从列表选回原目标时渲染签名可能与上次相同。
       syncTarget(container, options.meta?.env, normalizePort(options.meta?.localPort));
     }
+    container.classList.toggle('disabled-card', container.querySelector('.action-btn')?.dataset.cardDisabled === 'true');
     setBusy(container, options.busy);
     if (options.busy && options.pendingAction) setActionPending(container.querySelector('[data-action="' + options.pendingAction + '"]'));
     setSelected(container, options.selected);
@@ -318,7 +408,7 @@
     render(container, options, doc);
     return container;
   }
-  const userCard = { create, render, syncTarget, validateTarget, setSelected, setBusy, setActionPending, toggleMenu, closeMenu, markPhoneCopied, normalizeEnv, normalizePort, validPort, icons, DEFAULT_DEV_PORT };
+  const userCard = { create, render, syncTarget, validateTarget, setSelected, setBusy, setActionPending, beginMenuCopy, cancelMenuCopies, toggleMenu, closeMenu, markPhoneCopied, normalizeEnv, normalizePort, validPort, icons, DEFAULT_DEV_PORT };
   ns.userCard = userCard;
   if (typeof module !== 'undefined' && module.exports) module.exports = userCard;
 })();

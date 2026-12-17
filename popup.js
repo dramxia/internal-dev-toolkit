@@ -2651,6 +2651,7 @@ if (typeof module !== 'undefined' && module.exports) {
       case 'APP_SAVE_CREDENTIALS': return 'appLoginCredentials';
       case 'APP_SAVE_TOKEN':
       case 'APP_CLEAR_TOKEN': return 'appLoginToken';
+      case 'OTHER_SAVE_CREDENTIALS': return 'otherLoginCredentials';
       case 'OTHER_SAVE_TOKEN':
       case 'OTHER_CLEAR_TOKEN': return 'otherLoginToken';
       default: return '';
@@ -2770,26 +2771,62 @@ if (typeof module !== 'undefined' && module.exports) {
           top: 12px;
           left: 50%;
           z-index: 2147483647;
-          transform: translateX(-50%);
+          display: flex;
+          direction: ltr;
+          -webkit-text-size-adjust: 100%;
+          align-items: center;
+          gap: 7px;
           width: max-content;
           max-width: min(520px, calc(100vw - 24px));
-          padding: 9px 16px;
-          border: 1px solid rgba(74,124,89,.16);
-          border-radius: 18px;
-          background: rgba(253,254,252,.96);
-          color: #46584b;
-          box-shadow: 0 2px 6px rgba(28,46,32,.04), 0 8px 24px rgba(28,46,32,.12);
-          backdrop-filter: blur(12px);
-          font: 500 12px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+          padding: 7px 14px;
+          border: 1px solid transparent;
+          border-radius: 999px;
+          --toast-aura: linear-gradient(125deg, #B4A0FA, #F794B4 38%, #FDBB8C 72%, #FBE08A);
+          --toast-dot: var(--toast-aura);
+          background: linear-gradient(#1B1A19, #1B1A19) padding-box, var(--toast-aura) border-box #1B1A19;
+          color: #fff;
+          box-shadow: 0 10px 26px -8px rgba(24, 23, 22, .34);
+          font: 600 12px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
           text-align: center;
           white-space: pre-wrap;
           overflow-wrap: anywhere;
           pointer-events: none;
+          transform: translate3d(-50%, 0, 0);
           opacity: 0;
         }
-        .idt-toast.show { opacity: 1; }
-        .idt-toast.ok { background: rgba(240,245,238,.96); color: #3f6b4e; border-color: rgba(74,124,89,.26); }
-        .idt-toast.err { background: rgba(253,245,241,.96); color: #9e4423; border-color: rgba(176,85,47,.26); }
+        /* 长文案会贴近上下圆角，保留足够的黑色底衬。 */
+        .idt-toast.multiline { corner-shape: superellipse(3); }
+        @supports not (corner-shape: superellipse(3)) {
+          .idt-toast.multiline { border-radius: 20px; }
+        }
+        .idt-toast::before {
+          content: "";
+          flex: 0 0 6px;
+          height: 6px;
+          border-radius: 50%;
+          background: var(--toast-dot);
+        }
+        .idt-toast.ok {
+          --toast-dot: #20A06B;
+          background: #1B1A19 padding-box;
+          border-color: rgba(32, 160, 107, .45);
+        }
+        .idt-toast.err {
+          --toast-dot: #E05238;
+          background: #1B1A19 padding-box;
+          border-color: rgba(224, 82, 56, .45);
+        }
+        .idt-toast.show {
+          opacity: 1;
+          animation: idt-toast-enter 200ms cubic-bezier(.22, 1, .36, 1);
+        }
+        @keyframes idt-toast-enter {
+          from { opacity: 0; transform: translate3d(-50%, -10px, 0); }
+          to { opacity: 1; transform: translate3d(-50%, 0, 0); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .idt-toast.show { animation: none; }
+        }
       `);
     }
     if (!root.adoptedStyleSheets.includes(sheet)) root.adoptedStyleSheets.push(sheet);
@@ -2798,13 +2835,19 @@ if (typeof module !== 'undefined' && module.exports) {
   // mount 返回已挂载的节点。固定容器只清空内容，临时容器由 unmount 回收。
   function create(mount, unmount) {
     let active = null;
+    const resize = new ResizeObserver(entries => {
+      for (const { target, contentRect } of entries) {
+        if (target === active?.element) target.classList.toggle('multiline', contentRect.height > 3 * 18);
+      }
+    });
     function clear() {
       if (!active) return;
       const { element, timer } = active;
       active = null;
       clearTimeout(timer);
       window.removeEventListener('pagehide', clear);
-      element.classList.remove('show', 'ok', 'err');
+      resize.disconnect();
+      element.classList.remove('show', 'ok', 'err', 'multiline');
       element.textContent = '';
       unmount?.(element);
     }
@@ -2818,8 +2861,10 @@ if (typeof module !== 'undefined' && module.exports) {
       if (active) clearTimeout(active.timer);
       else {
         applyStyle(element.getRootNode());
+        resize.observe(element);
         element.setAttribute('role', 'status');
         element.setAttribute('aria-live', 'polite');
+        element.setAttribute('aria-atomic', 'true');
         window.addEventListener('pagehide', clear);
       }
 
@@ -2857,14 +2902,76 @@ if (typeof module !== 'undefined' && module.exports) {
   ns.ui?.toast?.clear?.();
   const showToast = ns.toast.create(() => document.getElementById('globalToast'));
   // 登录和查询可能在设置页打开后才返回，保留设置页自己的保存、重载和清理提示。
+  let feedbackVersion = 0;
   function toast(text, kind, options) {
-    if (!ns.workspaceUi?.inSettings || options?.settings) showToast(text, kind, options);
+    if (ns.workspaceUi?.inSettings && !options?.settings) return;
+    feedbackVersion++;
+    showToast(text, kind, options);
   }
-  toast.clear = showToast.clear;
+  toast.clear = () => {
+    feedbackVersion++;
+    showToast.clear();
+  };
+
+  // 仅限制提示的归属。切页、开关浮卡或新操作不会中断原模块的数据更新。
+  function feedback(feature, { passive = false, view = ns.workspaceUi?.viewVersion } = {}) {
+    const workspace = ns.workspaceUi;
+    if (workspace && (workspace.inSettings || ('activeFeature' in workspace && workspace.activeFeature !== feature) || workspace.viewVersion !== view)) {
+      return () => {};
+    }
+    let version = passive ? feedbackVersion : ++feedbackVersion;
+    return (text, kind) => {
+      if (workspace?.viewVersion !== view || version !== feedbackVersion) return;
+      ns.ui.toast(text, kind);
+      version = feedbackVersion;
+    };
+  }
+
+  // Chrome 116 的 details 收起后立即隐藏正文。先量取原生高度，再保留展开状态直到动画结束。
+  function bindDetails(card, bodySelector) {
+    const summary = card.querySelector('summary');
+    const body = card.querySelector(bodySelector);
+    let animation;
+    function change(expand) {
+      const from = card.getBoundingClientRect().height;
+      animation?.cancel();
+      if (!expand && body.contains(document.activeElement)) summary.focus({ preventScroll: true });
+      body.inert = !expand;
+      card.classList.toggle('closing', !expand);
+      card.open = expand;
+      const to = card.getBoundingClientRect().height;
+      function finish() {
+        card.open = expand;
+        card.classList.remove('closing');
+        body.inert = false;
+        animation?.cancel();
+        animation = null;
+      }
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches || from === to) return finish();
+      card.open = true;
+      animation = card.animate({ height: [from + 'px', to + 'px'] }, {
+        duration: 210, easing: getComputedStyle(card).getPropertyValue('--ease-silk').trim(), fill: 'both',
+      });
+      animation.onfinish = event => {
+        if (event.target === animation) finish();
+      };
+    }
+    summary.addEventListener('click', event => {
+      event.preventDefault();
+      change(!card.open || card.classList.contains('closing'));
+    });
+    return () => {
+      if (!card.open || card.classList.contains('closing')) change(true);
+    };
+  }
+
   let activeContentAnimation = null;
 
   function transitionTarget(kind) {
-    if (kind === 'workspace') return document.querySelector('.panel.active');
+    if (kind === 'settings') {
+      if (ns.workspaceUi.inSettings) return document.getElementById('utility-settings');
+      return document.querySelector('.panel.active') || document.getElementById('startupStatus');
+    }
     if (kind === 'quick') return document.querySelector('.quick-mode-panel:not(.hidden)');
     if (kind === 'higher') return document.getElementById('otherLoginSection');
     return document.querySelector('.panel.active');
@@ -2872,7 +2979,9 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function transitionView(update, kind = 'content', { animate = true } = {}) {
     if (typeof update !== 'function') return null;
-    // finish 而非 cancel：被打断的动画落到自然终态，连点时不会先弹回起点再重放。
+    // 高校子页共用浮卡和登录数据，切换时只让上个子页的提示失效。
+    if (kind === 'higher') feedbackVersion++;
+    // 连点时让上一段动画直接结束，避免退回起点。
     activeContentAnimation?.finish();
     activeContentAnimation = null;
     closeActionMenu(false);
@@ -2884,14 +2993,13 @@ if (typeof module !== 'undefined' && module.exports) {
     const target = transitionTarget(kind);
     if (reduceMotion || !target || typeof target.animate !== 'function') return null;
 
-    // 只做位移、不碰透明度：对整块面板做透明度下潜本身就会被看成一次闪光，
-    // 而 transform 走合成层，不会重绘面板内容。
+    // 只移动内容，避免切页时闪白。
     const animation = target.animate([
       { transform: 'translate3d(0, 5px, 0)' },
       { transform: 'translate3d(0, 0, 0)' },
     ], {
-      duration: 170,
-      easing: 'cubic-bezier(.2, .8, .2, 1)',
+      duration: kind === 'settings' ? 240 : 200,
+      easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
     });
     activeContentAnimation = animation;
     animation.finished.finally(() => {
@@ -3023,8 +3131,7 @@ if (typeof module !== 'undefined' && module.exports) {
     // 公共用户卡片自行管理操作栏和更多菜单，保留其按钮及布局。
     if (row.closest('.quick-user-card')) return;
     const sources = [...row.querySelectorAll(
-      '.action-btn:not(.action-overflow-btn), .recent-action-btn:not(.action-overflow-btn), ' +
-      '.student-app-login-btn, .student-copy-btn'
+      '.action-btn, .recent-action-btn'
     )].filter((button) => !button.closest('.quick-user-card'));
     if (sources.length < 2) {
       if (row === menuRow) closeActionMenu(false);
@@ -3046,22 +3153,16 @@ if (typeof module !== 'undefined' && module.exports) {
       button.dataset.compactedAction = '';
     });
     const primary = sources.find((button) =>
-      ['open', 'login', 'enter'].includes(button.dataset.action) ||
-      button.classList.contains('student-app-login-btn') ||
+      ['login', 'enter'].includes(button.dataset.action) ||
       button.classList.contains('primary')
     ) || sources[0];
-    const inlineActions = new Set([primary]);
-    if (primary.dataset.action === 'open') {
-      const copyToken = sources.find((button) => button.dataset.action === 'copy');
-      if (copyToken) inlineActions.add(copyToken);
-    }
-    const secondary = sources.filter((button) => !inlineActions.has(button));
+    const secondary = sources.filter((button) => button !== primary);
     secondary.forEach((button) => {
       button.hidden = true;
       button.dataset.compactedAction = 'true';
     });
     if (!secondary.length) return;
-    const group = primary.closest('.list-item-actions, .recent-item-actions, .student-item-actions') || primary.parentElement;
+    const group = primary.closest('.list-item-actions, .recent-item-actions') || primary.parentElement;
     if (!group) return;
     const more = document.createElement('button');
     more.type = 'button';
@@ -3069,7 +3170,7 @@ if (typeof module !== 'undefined' && module.exports) {
     more.title = '更多操作';
     more.setAttribute('aria-label', '更多操作');
     more.setAttribute('aria-haspopup', 'menu');
-    more.setAttribute('aria-controls', 'globalActionMenu');
+    more.setAttribute('aria-controls', ensureActionMenu().id);
     more.setAttribute('aria-expanded', 'false');
     more.textContent = '...';
     more.addEventListener('click', (event) => {
@@ -3085,8 +3186,7 @@ if (typeof module !== 'undefined' && module.exports) {
     row.dataset.compactSignature = signature;
   }
 
-  const COMPACT_ROW_SELECTOR =
-    '.recent-item, .list-item, .quick-action-row, .student-item, .quick-stage-summary, .lookup-teacher-item';
+  const COMPACT_ROW_SELECTOR = '.recent-item, .list-item:not(.quick-user-card)';
 
   function compactActions(root = document) {
     root.querySelectorAll(COMPACT_ROW_SELECTOR).forEach(compactRowActions);
@@ -3131,57 +3231,414 @@ if (typeof module !== 'undefined' && module.exports) {
     document.addEventListener('scroll', () => closeActionMenu(false), true);
   }
 
+  // 展开和收起仍要读取最新记录。保留内容未变的行及同一个按钮，避免中途清空列表。
+  const historyRowKeys = new WeakMap();
+  function renderHistoryRows(list, records, { limit, expanded, createRow, toggle, onToggle, revision, rowKey = JSON.stringify }) {
+    const more = toggle?.button || document.createElement('button');
+    if (!toggle) {
+      list.replaceChildren();
+      more.type = 'button';
+      more.className = 'load-more';
+      more.addEventListener('click', async event => {
+        if (!more.isConnected) return;
+        const view = ns.workspaceUi?.viewVersion;
+        let focused = document.activeElement === more;
+        const leave = () => { focused = false; };
+        more.addEventListener('blur', leave, { once: true });
+        try {
+          await onToggle({
+            button: more, keyboard: event.detail === 0,
+            ownsFocus: () => focused && document.activeElement === more && view === ns.workspaceUi?.viewVersion,
+          });
+        } finally {
+          more.removeEventListener('blur', leave);
+        }
+      });
+      list.appendChild(more);
+    }
+    const size = expanded ? records.length : Math.min(limit, records.length);
+    for (let i = 0; i < size; i++) {
+      const record = records[i];
+      const key = rowKey(record);
+      let row = list.children[i];
+      // 高校旧请求的按钮留在旧行，避免刷新后再次生效。
+      if (historyRowKeys.get(row) !== key || row.querySelector('.recent-action-btn:disabled')) {
+        const next = createRow(record);
+        historyRowKeys.set(next, key);
+        if (row === more) list.insertBefore(next, more);
+        else row.replaceWith(next);
+        row = next;
+      }
+      if (revision != null) row.dataset.revision = revision;
+    }
+    while (list.children.length > size + 1) more.previousElementSibling.remove();
+    const hasMore = records.length > limit;
+    const focus = toggle?.ownsFocus();
+    if (hasMore) {
+      more.setAttribute('aria-expanded', String(expanded));
+      more.textContent = expanded ? '收起' : '显示更多 (' + (records.length - limit) + ' 条)';
+    } else {
+      more.remove();
+    }
+    if (!focus || (hasMore && expanded && !toggle.keyboard)) return;
+    let target = more;
+    if (!hasMore || expanded) {
+      const row = list.children[hasMore ? limit : size - 1];
+      target = row.querySelector('button:not(:disabled, [hidden], [aria-disabled="true"], [hidden] *)');
+      if (!target) {
+        row.tabIndex = -1;
+        target = row;
+      }
+      target.focus({ preventScroll: true });
+    }
+    target.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function readHistory(type) {
+    try {
+      const response = await ns.messages.sendToBackground({ type });
+      if (response?.ok && Array.isArray(response.records)) return response.records;
+    } catch (_) {
+      // 后台未响应和存储读取失败都可由用户重新请求。
+    }
+    return null;
+  }
+
+  // 每个列表只保留最后一次选择。删除从点击起生效，同一记录在删除完成前不可再用。
+  function createHistoryActions(list, revision, storageKey, refresh) {
+    let changesSeen = 0;
+    let confirmed;
+    const versions = records => records && JSON.stringify(records.map(({ siteUrl, account, tenantId, at }) =>
+      [siteUrl, account, tenantId, at]));
+    chrome.storage.onChanged.addListener((changes, area) => {
+      const change = changes[storageKey];
+      if (area !== 'local' || !change) return;
+      changesSeen++;
+      // 删除回执与存储通知先后顺序不固定。相同的删除结果只刷新一次。
+      const duplicate = confirmed && confirmed === versions(change.newValue);
+      confirmed = null;
+      if (duplicate) return;
+      if (list.contains(menuTrigger)) closeActionMenu(false);
+      list.innerHTML = '<div class="recent-empty" role="status">正在读取历史记录…</div>';
+      refresh();
+    });
+
+    const deleting = new Set();
+    let active;
+    function begin(button, key) {
+      const row = button.closest('.recent-item');
+      const view = ns.workspaceUi?.viewVersion;
+      const attached = () => list.contains(button) && row?.dataset.revision === String(revision());
+      if (button.disabled || deleting.has(key) || !attached()) return;
+      active?.finish();
+      const action = {
+        // 高校登入成功会更新该行，提交前始终核对行，提交后按操作和页面接收结果。
+        current: () => active === action && view === ns.workspaceUi?.viewVersion && (action.submitted || attached()),
+        finish() {
+          if (active !== action) return;
+          active = null;
+          if (attached()) action.restore?.();
+        },
+      };
+      active = action;
+      return action;
+    }
+
+    async function remove(button, key, message) {
+      const action = begin(button, key);
+      if (!action) return;
+      const notify = feedback(message.type.startsWith('APP_') ? 'appLogin' : 'otherLogin');
+      deleting.add(key);
+      const view = ns.workspaceUi?.viewVersion;
+      const before = changesSeen;
+      message.payload.expectedAt = Number(button.closest('.recent-item').dataset.at);
+      try {
+        const result = await ns.messages.sendToBackground(message);
+        if (!result?.ok) throw new Error(result?.error || '后台未确认删除');
+        if (active === action && view === ns.workspaceUi?.viewVersion) notify('已删除历史记录', 'ok');
+        if (before === changesSeen) {
+          confirmed = versions(result.records);
+          await refresh();
+        }
+      } catch (error) {
+        if (action.current()) notify(`删除失败: ${error.message}`, 'err');
+      } finally {
+        deleting.delete(key);
+        action.finish();
+      }
+    }
+    return { begin, remove, cancel: () => active?.finish() };
+  }
+
+  function showHistoryError(wrap, retry) {
+    wrap.innerHTML = '<div class="recent-empty" role="status">历史记录读取失败</div>' +
+      '<button type="button" class="btn btn-soft history-retry">重试</button>';
+    wrap.querySelector('button').addEventListener('click', retry, { once: true });
+  }
+
+  let lastEdit = 0;
+  function editTime() {
+    lastEdit = Math.max(lastEdit + 0.001, performance.timeOrigin + performance.now());
+    return lastEdit;
+  }
+
+  function bindCredentialEditor({ $, readForm, fillForm, getType, saveType, invalidate, busy }) {
+    const fields = ['siteUrl', 'account', 'password'];
+    const touched = new Set();
+    let revision = 0, editedAt = 0, dirty = false, pending, initial;
+    let identity, previousSite = '', loaded = false, readFailed = false;
+    const protocol = getType.startsWith('APP_') ? 'http' : 'https';
+    function origin(raw = readForm().siteUrl) {
+      if (!raw || /^(?!https?:\/\/)[a-z][a-z\d+.-]*:(?!\d+(?:[/?#]|$))/i.test(raw)) return '';
+      try {
+        const url = new URL(/^https?:\/\//i.test(raw) ? raw : protocol + '://' + raw);
+        return url.username || url.password ? '' : url.origin;
+      } catch (_) { return ''; }
+    }
+
+    function matches(token = {}) {
+      const form = readForm();
+      return Boolean(identity?.siteUrl && identity.siteUrl === origin() && identity.account === form.account &&
+        (token.siteUrl == null || (origin(token.siteUrl) === identity.siteUrl && token.account === form.account)));
+    }
+
+    function accept() {
+      identity = { siteUrl: origin(), account: readForm().account };
+    }
+
+    async function load() {
+      const res = await ns.messages.sendToBackground({ type: getType });
+      if (!res?.ok) throw new Error(res?.error || '读取登录信息失败');
+      const sameSite = !touched.has('siteUrl') || (origin() && origin() === origin(res.siteUrl));
+      for (const field of fields) {
+        if (!touched.has(field) && sameSite) $(field).value = res[field] || '';
+      }
+      previousSite = origin();
+      loaded = true;
+      if (!identity) identity = { siteUrl: origin(res.siteUrl || ''), account: res.account || '' };
+    }
+
+    function render() {
+      const notify = feedback(getType.startsWith('APP_') ? 'appLogin' : 'otherLogin', { passive: true });
+      readFailed = false;
+      initial = load();
+      return initial.catch(error => {
+        readFailed = true;
+        notify(error.message, 'err');
+      });
+    }
+
+    function mark(field) {
+      touched.add(field);
+      revision++;
+      editedAt = editTime();
+      dirty = true;
+    }
+
+    function save({ reload = false, current = () => true, notify } = {}) {
+      if (!dirty) return true;
+      if (pending?.version === revision) {
+        if (notify) pending.notify = notify;
+        return pending.write;
+      }
+      const view = ns.workspaceUi?.viewVersion;
+      const canNotify = () => !reload && view === ns.workspaceUi?.viewVersion && current();
+      const request = { version: revision, notify: notify || feedback(getType.startsWith('APP_') ? 'appLogin' : 'otherLogin', { passive: true }) };
+      pending = request;
+      const timer = setTimeout(() => {
+        if (revision === request.version && canNotify()) request.notify('登录信息尚未确认保存，请重试', 'err');
+      }, 5000);
+      request.write = (async () => {
+        // 初次读取期间只改了部分字段，等其余字段补齐再写入完整表单。
+        if (!loaded && touched.size < fields.length) {
+          if (readFailed) render();
+          await initial;
+        }
+        if (request.version !== revision) return true;
+        const form = readForm();
+        if (form.siteUrl && !origin()) throw new Error('请输入有效的 HTTP(S) 站点地址');
+        const result = await ns.messages.sendToBackground({ type: saveType, payload: { ...form, editedAt } });
+        if (request.version !== revision) return true;
+        if (!result?.ok) throw new Error(result?.error || '后台未确认保存');
+        dirty = false;
+        accept();
+        return true;
+      })().catch(error => {
+        if (request.version !== revision) return true;
+        if (canNotify()) request.notify('保存失败，请重试。' + error.message, 'err');
+        return false;
+      }).finally(() => {
+        clearTimeout(timer);
+        if (pending === request) pending = null;
+      });
+      return request.write;
+    }
+
+    for (const field of fields) {
+      $(field).addEventListener('input', () => {
+        mark(field);
+        if (field === 'siteUrl' && previousSite !== origin()) {
+          if (previousSite || loaded) {
+            fillForm({ account: '', password: '' });
+            touched.add('account');
+            touched.add('password');
+          }
+          previousSite = origin();
+          identity = null;
+          invalidate(true);
+        } else if (field === 'account' && !matches()) {
+          identity = null;
+          invalidate(false);
+        }
+        if (busy()) save();
+      });
+      $(field).addEventListener('blur', () => save());
+    }
+
+    return {
+      render, save, matches, accept, origin,
+      replace(form) {
+        const changed = origin(form.siteUrl) !== origin();
+        fillForm(form);
+        previousSite = origin();
+        fields.forEach(mark);
+        if (!matches()) {
+          identity = null;
+          invalidate(changed);
+        }
+      },
+      async tokenContext(notify) {
+        const version = revision;
+        if (!loaded) await initial;
+        if (!await save({ notify }) || version !== revision) throw new Error('请先确认登录信息');
+        const siteUrl = origin();
+        if (!siteUrl) throw new Error('请先填写有效站点地址');
+        return { siteUrl, account: readForm().account };
+      },
+      flush(token) {
+        const credentials = save({ reload: true });
+        const value = token?.flush();
+        if (credentials === true) return value;
+        if (value === true) return credentials;
+        return Promise.all([credentials, value]).then(results => results.every(Boolean));
+      },
+      get revision() { return revision; },
+    };
+  }
+
   // 同一版编辑只提交一次。离开超时只结束导航等待，原请求继续跟踪到后台确认。
-  function bindTokenEditor({ input, saved, apply, saveType, clearType }) {
+  function bindTokenEditor({ input, saved, show, apply, saveType, clearType, credentials, copyButton, clearButton, getType, storageKey }) {
     let revision = 0;
     let editedAt = 0;
     let dirty = false;
     let pending;
     let failed = false;
     let uncertain = false;
+    let readVersion = 0;
+    let seen = {};
+    let conflict;
+    let retryBase;
+
+    function snapshot(state) {
+      return { token: state.token || '', updatedAt: state.updatedAt || 0,
+        siteUrl: state.siteUrl || '', account: state.account || '' };
+    }
+
+    function display(state, update = false) {
+      seen = credentials.matches(state) ? state : {};
+      conflict = retryBase = null;
+      (update ? apply : show)(seen);
+    }
+
+    async function render() {
+      const read = ++readVersion;
+      const version = revision;
+      const edit = credentials.revision;
+      let result;
+      try { result = await ns.messages.sendToBackground({ type: getType }); } catch (_) {}
+      if (read !== readVersion || edit !== credentials.revision || version !== revision || dirty) return;
+      display(result?.ok ? result : {});
+    }
+
     input.addEventListener('input', () => {
       revision++;
-      editedAt = Math.max(editedAt + 0.001, performance.timeOrigin + performance.now());
+      editedAt = editTime();
       dirty = true;
       failed = false;
+      if (conflict && input.textContent.trim()) {
+        retryBase = conflict;
+        conflict = null;
+      }
     });
 
-    function save({ reload = false } = {}) {
+    const feature = getType.startsWith('APP_') ? 'appLogin' : 'otherLogin';
+    function save({ reload = false, clear = false, notify } = {}) {
       if (pending?.version === revision) {
         if (reload) pending.silent = true;
+        if (notify) pending.notify = notify;
         return pending.write;
       }
-      if (!dirty) return true;
-      const value = input.textContent.trim();
-      if (value === saved() && !uncertain && !pending) {
+      if (!dirty && !clear) return true;
+      const value = clear ? '' : input.textContent.trim();
+      if (value === saved() && !uncertain && !pending && !clear) {
         dirty = false;
         return true;
       }
-      const request = { version: revision, silent: reload };
+      const request = { version: revision, silent: reload, value, notify: notify || feedback(feature, { passive: reload }) };
+      readVersion++;
       pending = request;
       uncertain = true;
       let timer;
       request.timeout = new Promise(resolve => {
         timer = setTimeout(() => {
           if (!request.silent && request.version === revision) {
-            toast('后台未响应，凭证尚未确认保存。可进入设置重新加载。', 'err');
+            request.notify('后台未响应，凭证尚未确认保存。可进入设置重新加载。', 'err');
           }
           request.silent = true;
           resolve(false);
         }, 5000);
       });
-      const message = { type: value ? saveType : clearType, payload: { token: value, editedAt } };
-      request.write = ns.messages.sendToBackground(message, { track: false }).then(result => {
+      const message = { type: value ? saveType : clearType, payload: { token: value, editedAt, expectedToken: snapshot(value && retryBase || seen) } };
+      request.write = (async () => {
+        if (value) {
+          Object.assign(message.payload, await credentials.tokenContext(request.notify));
+          request.account = message.payload.account;
+        }
+        if (request.version !== revision) return;
+        return ns.messages.sendToBackground(message, { track: false });
+      })().then(async result => {
         if (request.version !== revision) return false;
+        if (result?.conflict) {
+          const read = ++readVersion;
+          const current = await ns.messages.sendToBackground({ type: getType });
+          if (request.version !== revision) return false;
+          if (read === readVersion && current?.ok) {
+            if (dirty && input.textContent.trim()) {
+              conflict = credentials.matches(current) ? current : {};
+            } else {
+              dirty = uncertain = false;
+              display(current, true);
+            }
+          }
+          if (!request.silent) request.notify(result.error + (conflict ? '。草稿已保留，请重新编辑或删空输入查看最新值' : ''), 'err');
+          return false;
+        }
         if (!result?.ok) throw new Error(result?.error || '后台未确认保存');
         dirty = failed = uncertain = false;
-        apply({ ...result, token: value });
-        if (!request.silent) toast(value ? 'Token 已保存' : 'Token 已清除', 'ok');
+        if (value) credentials.accept();
+        const latest = request.observed;
+        if (latest && (latest.token || '') !== value) {
+          display(latest, true);
+          if (!request.silent) request.notify('Token 已变更，请核对后重试', 'err');
+          return false;
+        }
+        display(latest || { ...result, token: value }, true);
+        if (!request.silent) request.notify(value ? 'Token 已保存' : 'Token 已清除', 'ok');
         return true;
       }).catch(error => {
         if (request.version === revision) {
           failed = !request.silent;
-          if (!request.silent) toast('保存失败，请重试。' + error.message, 'err');
+          if (!request.silent) request.notify('保存失败，请重试。' + error.message, 'err');
         }
         return false;
       }).finally(() => {
@@ -3191,14 +3648,82 @@ if (typeof module !== 'undefined' && module.exports) {
       return request.write;
     }
 
+    async function leave(notify) {
+      const version = revision;
+      const write = save({ notify });
+      const ok = pending ? await Promise.race([write, pending.timeout]) : await write;
+      return ok && version === revision;
+    }
+
+    let copyRevision = 0;
+    chrome.storage.onChanged.addListener((changes, area) => {
+      const change = changes[storageKey];
+      if (area !== 'local' || !change) return;
+      readVersion++;
+      const state = change.newValue || {};
+      // 回执先到时，识别已经显示过的本次保存，保留等待中的复制操作。
+      if (!pending && state.updatedAt && state.updatedAt === seen.updatedAt &&
+          state.token === seen.token && credentials.matches(state) && !dirty) {
+        display(state);
+        return;
+      }
+      const own = pending && pending.value === (state.token || '') &&
+        (!state.token || (credentials.origin() === state.siteUrl && state.account === pending.account));
+      if (pending) pending.observed = state;
+      if (own) {
+        retryBase = null;
+        seen = state;
+        return;
+      }
+      copyRevision++;
+      if (!dirty) display(state, true);
+      else uncertain = true;
+    });
+    // 点击清空时保留原草稿，待后台确认后再替换。键盘 Tab 仍按正常失焦保存。
+    clearButton?.addEventListener('mousedown', event => {
+      if (document.activeElement === input) event.preventDefault();
+    });
+    clearButton?.addEventListener('click', () => {
+      if (pending?.value === '' && pending.version === revision) return;
+      revision++;
+      editedAt = editTime();
+      save({ clear: true });
+    });
+    copyButton?.addEventListener('click', async () => {
+      const notify = feedback(feature);
+      const copy = ++copyRevision;
+      const view = ns.workspaceUi?.viewVersion;
+      const edit = credentials.revision;
+      const version = revision;
+      const value = input.textContent.trim();
+      const current = () => copy === copyRevision && view === ns.workspaceUi?.viewVersion &&
+        edit === credentials.revision && version === revision && value === input.textContent.trim();
+      try {
+        if (dirty && !await leave(notify)) return;
+        if (!current()) return;
+        const result = await ns.messages.sendToBackground({ type: getType });
+        if (!current()) return;
+        if (!result?.ok || !result.token || !credentials.matches(result)) return notify('暂无 Token', 'err');
+        if (value !== saved() || result.token !== value) {
+          display(result, true);
+          return notify('Token 已变更，请核对后再复制', 'err');
+        }
+        await navigator.clipboard.writeText(result.token);
+        if (current()) notify('Token 已复制', 'ok');
+      } catch (error) {
+        if (current()) notify(`复制失败: ${error.message}`, 'err');
+      }
+    });
     input.addEventListener('blur', () => save());
     return {
-      save,
-      async leave() {
-        const version = revision;
-        const write = save();
-        const ok = pending ? await Promise.race([write, pending.timeout]) : await write;
-        return ok && version === revision;
+      save, leave, render,
+      cancelCopy() { copyRevision++; },
+      reset() {
+        revision++;
+        seen = {};
+        pending = conflict = retryBase = null;
+        dirty = failed = uncertain = false;
+        input.textContent = '';
       },
       flush() {
         // 已失败的失焦写入先告知重载窗口。再次点击重载时再提交这份草稿。
@@ -3213,12 +3738,12 @@ if (typeof module !== 'undefined' && module.exports) {
     };
   }
 
-  ns.ui = { bindTokenEditor, toast, transitionView, compactActions, observeActions, closeActionMenu };
+  ns.ui = { bindDetails, feedback, renderHistoryRows, createHistoryActions, readHistory, showHistoryError, editTime, bindCredentialEditor, bindTokenEditor, toast, transitionView, compactActions, observeActions, closeActionMenu };
 })();
 
 
 /* ===== src/popup/workspace-ui.js ===== */
-/* 内部开发工具箱 — 侧边栏任务工作台与工具屏路由 */
+/* 内部开发工具箱 — 侧边栏导航、随滚浮卡和设置 */
 (() => {
   'use strict';
 
@@ -3240,8 +3765,8 @@ if (typeof module !== 'undefined' && module.exports) {
       label: '师生关系',
       shortLabel: '关系',
       panelId: 'panel-quick',
-      path: '教师 -> 学生',
-      utilities: { history: 'quick-history', token: 'admin-token' },
+      path: '教师 → 学生',
+      utilities: { history: 'quick-history' },
       usesProjectContext: true,
     },
     otherLogin: {
@@ -3281,9 +3806,6 @@ if (typeof module !== 'undefined' && module.exports) {
     relations: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="17" r="3"/><path d="M9.5 8.5l5 7M17 7h-5a5 5 0 0 0-5 5v2"/></svg>',
     higher: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10l9-6 9 6"/><path d="M5 10v8M9 10v8M15 10v8M19 10v8M3 20h18"/></svg>',
     app: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 5h4M11 19h2"/></svg>',
-    history: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>',
-    token: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l4 4M14 6l4 4"/></svg>',
-    domain: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>',
   });
 
   let definitions = [];
@@ -3291,12 +3813,14 @@ if (typeof module !== 'undefined' && module.exports) {
   let activeUtility = '';
   let returnState = null;
   let viewVersion = 0;
+  let cardRequest = 0;
   const beforeLeave = new Map();
   const featureLifecycles = new Map();
   const featureInitPromises = new Map();
   const workspaceScroll = new Map();
   const otherViewScroll = new Map([['account', 0], ['teachers', 0]]);
   let activeOtherView = 'account';
+  let otherViewVersion = 0;
   let shellBound = false;
   let environment = '';
   let environmentState = '';
@@ -3361,9 +3885,10 @@ if (typeof module !== 'undefined' && module.exports) {
   function activateFeature(workspace) {
     if (!workspace) return;
     const lifecycle = featureLifecycles.get(workspace.feature);
+    const feedback = ns.ui.feedback(workspace.feature, { passive: true });
     ensureFeatureInitialized(workspace.feature)
-      .then(() => lifecycle?.activate?.(workspace))
-      .catch((error) => ns.ui.toast(error?.message || '模块初始化失败', 'err'));
+      .then(() => activeWorkspace === workspace && lifecycle?.activate?.(workspace, feedback))
+      .catch((error) => feedback(error?.message || '模块初始化失败', 'err'));
   }
 
   function warmInactiveFeatures(activeFeature) {
@@ -3552,14 +4077,18 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function renderDock() {
     const dock = $('workspaceDock');
-    if (!dock) return;
-    dock.innerHTML = definitions.map((item) => (
-      `<button class="workspace-dock-item" type="button" data-workspace-id="${item.workspaceId}" ` +
-      `aria-label="${item.projectName} / ${item.label}">` +
-      `<span class="workspace-dock-icon">${ICONS[item.id]}</span>` +
-      `<span>${item.shortLabel}</span></button>`
-    )).join('');
-    dock.classList.toggle('is-scrollable', definitions.length > 4);
+    if (!dock || dock.querySelector('.workspace-dock-item')) return;
+    for (const item of definitions) {
+      const button = document.createElement('button');
+      button.className = 'workspace-dock-item c-dock-btn';
+      button.type = 'button';
+      button.dataset.workspaceId = item.workspaceId;
+      button.setAttribute('aria-label', item.projectName + ' / ' + item.label);
+      button.setAttribute('aria-controls', item.panelId);
+      button.innerHTML = '<span class="workspace-dock-icon">' + ICONS[item.id] + '</span>';
+      button.append(item.shortLabel);
+      dock.appendChild(button);
+    }
   }
 
   function createUtilityScreens() {
@@ -3571,10 +4100,20 @@ if (typeof module !== 'undefined' && module.exports) {
       if (!sources.length) return;
       const screen = document.createElement('section');
       screen.className = sources.length > 1 ? 'utility-screen utility-screen-grouped' : 'utility-screen';
+      screen.classList.add('c-inline-card');
       screen.id = `utility-${id}`;
+      screen.setAttribute('aria-label', meta.title);
       screen.dataset.utilityId = id;
       screen.hidden = true;
       sources.forEach((source) => screen.appendChild(source));
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'utility-close';
+      close.title = '收起' + meta.title;
+      close.setAttribute('aria-label', close.title);
+      close.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>';
+      close.addEventListener('click', () => { if (activeUtility === id) back(); });
+      screen.querySelector('.section-header, .utility-section-heading, .quick-section-heading').appendChild(close);
       host.appendChild(screen);
     });
   }
@@ -3584,6 +4123,12 @@ if (typeof module !== 'undefined' && module.exports) {
     if (!button) return;
     const available = Boolean(utilityId && $(`utility-${utilityId}`));
     button.hidden = !available;
+    const expanded = available && activeUtility === utilityId;
+    button.classList.toggle('active', expanded);
+    button.setAttribute('aria-pressed', String(expanded));
+    button.setAttribute('aria-expanded', String(expanded));
+    if (available) button.setAttribute('aria-controls', 'utility-' + utilityId);
+    else button.removeAttribute('aria-controls');
     button.dataset.utilityId = available ? utilityId : '';
     if (available) {
       button.title = UTILITY_META[utilityId].title;
@@ -3597,7 +4142,7 @@ if (typeof module !== 'undefined' && module.exports) {
     if (customStatus) return customStatus();
     if (activeWorkspace.feature === 'quickLogin') {
       const notice = $('quickAuthNotice');
-      if (notice?.dataset.kind === 'warning') return '需要 Token';
+      if (notice?.dataset.kind === 'warn') return '需要 Token';
       if (notice?.dataset.kind === 'ready') return 'Token 就绪';
       return '检查 Token';
     }
@@ -3607,30 +4152,54 @@ if (typeof module !== 'undefined' && module.exports) {
     return shell && !shell.classList.contains('empty') ? 'Token 就绪' : '未登录';
   }
 
+  function environmentLocked() {
+    if (environmentState === 'relations') return activeWorkspace?.feature === 'quickLogin';
+    return activeWorkspace?.usesProjectContext && ['pending', 'failed'].includes(environmentState);
+  }
+
   function syncEnvironment() {
     const bar = $('adminEnvironmentBar');
-    if (!bar) return;
     bar.hidden = !activeWorkspace?.usesProjectContext || activeUtility === 'settings' || !environment;
-    const options = $('adminEnvironmentOptions');
     const pending = environmentState === 'pending';
     const failed = environmentState === 'failed';
-    const restoring = environmentState === 'relations' && activeWorkspace?.feature === 'quickLogin';
-    const label = environment === 'production' ? '生产环境' : '测试环境';
+    const relations = activeWorkspace?.feature === 'quickLogin';
+    const restoring = environmentState === 'relations' && relations;
+    const production = environment === 'production';
+    const label = production ? '生产环境' : '测试环境';
     bar.dataset.environment = environment;
+    bar.dataset.state = pending || failed || restoring ? environmentState : environment;
     let text = label;
     if (pending) text = '正在同步后台环境…';
     if (failed) text = '环境同步失败';
     if (restoring) text += ' · 正在恢复查询…';
-    $('adminEnvironmentLabel').textContent = text;
+    const status = $('adminEnvironmentLabel');
+    if (status.textContent !== text) status.textContent = text;
+    const detail = $('adminEnvironmentDetail');
+    let info = '';
+    if (!bar.hidden && !environmentLocked()) {
+      const address = $('domainSummaryValue').title || ns.currentProject.getBaseUrl?.() || '';
+      info = production ? '谨慎操作' : address.replace(/^https?:\/\//, '').split('/')[0];
+    }
+    detail.textContent = detail.title = info;
+    $('adminEnvironmentBadge').textContent = label;
+    $('adminEnvironmentBadge').classList.toggle('production', production);
+    $('adminEnvironmentReadonly').hidden = !relations || pending || failed;
     $('retryEnvironmentBtn').hidden = !failed;
-    options.hidden = failed || activeWorkspace?.feature !== 'adminPanel' || Boolean(activeUtility);
+    const options = $('adminEnvironmentOptions');
+    options.hidden = pending || failed || relations;
     options.querySelectorAll('button').forEach((button) => {
       button.setAttribute('aria-pressed', String(button.dataset.environment === environment));
-      button.disabled = pending;
+      button.disabled = pending || failed;
     });
+    const locked = Boolean(environmentLocked());
+    document.querySelector('.panels').inert = locked || activeUtility === 'settings';
+    $('utilityHost').inert = locked || activeUtility === 'settings';
+    $('workspaceHistoryBtn').disabled = $('workspaceTokenBtn').disabled = locked;
   }
 
   function setEnvironment(scope, state = '') {
+    if (activeWorkspace?.usesProjectContext && activeUtility !== 'settings' &&
+        (environment !== scope.environment || state === 'pending')) cardRequest++;
     environment = scope.environment;
     environmentState = state;
     document.body.classList.toggle('environment-pending', state === 'pending' || state === 'failed');
@@ -3640,20 +4209,35 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function syncHeader() {
     syncEnvironment();
-    if (!activeWorkspace || activeUtility) return;
-    $('workspaceSettingsBtn').hidden = false;
+    const settings = activeUtility === 'settings';
+    $('workspaceSettingsBtn').hidden = settings;
+    $('workspaceBackBtn').hidden = !settings;
+    if (settings || !activeWorkspace) {
+      const parent = returnState?.parent?.utility;
+      const startup = $('startupStatus').textContent.startsWith('启动失败') ? '启动失败' : '正在连接';
+      const origin = parent ? UTILITY_META[parent].title : activeWorkspace?.label || startup;
+      $('workspaceTitle').textContent = settings ? '设置' : '内部开发工具箱';
+      $('workspaceProject').textContent = settings ? '返回 ' + origin : startup;
+      $('workspacePath').textContent = $('workspaceStatus').textContent = '';
+      $('workspaceHistoryBtn').hidden = $('workspaceTokenBtn').hidden = true;
+      return;
+    }
     $('workspaceTitle').textContent = activeWorkspace.label;
     $('workspaceProject').textContent = activeWorkspace.projectName;
     $('workspacePath').textContent = activeWorkspace.path;
-    const waiting = environmentState === 'relations' ? activeWorkspace.feature === 'quickLogin'
-      : activeWorkspace.usesProjectContext && environmentState;
-    $('workspaceStatus').textContent = waiting ? '' : currentWorkspaceStatus();
+    const status = environmentLocked() ? '' : currentWorkspaceStatus();
+    if ($('workspaceStatus').textContent !== status) $('workspaceStatus').textContent = status;
     setHeaderAction('workspaceHistoryBtn', activeWorkspace.utilities.history);
     setHeaderAction('workspaceTokenBtn', activeWorkspace.utilities.token);
   }
 
   function syncDock() {
-    document.querySelectorAll('.workspace-dock-item').forEach((button) => {
+    const dock = $('workspaceDock');
+    dock.hidden = !activeWorkspace;
+    dock.inert = !activeWorkspace || activeUtility === 'settings';
+    dock.setAttribute('aria-hidden', String(dock.inert));
+    dock.style.setProperty('--active-idx', Math.max(0, definitions.indexOf(activeWorkspace)));
+    dock.querySelectorAll('.workspace-dock-item').forEach((button) => {
       const selected = button.dataset.workspaceId === activeWorkspace?.workspaceId;
       button.classList.toggle('active', selected);
       if (selected) button.setAttribute('aria-current', 'page');
@@ -3661,19 +4245,22 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  function activateWorkspace(workspace, options = {}) {
+  function activateWorkspace(workspace) {
     if (!workspace) return false;
     const main = $('workspaceMain');
-    if (activeWorkspace && main && !activeUtility) workspaceScroll.set(activeWorkspace.workspaceId, main.scrollTop);
+    if (activeWorkspace && main) workspaceScroll.set(activeWorkspace.workspaceId, panelScroll());
     if (activeWorkspace?.feature !== workspace.feature) featureLifecycles.get(activeWorkspace?.feature)?.deactivate?.();
     ns.ui?.closeActionMenu?.(false);
     ns.userCard?.closeMenu();
+    ns.userCard?.cancelMenuCopies?.();
     viewVersion++;
     activeWorkspace = workspace;
-    activeUtility = '';
-    document.body.classList.remove('utility-open');
-    $('workspaceBackBtn').hidden = true;
-    document.querySelectorAll('.utility-screen').forEach((screen) => { screen.hidden = true; });
+    if (activeUtility !== 'settings') {
+      activeUtility = '';
+      returnState = null;
+    }
+    document.querySelector('.workspace-brand').innerHTML = ICONS[workspace.id];
+    showCard('', false);
     document.querySelectorAll('.panel').forEach((panel) => {
       const selected = panel.id === workspace.panelId;
       panel.classList.toggle('active', selected);
@@ -3682,16 +4269,13 @@ if (typeof module !== 'undefined' && module.exports) {
     });
     syncHeader();
     syncDock();
-    const targetScroll = Number.isFinite(options.restoreScroll)
-      ? options.restoreScroll
-      : (workspaceScroll.get(workspace.workspaceId) || 0);
-    if (main) main.scrollTop = targetScroll;
+    if (main && activeUtility !== 'settings') main.scrollTop = workspaceScroll.get(workspace.workspaceId) || 0;
     activateFeature(workspace);
     return true;
   }
 
   function commitWorkspace(workspace, options = {}) {
-    const update = () => activateWorkspace(workspace, options);
+    const update = () => activateWorkspace(workspace);
     if (options.transition === false || !ns.ui?.transitionView) return update();
     const animate = workspace.feature !== 'componentInspector' && activeWorkspace?.feature !== 'componentInspector';
     ns.ui.transitionView(update, 'workspace', { animate });
@@ -3722,106 +4306,140 @@ if (typeof module !== 'undefined' && module.exports) {
     }
   }
 
-  async function openUtility(utilityId, trigger = document.activeElement) {
-    const screen = $(`utility-${utilityId}`);
-    const meta = UTILITY_META[utilityId];
-    if (!screen || !meta || (!activeWorkspace && utilityId !== 'settings')) return false;
-    if (activeUtility === 'settings') return false;
-    const origin = viewVersion;
-    if (utilityId.startsWith('admin-')) {
-      try {
-        await ensureFeatureInitialized('adminPanel');
-        if (viewVersion !== origin || activeUtility) return false;
-      } catch (error) {
-        ns.ui.toast(error.message || '后台信息加载失败', 'err');
-        return false;
+  function panelScroll() {
+    const y = $('workspaceMain').scrollTop;
+    const wrap = $('utilityHost').parentElement;
+    if (wrap.inert || !wrap.offsetHeight) return y;
+    // 浮卡占用的高度不计入模块滚动位置。
+    if (y >= wrap.offsetHeight) return y - wrap.offsetHeight;
+    return returnState?.scrollTop || 0;
+  }
+
+  function showCard(id, animate = true) {
+    const host = $('utilityHost');
+    const wrap = host.parentElement;
+    wrap.inert = !id;
+    wrap.classList.toggle('open', Boolean(id));
+    if (!id && animate) {
+      // 动画被新一次打开打断时，旧回调不得再把新卡片隐藏。
+      const collapse = wrap.getAnimations().find(item => item.transitionProperty === 'grid-template-rows');
+      if (collapse) {
+        const finish = () => {
+          if (wrap.inert && !wrap.getAnimations().length) showCard('', false);
+        };
+        collapse.finished.then(finish, finish);
+        return;
       }
     }
-    // 设置临时盖在原工具页上，保留草稿和在途操作。真正离开工具页时再检查保存和登录状态。
-    const nested = utilityId === 'settings' && activeUtility;
-    if (!nested && activeUtility && !(await runBeforeLeave(activeUtility))) return false;
-    if (viewVersion !== origin) return false;
+    for (const child of host.children) child.hidden = child.dataset.utilityId !== id;
+  }
+
+  function toggleSettings(open) {
+    ns.ui.transitionView(() => {
+      document.body.classList.toggle('utility-open', open);
+      $('utility-settings').hidden = !open;
+      syncHeader();
+      syncDock();
+    }, 'settings');
+  }
+
+  async function openUtility(utilityId, trigger = document.activeElement) {
+    if (activeUtility === 'settings' || !UTILITY_META[utilityId] || !$('utility-' + utilityId)) return false;
+    const main = $('workspaceMain');
+    const settings = utilityId === 'settings';
+    if (!settings && (!activeWorkspace || !Object.values(activeWorkspace.utilities).includes(utilityId) ||
+        environmentLocked() || navigationGate.isActive())) return false;
+    if (utilityId === activeUtility) return back();
+
+    const request = ++cardRequest;
+    const origin = viewVersion;
+    if (!settings) {
+      if (activeUtility && !(await runBeforeLeave(activeUtility))) return false;
+      if (activeWorkspace.feature !== 'quickLogin') {
+        try {
+          await ensureFeatureInitialized(activeWorkspace.feature);
+        } catch (error) {
+          if (request === cardRequest) ns.ui.toast(error.message || '账号信息加载失败', 'err');
+          return false;
+        }
+      }
+      if (request !== cardRequest || viewVersion !== origin || environmentLocked()) return false;
+    }
+    ns.ui.closeActionMenu?.(false);
+    ns.userCard?.closeMenu();
+    ns.userCard?.cancelMenuCopies?.();
     viewVersion++;
     returnState = {
-      parent: nested ? { utility: activeUtility, state: returnState } : null,
-      workspaceId: activeWorkspace?.workspaceId,
-      scrollTop: $('workspaceMain')?.scrollTop || 0,
+      parent: settings && activeUtility ? { utility: activeUtility, state: returnState } : null,
+      scrollTop: settings ? main.scrollTop : panelScroll(),
       trigger,
     };
-    ns.ui?.closeActionMenu?.(false);
-    ns.userCard?.closeMenu();
     activeUtility = utilityId;
-    if (utilityId === 'settings') ns.ui?.toast?.clear?.();
-    document.body.classList.add('utility-open');
-    document.querySelectorAll('.panel').forEach((panel) => panel.classList.remove('active'));
-    document.querySelectorAll('.utility-screen').forEach((item) => { item.hidden = item !== screen; });
-    $('workspaceBackBtn').hidden = false;
-    $('workspaceTitle').textContent = meta.title;
-    $('workspaceProject').textContent = utilityId === 'settings' ? '' : activeWorkspace.projectName;
-    $('workspacePath').textContent = utilityId === 'settings' ? '内部开发工具箱' : '工具屏';
-    $('workspaceSettingsBtn').hidden = utilityId === 'settings';
-    syncEnvironment();
-    $('workspaceStatus').textContent = '';
-    ['workspaceHistoryBtn', 'workspaceTokenBtn'].forEach((id) => { $(id).hidden = true; });
-    if ($('workspaceMain')) $('workspaceMain').scrollTop = 0;
-    requestAnimationFrame(() => !screen.hidden && screen.querySelector('button, input, [contenteditable="true"]')?.focus({ preventScroll: true }));
+    if (settings) {
+      ns.ui.toast?.clear?.();
+      if (!returnState.parent) showCard('', false);
+      toggleSettings(true);
+      $('workspaceBackBtn').focus({ preventScroll: true });
+    } else {
+      showCard(utilityId);
+      if (utilityId === activeWorkspace.utilities.history) {
+        const card = $('utility-' + utilityId);
+        // 首次打开呈现预加载结果。再次打开仅重试失败的读取。
+        if (card.dataset.opened && card.querySelector('.history-retry')) {
+          featureLifecycles.get(activeWorkspace.feature)?.renderHistory?.();
+        }
+        card.dataset.opened = 'true';
+      }
+      syncHeader();
+    }
+    main.scrollTop = 0;
     return true;
   }
 
   async function back() {
-    if (!activeUtility || !returnState) return false;
+    if (!activeUtility || !returnState || document.querySelector('dialog[open]')) return false;
     const previous = returnState;
-    if (!(await runBeforeLeave(activeUtility)) || previous !== returnState) return false;
-    if (previous.parent) {
-      viewVersion++;
-      const { utility, state } = previous.parent;
-      activeUtility = utility;
-      returnState = { ...state };
-      $('utility-settings').hidden = true;
-      $('utility-' + utility).hidden = false;
-      $('workspaceTitle').textContent = UTILITY_META[utility].title;
-      $('workspaceProject').textContent = activeWorkspace.projectName;
-      $('workspacePath').textContent = '工具屏';
-      $('workspaceSettingsBtn').hidden = false;
-      syncEnvironment();
-      $('workspaceMain').scrollTop = previous.scrollTop;
-      previous.trigger?.focus?.({ preventScroll: true });
-      return true;
-    }
-    const workspace = workspaceForId(previous.workspaceId) || activeWorkspace;
-    returnState = null;
-    if (workspace) {
-      commitWorkspace(workspace, { restoreScroll: previous.scrollTop });
+    const request = ++cardRequest;
+    if (!(await runBeforeLeave(activeUtility)) || previous !== returnState || request !== cardRequest) return false;
+    const settings = activeUtility === 'settings';
+    const scroll = settings ? previous.scrollTop : panelScroll();
+    ns.userCard?.cancelMenuCopies?.();
+    viewVersion++;
+    activeUtility = previous.parent?.utility || '';
+    returnState = previous.parent?.state || null;
+    if (settings) {
+      toggleSettings(false);
     } else {
-      // 后台仍在启动，允许先打开设置再返回等待页。
-      activeUtility = '';
-      document.body.classList.remove('utility-open');
-      $('utility-settings').hidden = true;
-      $('workspaceSettingsBtn').hidden = false;
-      $('workspaceBackBtn').hidden = true;
-      $('workspaceTitle').textContent = '内部开发工具箱';
-      $('workspacePath').textContent = '';
+      ns.ui.closeActionMenu?.(false);
+      ns.userCard?.closeMenu();
+      // 已滚过整张浮卡时直接扣除它的高度，保持当前正文原地不动。
+      const main = $('workspaceMain');
+      showCard('', main.scrollTop < $('utilityHost').parentElement.offsetHeight);
+      syncHeader();
     }
-    requestAnimationFrame(() => !activeUtility && previous.trigger?.focus?.({ preventScroll: true }));
+    $('workspaceMain').scrollTop = scroll;
+    previous.trigger?.focus?.({ preventScroll: true });
     return true;
   }
 
   async function switchWorkspace(workspaceId) {
-    if (!navigationGate.tryEnter()) return;
-    const target = workspaceForId(workspaceId);
-    if (!target || target.workspaceId === activeWorkspace?.workspaceId) {
-      navigationGate.leave();
-      return;
-    }
+    if (activeUtility === 'settings' || document.querySelector('dialog[open]')) return false;
+    if (!navigationGate.tryEnter()) return false;
     try {
-      if (activeUtility && !(await back())) return;
+      const target = workspaceForId(workspaceId);
+      if (!target || target === activeWorkspace) return false;
       const origin = viewVersion;
+      const request = ++cardRequest;
+      if (activeUtility && !(await runBeforeLeave(activeUtility))) return false;
+      if (origin !== viewVersion || request !== cardRequest) return false;
       await ensureProjectContext(target.contextProjectId);
-      if (origin !== viewVersion) return;
+      if (origin !== viewVersion || request !== cardRequest) return false;
       commitWorkspace(target);
       storeWorkspace(target.workspaceId).catch(() => {});
+      return true;
     } catch (error) {
-      ns.ui.toast(`切换任务失败: ${error.message}`, 'err');
+      ns.ui.toast('切换任务失败。' + error.message, 'err');
+      return false;
     } finally {
       navigationGate.leave();
     }
@@ -3831,12 +4449,13 @@ if (typeof module !== 'undefined' && module.exports) {
     const nextView = view === 'teachers' ? 'teachers' : 'account';
     if (nextView === activeOtherView) return;
     const main = $('workspaceMain');
-    if (main) otherViewScroll.set(activeOtherView, main.scrollTop);
+    if (main) otherViewScroll.set(activeOtherView, panelScroll());
     const teacherView = nextView === 'teachers';
     const section = $('otherLoginSection');
     const teacherSection = $('otherTeacherSection');
     if (!section || !teacherSection) return;
     const update = () => {
+      otherViewVersion++;
       activeOtherView = nextView;
       section.classList.toggle('show-teachers', teacherView);
       teacherSection.classList.toggle('hidden', !teacherView);
@@ -3846,7 +4465,7 @@ if (typeof module !== 'undefined' && module.exports) {
         button.setAttribute('aria-pressed', String(active));
       });
       setPath(teacherView ? '教师直达' : '账号登入');
-      if (main) main.scrollTop = otherViewScroll.get(nextView) || 0;
+      if (main) main.scrollTop = $('utilityHost').parentElement.offsetHeight + (otherViewScroll.get(nextView) || 0);
     };
     if (ns.ui?.transitionView) ns.ui.transitionView(update, 'higher');
     else update();
@@ -3855,6 +4474,11 @@ if (typeof module !== 'undefined' && module.exports) {
   function bindShell() {
     if (shellBound) return;
     shellBound = true;
+    new MutationObserver(syncHeader).observe($('startupStatus'), { childList: true });
+    const quickHeader = $('quickLoginHeader');
+    new MutationObserver(() => {
+      $('quickLoginBody').inert = quickHeader.getAttribute('aria-expanded') === 'false';
+    }).observe(quickHeader, { attributeFilter: ['aria-expanded'] });
     $('workspaceDock')?.addEventListener('click', (event) => {
       const button = event.target.closest('.workspace-dock-item');
       if (button) switchWorkspace(button.dataset.workspaceId);
@@ -3873,8 +4497,14 @@ if (typeof module !== 'undefined' && module.exports) {
       if (button) openUtility(button.dataset.openUtility, button);
     });
     document.addEventListener('keydown', (event) => {
-      if (event.defaultPrevented) return;
-      if (event.key === 'Escape' && activeUtility) {
+      if (event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (event.key !== 'Escape' || document.querySelector('dialog[open], :popover-open')) return;
+      if ($('globalActionMenu') && !$('globalActionMenu').hidden) {
+        event.preventDefault();
+        ns.ui.closeActionMenu();
+        return;
+      }
+      if (activeUtility) {
         event.preventDefault();
         back();
       }
@@ -3883,10 +4513,11 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function observeStatus() {
     const observer = new MutationObserver(() => syncHeader());
-    ['quickAuthNotice', 'tokenWrap', 'otherTokenWrap', 'appTokenWrap'].forEach((id) => {
-      const element = $(id);
-      if (element) observer.observe(element, { attributes: true, childList: true, subtree: true });
-    });
+    observer.observe($('domainSummaryValue'), { attributeFilter: ['title'] });
+    observer.observe($('quickAuthNotice'), { attributeFilter: ['data-kind'] });
+    for (const id of ['tokenWrap', 'otherTokenWrap', 'appTokenWrap']) {
+      observer.observe($(id), { attributeFilter: ['class'] });
+    }
   }
 
   function registerBeforeLeave(utilityId, handler) {
@@ -3917,17 +4548,13 @@ if (typeof module !== 'undefined' && module.exports) {
     createUtilityScreens();
     bindShell();
     $('startupStatus').hidden = true;
-    if (activeUtility === 'settings') {
-      activeWorkspace = workspace;
-      returnState.workspaceId = workspace.workspaceId;
-    } else {
-      commitWorkspace(workspace, { transition: false });
-    }
+    // 连接完成时装好来源页，已打开的设置和当前焦点保持原样。
+    commitWorkspace(workspace, { transition: false });
     if (workspace) {
       try { await storeWorkspace(workspace.workspaceId); } catch (_) {}
     }
     observeStatus();
-    warmInactiveFeatures(activeUtility ? '' : workspace?.feature);
+    warmInactiveFeatures(workspace?.feature);
   }
 
   ns.workspaceUi = {
@@ -3940,7 +4567,9 @@ if (typeof module !== 'undefined' && module.exports) {
     pauseAdminInput,
     localWrites,
     localVersion,
+    get activeFeature() { return activeWorkspace?.feature; },
     get viewVersion() { return viewVersion; },
+    get otherViewVersion() { return otherViewVersion; },
     get inSettings() { return activeUtility === 'settings'; },
     hasStarted: (feature) => featureInitPromises.has(feature),
     back,
@@ -4103,7 +4732,7 @@ IDT_COMPONENT_SETUP
   'use strict';
   const ns = globalThis.InternalDevToolkit;
   const policy = ns.componentSettings;
-  const actionLabels = { open: '打开源码', copy: '复制源码位置', agent: '发送任务' };
+  const actionLabels = { open: '打开源码', copy: '复制位置', agent: '发送任务' };
   const $ = (id) => document.getElementById(id);
   let initialized = false, visible = false, busy = false, revision = 0;
   let currentTab = null, response = null, recording = null, captured = null;
@@ -4119,8 +4748,8 @@ IDT_COMPONENT_SETUP
     if (!result?.ok) throw new Error(result?.error || '组件定位操作失败');
     return result;
   }
-  function statusLabel(state) {
-    return ({ on: '已开启', off: '未开启', starting: '正在识别', restoring: '正在恢复', waiting: '等待页面加载', recovering: '等待开发服务', paused: '已暂停' })[state?.status] || '未开启';
+  function statusLabel(status) {
+    return ({ on: '已开启', off: '未开启', starting: '正在识别', restoring: '正在恢复', waiting: '等待页面加载', recovering: '等待开发服务', paused: '已暂停' })[status] || '未开启';
   }
   function setupMessage(text, kind = 'notice') {
     setupKind = kind;
@@ -4197,9 +4826,14 @@ IDT_COMPONENT_SETUP
     $('componentRefreshError').hidden = !refreshError;
     $('componentRefreshMessage').textContent = refreshError;
     setAvailability($('componentRetry'));
-    $('componentStatusHint').hidden = !response && !!refreshError;
+    $('componentStatusHint').hidden = !!refreshError;
+    if (refreshError) {
+      $('componentStatus').dataset.state = 'refresh-error';
+      $('componentPageState').textContent = '检查失败';
+      setAvailability($('componentToggle'), true);
+    }
     if (!response) {
-      $('componentPageState').textContent = refreshError ? '检查失败' : '正在检查';
+      if (!refreshError) $('componentPageState').textContent = '正在检查';
       return;
     }
     const { host, settings, toggle } = response;
@@ -4208,7 +4842,9 @@ IDT_COMPONENT_SETUP
     const localFile = origin.startsWith('file:');
     const allowed = localFile ? response.fileAccess : policy.isAllowed(origin, settings.origins);
     const scopeHint = localFile ? '同一个 HTML 文件共用开关，刷新或重新打开后继续生效。' : '同一开发地址的所有路由和标签页共用开关。';
-    const status = state.status;
+    // 同地址的新标签页可能先读到已保存的开关，再收到页面识别结果。
+    const status = state.enabled && state.status === 'off' ? 'waiting' : state.status;
+    const identifying = status === 'starting' || status === 'restoring';
     const needsHostUpdate = host.connected && host.needsInstall;
     const updateFailed = !!host.updateError;
     const hostReady = host.connected && !needsHostUpdate && !updateFailed;
@@ -4219,21 +4855,27 @@ IDT_COMPONENT_SETUP
     const ready = hostReady && (!needsEditor || host.editorAvailable);
     const running = toggle?.previousEnabled ?? state.enabled ?? status === 'on';
     const progress = toggleProgress || (toggle ? toggleLabel(toggle.enabled) : '');
-    const nextTarget = !hostReady ? 'componentHostSection' : needsEditor && !host.editorAvailable ? 'componentEditorSection' : '';
+    const nextTarget = !hostReady ? 'componentHostSection'
+      : needsEditor && !host.editorAvailable ? 'componentEditorSection'
+      : origin && !localFile && !allowed ? 'componentOriginSection' : '';
     // 仅在缺少的设置发生变化时展开，保留用户手动收起、展开的选择。
     if (nextTarget !== setupTarget) {
+      const list = $('componentSettingsList');
       if (setupTarget) $(setupTarget).open = false;
-      if (nextTarget) openSettings(nextTarget);
+      // 还原上次置顶的卡片，再展开本次缺少的设置。
+      if (setupTarget === 'componentHostSection') list.append($(setupTarget));
+      if (setupTarget === 'componentOriginSection') $('componentHostSection').before($(setupTarget));
+      if (nextTarget) {
+        if (list.firstElementChild !== $(nextTarget)) list.prepend($(nextTarget));
+        openSettings(nextTarget);
+      }
       setupTarget = nextTarget;
     }
-    const hostSection = $('componentHostSection');
-    const settingsList = $('componentSettingsList');
-    if (!hostReady && settingsList.firstElementChild !== hostSection) settingsList.prepend(hostSection);
-    else if (hostReady && settingsList.lastElementChild !== hostSection) settingsList.append(hostSection);
 
-    let label = statusLabel(state), tone = status, hint = '';
+    let label = statusLabel(status), tone = status, hint = '';
     if (status === 'starting') hint = '正在识别页面类型和项目目录…';
     else if (status === 'restoring') hint = '正在恢复当前页面的定位，沿用已识别的项目。';
+    else if (status === 'paused') hint = '开关已保存。处理提示后，点击「检查连接」重试。';
     else if (!ready) {
       label = needsHostUpdate || updateFailed ? '待更新' : '待设置'; tone = 'setup';
       hint = updateFailed ? '辅助程序更新失败，请检查连接重试。'
@@ -4241,26 +4883,28 @@ IDT_COMPONENT_SETUP
         : !host.connected ? !needsEditor ? '先连接本机辅助程序。' : '先连接辅助程序，再选择编辑器。'
         : host.editor ? '编辑器已移动或删除，请重新选择。' : '选择编辑器后，即可开启。';
     } else if (!allowed) {
-      label = '暂不可用'; tone = 'off';
+      label = '暂不可用'; tone = 'unavailable';
       hint = localFile ? '请在 Chrome 扩展详情中开启「允许访问文件网址」。'
         : origin ? '请添加当前开发地址，或切换到本地开发页面。' : '请打开本地 React、Vue 或 HTML 页面。';
-    } else if (status === 'paused') hint = '开关已保存。处理提示后，点击「检查连接」重试。';
-    else if (status === 'recovering') hint = '开关已保存，开发服务恢复后会自动重新识别项目。';
+    } else if (status === 'recovering') hint = '开关已保存，开发服务恢复后会自动重新识别项目。';
     else if (status === 'waiting') hint = '开关已保存，页面组件加载完成后会自动启用。';
     else hint = localFile ? scopeHint : running ? '同一开发地址共用开关，切路由、刷新和重新打开后继续生效。' : '开启后，同一开发地址的所有路由和标签页共用。';
-    $('componentStatus').dataset.state = toggle ? (running ? 'on' : 'off') : tone;
-    $('componentPageState').textContent = progress || label;
-    $('componentStatusHint').textContent = progress ? scopeHint : hint;
+    if (!refreshError) {
+      $('componentStatus').dataset.state = progress ? 'starting' : tone;
+      $('componentPageState').textContent = progress || label;
+      $('componentStatusHint').textContent = progress ? scopeHint : hint;
+      setAvailability($('componentToggle'), tone === 'setup' || !allowed, busy || changingTab || identifying || !!toggle);
+    }
     $('componentNotice').textContent = state.error || '';
-    $('componentNotice').hidden = !state.error;
+    $('componentNotice').hidden = !!refreshError || !state.error;
     $('componentToggle').setAttribute('aria-checked', String(running));
     $('componentToggle').setAttribute('aria-label', running ? '停止当前页面的组件定位' : '启用当前页面的组件定位');
-    setAvailability($('componentToggle'), !allowed || (!running && !ready), busy || changingTab || !!toggle);
 
     $('componentPageOrigin').textContent = origin && !localFile ? new URL(origin).host : currentTab?.title || (localFile ? '本地 HTML 文件' : '尚未找到当前页面');
     $('componentPageUrl').textContent = tabUrl(currentTab) || '尚未找到当前页面';
     const frameworks = state.frameworks?.join(' / ');
     $('componentFrameworkSummary').textContent = frameworks || '页面信息';
+    $('componentFrameworkSummary').dataset.pending = String(!frameworks);
     $('componentFramework').textContent = frameworks || '开启时自动识别';
     $('componentProjectRoot').textContent = state.project?.root || '开启时自动识别';
     $('componentEditorName').textContent = taskMode ? taskEditor.name : host.editor?.name || '待选择';
@@ -4283,6 +4927,7 @@ IDT_COMPONENT_SETUP
     if (setupKind === 'connected') setupMessage(host.connected && !host.editorAvailable && needsEditor ? '辅助程序已连接，请选择编辑器。' : '', 'connected');
     $('componentHostSummary').textContent = updateFailed ? '更新失败' : needsHostUpdate ? '待更新' : host.connected ? '已连接' : '待连接';
     $('componentHostSummary').dataset.pending = String(!hostReady);
+    $('componentHostSummary').dataset.error = String(updateFailed);
     $('componentHostStatus').textContent = host.connected ? host.updated ? '本机程序已连接 · 已自动更新' : '已连接，后续随扩展自动更新。' : host.error || '请先安装本机辅助程序，再检查连接。';
     const installing = !hostReady || pendingSetupAction === 'install';
     const installActions = $('componentInstallActions');
@@ -4316,6 +4961,8 @@ IDT_COMPONENT_SETUP
 
     for (const [field, id, labelId] of [['openShortcut', 'componentOpenShortcut', 'componentOpenShortcutLabel'], ['menuShortcut', 'componentMenuShortcut', 'componentMenuShortcutLabel']]) {
       const shortcut = policy.shortcutLabel(settings[field]);
+      $(id).setAttribute('aria-pressed', String(recording === field));
+      $(id).setAttribute('aria-describedby', 'componentShortcutHint');
       if (recording !== field) $(id).textContent = shortcut;
       $(labelId).textContent = shortcut;
       setAvailability($(id));
@@ -4345,6 +4992,7 @@ IDT_COMPONENT_SETUP
     ns.workspaceUi?.syncHeader();
   }
   function originMessage(message) {
+    $('componentOriginInput').setAttribute('aria-invalid', String(!!message));
     $('componentOriginMessage').textContent = message;
     $('componentOriginMessage').hidden = !message;
   }
@@ -4377,8 +5025,9 @@ IDT_COMPONENT_SETUP
   async function action(task, progress = '') {
     if (busy) return;
     busy = true; toggleProgress = progress; revision++; render();
-    try { await task(); }
-    catch (error) { if (visible) ns.ui.toast(error.message, 'err'); }
+    const notify = ns.ui.feedback?.('componentInspector') || ns.ui.toast;
+    try { await task(notify); }
+    catch (error) { if (visible) notify(error.message, 'err'); }
     finally {
       // 操作过程中的通知合并到最后一次读取。如果读到一半又切了标签页，重新读取当前页。
       do {
@@ -4406,7 +5055,8 @@ IDT_COMPONENT_SETUP
     render();
     $(field === 'openShortcut' ? 'componentOpenShortcut' : 'componentMenuShortcut').textContent = '请按下组合键…';
     $('componentShortcutHint').hidden = false;
-    $('componentShortcutHint').textContent = '按下组合键，松开保存；Escape 取消。';
+    $('componentShortcutHint').dataset.kind = '';
+    $('componentShortcutHint').textContent = '松开保存，Escape 取消。';
   }
   function keyDown(event) {
     if (!recording) return;
@@ -4418,10 +5068,13 @@ IDT_COMPONENT_SETUP
       captured = policy.normalizeShortcut({ meta: event.metaKey, ctrl: event.ctrlKey, alt: event.altKey, shift: event.shiftKey, code: modifier ? '' : event.code || event.key });
       invalidShortcut = false;
       $(recording === 'openShortcut' ? 'componentOpenShortcut' : 'componentMenuShortcut').textContent = policy.shortcutLabel(captured);
-      $('componentShortcutHint').textContent = '松开组合键即可保存；Escape 取消。';
+      $('componentShortcutHint').dataset.kind = '';
+      $('componentShortcutHint').textContent = '松开组合键即可保存，Escape 取消。';
     } catch (error) {
       captured = null; invalidShortcut = true;
-      $('componentShortcutHint').textContent = `${error.message}；Escape 取消。`;
+      $(recording === 'openShortcut' ? 'componentOpenShortcut' : 'componentMenuShortcut').textContent = '请按下组合键…';
+      $('componentShortcutHint').dataset.kind = 'error';
+      $('componentShortcutHint').textContent = `${error.message}。Escape 取消。`;
     }
   }
   function keyUp(event) {
@@ -4436,6 +5089,7 @@ IDT_COMPONENT_SETUP
     if (initialized) return;
     initialized = true;
     windowId = (await chrome.windows.getCurrent()).id;
+    $('componentStatus').append($('componentRefreshError'));
     $('componentTaskEditor').replaceChildren(...policy.TASK_EDITORS.map((editor) => {
       const option = document.createElement('option');
       option.value = editor.id; option.textContent = editor.name;
@@ -4446,7 +5100,7 @@ IDT_COMPONENT_SETUP
     $('componentExtensionId').textContent = chrome.runtime.id;
     $('componentInstallCommand').textContent = `node scripts/install-component-host.js ${chrome.runtime.id}`;
     $('componentToggle').addEventListener('click', () => {
-      if (changingTab || response?.toggle) return;
+      if (!response || changingTab || response.toggle || refreshError || $('componentToggle').matches('[aria-disabled="true"]')) return;
       const tab = currentTab, state = pageState();
       const running = state.enabled ?? state.status === 'on';
       action(() => request(running ? 'COMPONENT_STOP' : 'COMPONENT_START', { tabId: tab?.id, origin: policy.pageKey(tabUrl(tab)) }), toggleLabel(!running));
@@ -4476,22 +5130,25 @@ IDT_COMPONENT_SETUP
         const clickAction = button.dataset.clickAction;
         const currentAction = response?.settings.clickAction || 'open';
         if (recording || clickAction === currentAction) return;
-        action(async () => {
+        action(async notify => {
           await saveSettings({ clickAction });
-          if (visible) ns.ui.toast(`已切换为${actionLabels[clickAction]}`, 'ok');
+          if (visible) notify(`已切换为${actionLabels[clickAction]}`, 'ok');
         });
       });
     }
-    $('componentAgentAccess').addEventListener('click', () => action(async () => {
+    $('componentAgentAccess').addEventListener('click', () => action(async notify => {
       const result = await request('COMPONENT_AGENT_ACCESS');
-      ns.ui.toast(result.trusted ? '自动发送权限已开启' : '请按系统提示开启辅助功能权限，随后可在网页重新操作', 'ok');
+      if (visible) notify(result.trusted ? '自动发送权限已开启' : '请按系统提示开启辅助功能权限，随后可在网页重新操作', 'ok');
     }));
     $('componentOpenShortcut').addEventListener('click', () => record('openShortcut'));
     $('componentMenuShortcut').addEventListener('click', () => record('menuShortcut'));
     $('componentResetShortcuts').addEventListener('click', () => action(() => saveSettings({ openShortcut: policy.DEFAULT_SHORTCUT, menuShortcut: policy.DEFAULT_SHORTCUT })));
+    // 校验结果跟随输入框显示，避免浏览器的校验气泡挡住添加按钮。
+    $('componentOriginForm').noValidate = true;
+    $('componentOriginInput').addEventListener('input', () => originMessage(''));
     $('componentOriginForm').addEventListener('submit', (event) => {
       event.preventDefault();
-      action(async () => {
+      action(async notify => {
         const origin = policy.originOf($('componentOriginInput').value.trim());
         let message = !origin ? '请输入完整开发地址，例如 http://dev.local:5173' : '';
         if (!message && (policy.isAllowed(origin) || response.settings.origins.includes(origin))) message = '这个地址已支持，可以直接开启定位。';
@@ -4501,7 +5158,7 @@ IDT_COMPONENT_SETUP
           await saveSettings({ origins: [...response.settings.origins, origin] });
           $('componentOriginInput').value = '';
           originMessage('');
-          if (visible) ns.ui.toast('开发地址已添加', 'ok');
+          if (visible) notify('开发地址已添加', 'ok');
         } catch (error) { originMessage(error.message); }
       });
     });
@@ -4545,7 +5202,7 @@ IDT_COMPONENT_SETUP
       clearTimeout(pollTimer);
       confirmingUninstall = false; stopRecording();
     },
-    getStatus: () => response ? $('componentPageState').textContent : '检查中',
+    getStatus: () => response || refreshError ? $('componentPageState').textContent : '检查中',
   };
 })();
 
@@ -4576,8 +5233,8 @@ IDT_COMPONENT_SETUP
     delete: '<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>',
   };
   const LOGIN_ACTIONS = Object.freeze([
-    { action: 'open', label: 'AI 平台', full: '打开 AI 平台', icon: 'open' },
-    { action: 'copy', label: '复制Token', full: '复制 Token', icon: 'token' },
+    { action: 'open', label: '打开平台', full: '打开 AI 平台', icon: 'open' },
+    { action: 'copy', label: '复制 Token', full: '复制 Token', icon: 'token' },
   ]);
   const REVIEW_ACTIONS = Object.freeze([
     { action: 'student', label: '学生评价', full: '学生评价', icon: 'student' },
@@ -4619,7 +5276,7 @@ IDT_COMPONENT_SETUP
     return Object.entries(values).map(([key, value]) => ' data-' + key + '="' + escapeHtml(value) + '"').join('');
   }
   function actionButton(meta, spec, disabled, busy, inMenu = false) {
-    return '<button class="action-btn ' + (inMenu ? 'quick-user-menu-item' : 'quick-user-action') + '" type="button" data-action="' + spec.action +
+    return '<button class="action-btn ' + (inMenu ? 'quick-user-menu-item' : 'quick-user-action d-dock-btn' + (spec.action === 'open' ? ' main' : '')) + '" type="button" data-action="' + spec.action +
       '" data-base-label="' + spec.full + '" data-card-disabled="' + Boolean(disabled) + '"' + metaAttrs(meta) + disabledAttr(disabled || busy) +
       ' aria-label="' + spec.full + '">' +
       '<span class="' + (inMenu ? 'quick-user-menu-symbol' : 'quick-user-action-mark') + '">' + icons[spec.icon] + '</span>' +
@@ -4632,50 +5289,69 @@ IDT_COMPONENT_SETUP
     const phone = String(options.phone ?? meta.phone ?? '').trim();
     const account = String(options.account ?? meta.account ?? '').trim();
     const details = [accountMatchesPhone(account, phone) ? '' : account, options.details].filter(Boolean).join(options.detailsSeparator || ' · ');
-    const unavailable = options.disabled || !meta.id || !meta.tenantId || options.adminTokenAvailable === false;
+    const reason = options.reason || (options.adminTokenAvailable === false ? '请先在后台登录' :
+      options.adminTokenAvailable === null ? '正在检查后台 Token…' :
+      !meta.tenantId ? '缺少租户编号，请重新查询' :
+      !meta.id && !options.resolveOnDemand ? '缺少后台用户编号，请重新查询' : '');
+    const unavailable = Boolean(options.disabled || reason);
+    const disabledTarget = ' data-card-disabled="' + unavailable + '"' + disabledAttr(unavailable || options.busy);
+    const roleLabel = options.roleLabel || (meta.role === 'student' ? '学生' : '教师');
+    const tags = options.duties?.length ? options.duties : [meta.tenantName].filter(Boolean);
     const tag = options.selectable ? 'button' : 'div';
     const attrs = options.selectable ? ' type="button" aria-pressed="' + Boolean(options.selected) + '" data-card-disabled="' + Boolean(options.selectionDisabled) + '"' + disabledAttr(options.selectionDisabled) : '';
     const currentMenuId = 'quick-user-menu-' + (++menuId);
     const extraButton = (extra) => {
-      const direct = extra.placement === 'toolbar';
-      return '<button class="quick-user-extra-btn ' + (direct ? 'quick-user-action quick-user-direct-action' : 'quick-user-menu-item') + (extra.danger ? ' danger' : '') + '" type="button"' + idAttr(extra.id) +
+      const direct = extra.placement === 'target';
+      return '<button class="quick-user-extra-btn ' + escapeHtml(extra.className || '') + ' ' + (direct ? 'quick-user-action quick-user-direct-action' : 'quick-user-menu-item') + (extra.danger ? ' danger' : '') + '" type="button"' + idAttr(extra.id) +
         ' data-card-action="' + escapeHtml(extra.action) + '" data-card-disabled="' + Boolean(extra.disabled) + '"' + metaAttrs(meta) +
         disabledAttr(extra.disabled || options.busy) + ' aria-label="' + escapeHtml(extra.ariaLabel || extra.label) + '">' +
         '<span class="' + (direct ? 'quick-user-action-mark' : 'quick-user-menu-symbol') + '">' + (icons[extra.icon] || '') + '</span><span class="' + (direct ? 'quick-user-action-label' : 'quick-user-menu-name') + '">' + escapeHtml(extra.label) + '</span></button>';
     };
-    const extras = (options.extraActions || []).filter((extra) => extra.placement !== 'toolbar').map(extraButton).join('');
-    const directActions = (options.extraActions || []).filter((extra) => extra.placement === 'toolbar').map(extraButton).join('');
-    return '<div class="quick-user-header"><' + tag + ' class="quick-user-identity' + (options.selectable ? ' quick-row-select' : '') + '"' + attrs + '>' +
-      '<span class="quick-user-avatar" aria-hidden="true">' + escapeHtml(avatar.toUpperCase()) + '</span>' +
-      '<span class="list-item-content"><span class="list-item-title"><span class="quick-user-name">' + escapeHtml(name) + '</span>' +
-      (options.roleLabel ? '<span class="list-item-role">' + escapeHtml(options.roleLabel) + '</span>' : '') +
-      '<span class="quick-user-selected"' + (options.selected ? '' : ' hidden') + '>' + icons.check + '</span></span>' +
-      (details ? '<span class="list-item-meta" title="' + escapeHtml(details) + '">' + escapeHtml(details) + '</span>' : '') + '</span></' + tag + '>' +
-      '<label class="quick-user-env-field"><select class="quick-user-env-select" aria-label="' + escapeHtml(name) + '的登录目标" data-card-disabled="' + Boolean(unavailable) + '"' + disabledAttr(unavailable || options.busy) + '>' +
-      '<option value="online">租户网站</option><option value="local">本地服务</option></select><span class="quick-user-env-chevron">' + icons.chevronDown + '</span></label>' +
-      '<div class="quick-user-phone-row">' + (phone ? '<span class="quick-user-phone">' + escapeHtml(phone) + '</span>' +
+    const actions = [...(options.extraActions || [])];
+    if (meta.account) actions.push({ action: 'copyAccount', label: '复制账号', icon: 'clipboard' });
+    if (phone) actions.push({ action: 'copyPhone', label: '复制手机号', icon: 'clipboard' });
+    const extras = actions.filter(extra => extra.placement !== 'target').map(extraButton).join('');
+    const direct = actions.filter(extra => extra.placement === 'target').map(extraButton).join('');
+    const target = (value, label, full) => '<button type="button" class="env-opt" data-val="' + value +
+      '" title="' + full + '" aria-label="' + full + '"' + disabledTarget + '>' + label + '</button>';
+    return '<div class="quick-user-header d-top"><' + tag + ' class="quick-user-identity d-left' + (options.selectable ? ' quick-row-select' : '') + '"' + attrs + '>' +
+      '<span class="quick-user-avatar d-av" aria-hidden="true">' + escapeHtml(avatar.toUpperCase()) + '</span>' +
+      '<span class="list-item-content"><span class="list-item-title"><span class="quick-user-name d-name' + (options.resolveOnDemand ? ' student-item-name' : '') + '">' + escapeHtml(name) + '</span>' +
+      '<span class="list-item-role d-role">' + escapeHtml(roleLabel) + '</span>' +
+      (options.status ? '<span class="d-tag ' + (options.statusOn ? 'status-on' : 'status-off') + '">' + escapeHtml(options.status) + '</span>' : '') +
+      '</span></span></' + tag + '>' +
+      '<div class="d-duties">' + (options.time ? '<span class="quick-user-time">' + escapeHtml(options.time) + '</span>' : '') +
+      tags.map(text => '<span class="d-tag">' + escapeHtml(text) + '</span>').join('') + '</div>' +
+      '<div class="quick-user-phone-row">' + (phone ? '<span class="quick-user-phone d-meta">' + escapeHtml(phone) + '</span>' +
       '<button class="quick-user-phone-copy" type="button" data-phone="' + escapeHtml(phone) + '" data-copied="false" aria-label="复制' + escapeHtml(name) + '的手机号" title="复制手机号">' + icons.clipboard + '</button>' : '<span class="quick-user-phone-missing">未提供手机号</span>') + '</div>' +
-      '<label class="quick-user-port-field hidden" title="本地服务端口"><span>端口</span><input class="quick-user-port" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="' + escapeHtml(name) + '的本地服务端口" data-card-disabled="' + Boolean(unavailable) + '"' + disabledAttr(unavailable || options.busy) + '></label></div>' +
-      (options.duties?.length ? '<div class="quick-user-duties">' + options.duties.map(escapeHtml).join(' · ') + '</div>' : '') +
-      (options.time ? '<div class="quick-user-time">' + escapeHtml(options.time) + '</div>' : '') +
-      (options.note ? '<div class="quick-user-note">' + escapeHtml(options.note) + '</div>' : '') +
-      '<div class="quick-user-port-error hidden" role="alert">端口范围为 1～65535</div>' +
-      '<div class="quick-user-toolbar" role="group" aria-label="' + escapeHtml(name) + '的常用操作">' + LOGIN_ACTIONS.map((spec) => actionButton(meta, spec, unavailable, options.busy)).join('') + directActions +
-      '<button class="quick-user-action quick-user-more-btn" type="button" aria-controls="' + currentMenuId + '" aria-expanded="false" aria-label="' + escapeHtml(name) + '的更多操作" data-card-disabled="false"' + disabledAttr(options.busy) + '><span class="quick-user-action-mark">' + icons.more + '</span><span class="quick-user-action-label">更多</span></button></div>' +
-      '<div class="quick-user-more-menu" id="' + currentMenuId + '" popover="manual" hidden role="group" aria-label="' + escapeHtml(name) + '的更多功能">' + REVIEW_ACTIONS.map((spec) => actionButton(meta, spec, unavailable, options.busy, true)).join('') +
-      (extras ? '<div class="quick-user-extra-actions">' + extras + '</div>' : '') + '</div>';
+      (details ? '<span class="list-item-meta" title="' + escapeHtml(details) + '">' + escapeHtml(details) + '</span>' : '') + '</div>' +
+      '<div class="env-row"><div class="env-ctrl"><div class="env-switch" role="group" aria-label="' + escapeHtml(name) + '的登录目标">' +
+      '<span class="env-thumb"></span>' + target('online', '租户', '租户网站') + target('local', '本地', '本地服务') + '</div>' +
+      '<label class="quick-user-port-field port-inline" title="本地服务端口"><span>:</span><input class="quick-user-port port-inp" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-describedby="' + currentMenuId + '-error" aria-label="' + escapeHtml(name) + '的本地服务端口"' + disabledTarget + '></label></div>' + direct + '</div>' +
+      '<div class="quick-user-port-error" role="alert" id="' + currentMenuId + '-error"><span>端口范围为 1～65535</span></div>' +
+      (options.note || reason ? '<div class="quick-user-note">' + escapeHtml(options.note || reason) + '</div>' : '') +
+      '<div class="quick-user-toolbar d-dock" role="group" aria-label="' + escapeHtml(name) + '的常用操作">' + LOGIN_ACTIONS.map((spec) => actionButton(meta, spec, unavailable, options.busy)).join('') +
+      '<button class="quick-user-action quick-user-more-btn d-dock-btn" type="button" aria-controls="' + currentMenuId + '" aria-expanded="false" aria-label="' + escapeHtml(name) + '的更多操作" data-card-disabled="false"' + disabledAttr(options.busy) + '><span class="quick-user-action-mark">' + icons.more + '</span><span class="quick-user-action-label">更多</span></button></div>' +
+      '<div class="quick-user-more-menu" id="' + currentMenuId + '" popover="manual" hidden role="group" aria-label="' + escapeHtml(name) + '的更多功能">' +
+      (extras ? '<div class="quick-user-extra-actions">' + extras + '</div>' : '') +
+      REVIEW_ACTIONS.map((spec) => actionButton(meta, spec, unavailable, options.busy, true)).join('') + '</div>';
   }
 
   function stateFor(doc) { return documents.get(doc); }
   function closeMenu(card = null, restoreFocus = false, doc = card?.ownerDocument || globalThis.document) {
     const state = doc && stateFor(doc);
     if (!state?.menu || (card && state.card !== card)) return;
-    const { menu, trigger } = state;
+    const { menu, trigger, card: owner } = state;
+    state.card = state.menu = state.trigger = state.scroller = null;
     if (typeof menu.hidePopover === 'function') { try { menu.hidePopover(); } catch (_) {} }
     menu.hidden = true;
+    const pending = menu.querySelector('[data-pending="true"]');
+    if (pending) {
+      restoreAction(pending);
+      setActionPending(trigger, '正在' + pending.getAttribute('aria-label'));
+    }
     trigger.setAttribute('aria-expanded', 'false');
-    state.card?.classList.remove('is-menu-open');
-    state.card = state.menu = state.trigger = null;
+    owner.classList.remove('is-menu-open');
     if (restoreFocus && trigger.isConnected) trigger.focus();
   }
   function positionMenu(state) {
@@ -4701,17 +5377,19 @@ IDT_COMPONENT_SETUP
     const trigger = card.querySelector('.quick-user-more-btn');
     const menu = card.querySelector('.quick-user-more-menu');
     if (!state || !menu || trigger?.disabled) return;
-    if (state.card === card) { closeMenu(card); return; }
+    if (state.card === card) { closeMenu(card, true); return; }
     closeMenu(null, false, doc);
     if (!card.isConnected || !trigger?.isConnected) return;
     ns.ui?.closeActionMenu?.(false);
     state.card = card; state.menu = menu; state.trigger = trigger;
+    state.scroller = card.closest('.sp-scroll');
+    state.scrollTop = state.scroller?.scrollTop;
     menu.hidden = false;
     if (typeof menu.showPopover === 'function') menu.showPopover();
     trigger.setAttribute('aria-expanded', 'true');
     card.classList.add('is-menu-open');
     positionMenu(state);
-    if (focusFirst) menu.querySelector('.quick-user-menu-item:not(:disabled)')?.focus();
+    if (focusFirst) menu.querySelector('.quick-user-menu-item:not(:disabled)')?.focus({ preventScroll: true });
   }
   function installEvents(doc) {
     if (!doc?.addEventListener || documents.has(doc)) return;
@@ -4719,16 +5397,26 @@ IDT_COMPONENT_SETUP
     documents.set(doc, state);
     if (doc.defaultView?.MutationObserver) {
       const observer = new doc.defaultView.MutationObserver(() => {
+        for (const [row, copy] of copies) {
+          if (!row.isConnected || !copy.current()) copy.finish();
+        }
         if (state.card && (!state.card.contains(state.trigger) || !state.card.contains(state.menu) ||
             !state.trigger.isConnected || !state.trigger.getClientRects().length)) closeMenu(null, false, doc);
       });
       observer.observe(doc.body, { childList: true, subtree: true, attributeFilter: ['hidden', 'class'] });
     }
+    // 再点同一触发器时由 click 关闭，避免它先获得焦点导致菜单关了又开。
+    doc.addEventListener('mousedown', (event) => {
+      if (event.button === 0 && state.trigger?.contains(event.target)) event.preventDefault();
+    });
+    doc.addEventListener('focusin', (event) => {
+      if (state.menu && !state.menu.contains(event.target)) closeMenu(null, false, doc);
+    });
     doc.addEventListener('click', (event) => {
       const trigger = event.target.closest?.('.quick-user-more-btn');
       if (trigger) {
         event.preventDefault();
-        toggleMenu(trigger.closest('.quick-user-card'));
+        toggleMenu(trigger.closest('.quick-user-card'), true);
       } else if (state.menu && !event.composedPath().includes(state.menu)) {
         closeMenu(null, false, doc);
       }
@@ -4757,7 +5445,12 @@ IDT_COMPONENT_SETUP
       const next = event.key === 'ArrowDown' ? (current + 1) % items.length : (current < 0 ? items.length - 1 : (current + items.length - 1) % items.length);
       items[next].focus();
     }, true); // 先处理卡片菜单的 Escape，再交给工作台的返回快捷键。
-    doc.addEventListener('scroll', (event) => { if (state.menu && !state.menu.contains(event.target)) closeMenu(null, false, doc); }, true);
+    doc.addEventListener('scroll', (event) => {
+      if (!state.menu || state.menu.contains(event.target)) return;
+      // 浏览器将触发按钮滚入视口后，上一帧的滚动事件可能晚于点击送达。
+      if (event.target === state.scroller && state.scroller.scrollTop === state.scrollTop) return;
+      closeMenu(null, false, doc);
+    }, true);
     doc.defaultView?.addEventListener('resize', () => positionMenu(state));
   }
 
@@ -4768,16 +5461,31 @@ IDT_COMPONENT_SETUP
     const port = validPort(rawPort) ? normalizePort(rawPort) : rawPort;
     container.dataset.env = normalizedEnv;
     container.dataset.localPort = port;
-    if (validPort(port)) container.dataset.validLocalPort = port;
-    const select = container.querySelector('.quick-user-env-select');
-    if (select) select.value = normalizedEnv;
-    container.querySelector('.quick-user-port-field')?.classList.toggle('hidden', normalizedEnv !== 'local');
+    if (syncInput && validPort(port)) {
+      container.dataset.validLocalPort = port;
+      delete container.dataset.portDraft;
+    }
+    const local = normalizedEnv === 'local';
+    const invalid = local && !validPort(port);
+    const group = container.querySelector('.env-switch');
+    if (group) group.dataset.env = normalizedEnv;
+    container.querySelectorAll('.env-opt').forEach(button => {
+      const selected = button.dataset.val === normalizedEnv;
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    });
+    const field = container.querySelector('.port-inline');
+    if (field) {
+      field.inert = !local;
+      field.classList.toggle('show', local);
+      field.classList.toggle('err', invalid);
+    }
     const input = container.querySelector('.quick-user-port');
     if (input && syncInput) input.value = port;
-    if (normalizedEnv === 'online' || validPort(port)) {
-      container.querySelector('.quick-user-port-error')?.classList.add('hidden');
-      input?.setAttribute('aria-invalid', 'false');
-    }
+    input?.setAttribute('aria-invalid', String(invalid));
+    const error = container.querySelector('.quick-user-port-error');
+    error?.classList.toggle('open', invalid);
+    error?.setAttribute('aria-hidden', String(!invalid));
     for (const selector of ['.action-btn', '.quick-user-extra-btn']) {
       container.querySelectorAll(selector).forEach((button) => {
         button.dataset.env = normalizedEnv;
@@ -4792,8 +5500,7 @@ IDT_COMPONENT_SETUP
     if (!container || container.dataset.env !== 'local') return true;
     const input = container.querySelector('.quick-user-port');
     if (validPort(input?.value)) { syncTarget(container, 'local', normalizePort(input.value)); return true; }
-    container.querySelector('.quick-user-port-error')?.classList.remove('hidden');
-    input?.setAttribute('aria-invalid', 'true');
+    syncTarget(container, 'local', input?.value ?? '', false);
     input?.focus();
     return false;
   }
@@ -4812,40 +5519,78 @@ IDT_COMPONENT_SETUP
   function setSelected(container, selected) {
     container.classList.toggle('active', Boolean(selected));
     container.querySelector('.quick-row-select')?.setAttribute('aria-pressed', String(Boolean(selected)));
-    const check = container.querySelector('.quick-user-selected');
-    if (check) check.hidden = !selected;
+    container.classList.toggle('selected', Boolean(selected));
+  }
+  // 菜单收起后由“更多”显示进度。其它卡片发起或结束登录时，分别保留两种等待状态。
+  const copies = new Map();
+  function beginMenuCopy(row, button) {
+    const trigger = row.querySelector('.quick-user-more-btn');
+    if (!trigger || trigger.disabled || copies.has(row)) return;
+    const copy = {
+      button,
+      current: () => copies.get(row) === copy && row.contains(button),
+      finish() {
+        if (copies.get(row) !== copy) return;
+        copies.delete(row);
+        row.removeAttribute('aria-busy');
+        restoreAction(trigger);
+        setBusy(row, copy.otherBusy);
+      },
+    };
+    copies.set(row, copy);
+    row.setAttribute('aria-busy', 'true');
+    applyBusy(row, true, button);
+    setActionPending(trigger, '正在' + button.getAttribute('aria-label'));
+    return copy;
+  }
+  function cancelMenuCopies() {
+    for (const copy of copies.values()) copy.finish();
   }
   function setBusy(container, busy) {
+    const copy = copies.get(container);
+    if (copy) copy.otherBusy = busy;
+    applyBusy(container, busy || Boolean(copy), copy?.button);
+  }
+  function applyBusy(container, busy, copyButton) {
     container.querySelectorAll('[data-card-disabled]').forEach((control) => {
-      if (!busy && control.dataset.pending === 'true') {
-        control.innerHTML = control.__idleHtml;
-        control.setAttribute('aria-label', control.__idleLabel);
-        control.removeAttribute('aria-busy');
-        delete control.dataset.pending;
-        delete control.__idleHtml;
-        delete control.__idleLabel;
-      }
+      if (!busy) restoreAction(control);
       const disabled = Boolean(busy) || control.dataset.cardDisabled === 'true';
       control.disabled = disabled;
-      control.setAttribute('aria-disabled', String(disabled));
+      // 原按钮用原生 disabled 防连点，保留业务层另行设置的 aria-disabled 校验。
+      if (control === copyButton && control.dataset.cardDisabled === 'false') {
+        if (control.getAttribute('aria-disabled') === 'false') control.removeAttribute('aria-disabled');
+      } else control.setAttribute('aria-disabled', String(disabled));
     });
   }
-  function setActionPending(button) {
+  function restoreAction(control) {
+    if (control.dataset.pending !== 'true') return;
+    control.innerHTML = control.__idleHtml;
+    control.setAttribute('aria-label', control.__idleLabel);
+    control.removeAttribute('aria-busy');
+    delete control.dataset.pending;
+    delete control.__idleHtml;
+    delete control.__idleLabel;
+  }
+  function setActionPending(button, labelText = '处理中') {
+    if (button?.closest?.('.quick-user-more-menu')?.hidden) {
+      labelText = '正在' + button.getAttribute('aria-label');
+      button = button.closest('.quick-user-card').querySelector('.quick-user-more-btn');
+    }
     if (!button || button.dataset.pending === 'true') return;
     button.__idleHtml = button.innerHTML;
     button.__idleLabel = button.getAttribute('aria-label') || '';
     button.dataset.pending = 'true';
-    button.setAttribute('aria-label', '处理中');
+    button.setAttribute('aria-label', labelText);
     button.setAttribute('aria-busy', 'true');
     const mark = button.querySelector('.quick-user-action-mark, .quick-user-menu-symbol');
     if (mark) mark.innerHTML = icons.loading;
-    const label = button.querySelector('.quick-user-action-label');
-    if (label) label.textContent = '处理中';
+    const label = button.querySelector('.quick-user-action-label, .quick-user-menu-name');
+    if (label) label.textContent = button.classList.contains('quick-user-more-btn') ? '稍候' : '处理中';
   }
   function render(container, options, doc = container?.ownerDocument) {
     if (!container) return;
     installEvents(doc);
-    container.classList.add('list-item', 'quick-user-card', 'quick-action-row', 'quick-target-container');
+    container.classList.add('list-item', 'quick-user-card', 'd-card', 'quick-action-row', 'quick-target-container');
     if (options.preferenceKey) {
       container.dataset.preferenceKey = options.preferenceKey;
       container.dataset.portKey = options.portKey;
@@ -4853,6 +5598,7 @@ IDT_COMPONENT_SETUP
     if (options.recordEnv) container.dataset.recordEnv = options.recordEnv;
     const signature = JSON.stringify(Object.assign({}, options, { busy: undefined, pendingAction: undefined }));
     if (container.dataset.cardSignature !== signature) {
+      copies.get(container)?.finish();
       closeMenu(container);
       container.dataset.cardSignature = signature;
       container.innerHTML = content(options);
@@ -4861,6 +5607,7 @@ IDT_COMPONENT_SETUP
       // 手动改过摘要后，再从列表选回原目标时渲染签名可能与上次相同。
       syncTarget(container, options.meta?.env, normalizePort(options.meta?.localPort));
     }
+    container.classList.toggle('disabled-card', container.querySelector('.action-btn')?.dataset.cardDisabled === 'true');
     setBusy(container, options.busy);
     if (options.busy && options.pendingAction) setActionPending(container.querySelector('[data-action="' + options.pendingAction + '"]'));
     setSelected(container, options.selected);
@@ -4871,7 +5618,7 @@ IDT_COMPONENT_SETUP
     render(container, options, doc);
     return container;
   }
-  const userCard = { create, render, syncTarget, validateTarget, setSelected, setBusy, setActionPending, toggleMenu, closeMenu, markPhoneCopied, normalizeEnv, normalizePort, validPort, icons, DEFAULT_DEV_PORT };
+  const userCard = { create, render, syncTarget, validateTarget, setSelected, setBusy, setActionPending, beginMenuCopy, cancelMenuCopies, toggleMenu, closeMenu, markPhoneCopied, normalizeEnv, normalizePort, validPort, icons, DEFAULT_DEV_PORT };
   ns.userCard = userCard;
   if (typeof module !== 'undefined' && module.exports) module.exports = userCard;
 })();
@@ -4947,6 +5694,7 @@ IDT_COMPONENT_SETUP
   let pendingSiteEdit = null;
   let siteAt = 0;
   let siteDraft = false;
+  let confirmedSite = '';
   let studentAction = null;
   let pendingStudentApply = null;
   let saveQueue = Promise.resolve();
@@ -4964,8 +5712,6 @@ IDT_COMPONENT_SETUP
   const contactRequests = new Map();
   let recentRenderId = 0;
   const renderSignatures = new Map();
-
-  const icons = userCard.icons;
 
   const state = {
     expanded: true,
@@ -5025,6 +5771,7 @@ IDT_COMPONENT_SETUP
       field: 'username',
       keyword: '',
       accountRequestId: 0,
+      accountTargetPage: 1,
       loadingAccounts: false,
       accountError: '',
       accountPage: { current: 1, size: 10, total: 0, records: [] },
@@ -5068,7 +5815,8 @@ IDT_COMPONENT_SETUP
     return (...args) => {
       clearTimeout(timer);
       const epoch = sessionEpoch;
-      timer = setTimeout(() => { if (isCurrent(epoch)) fn(...args); }, ms);
+      const notify = relationFeedback();
+      timer = setTimeout(() => { if (isCurrent(epoch)) fn(...args, notify); }, ms);
     };
   }
 
@@ -5146,8 +5894,15 @@ IDT_COMPONENT_SETUP
     };
   }
 
-  function setStatus(text, kind) {
-    ns.ui.toast(text || '', kind);
+  // 输入时就记录来源，防抖、自动匹配和后续分页请求沿用同一次操作的提示。
+  function relationFeedback(passive = false) {
+    const epoch = sessionEpoch;
+    const notify = ns.ui?.feedback?.('quickLogin', { passive }) || ns.ui?.toast;
+    const feedback = (text, kind) => {
+      if (isCurrent(epoch)) notify?.(text, kind);
+    };
+    feedback.ownsFocus = captureFocus();
+    return feedback;
   }
 
   function setInlineStatus(id, text, kind = '') {
@@ -5157,8 +5912,25 @@ IDT_COMPONENT_SETUP
     el.dataset.kind = kind;
   }
 
+  let statusTimer;
+  let actionVersion = 0;
+  // 收起最近使用后，应用结果仍属于关系页。行内状态只跟随操作顺序和会话重置。
+  function beginActionStatus() {
+    let version = ++actionVersion;
+    return (text, kind) => {
+      if (version !== actionVersion) return;
+      setActionStatus(text, kind);
+      version = actionVersion;
+    };
+  }
+
   function setActionStatus(text, kind = '') {
+    actionVersion++;
+    clearTimeout(statusTimer);
     setInlineStatus('quickActionStatus', text, kind);
+    if (text && kind && typeof window !== 'undefined') {
+      statusTimer = setTimeout(() => setInlineStatus('quickActionStatus', ''), kind === 'error' ? 6000 : 2600);
+    }
   }
 
   function setStageState(stepId, stateId, { visible = true, complete = false, current, status = '' } = {}) {
@@ -5178,9 +5950,32 @@ IDT_COMPONENT_SETUP
     if (el) el.classList.toggle('hidden', !visible);
   }
 
-  function focusControl(id) {
+  // 发起查询时记录焦点归属。换页或操作其他控件只取消聚焦，原查询仍可完成。
+  let focusRevision = 0;
+  function captureFocus() {
     const epoch = sessionEpoch;
-    requestAnimationFrame(() => { if (isCurrent(epoch)) $(id)?.focus({ preventScroll: true }); });
+    const step = stepRevision;
+    const view = ns.workspaceUi?.viewVersion;
+    const revision = focusRevision;
+    return () => isCurrent(epoch) && step === stepRevision && view === ns.workspaceUi?.viewVersion &&
+      revision === focusRevision && !ns.workspaceUi?.inSettings;
+  }
+
+  function focusControl(id, ownsFocus = captureFocus()) {
+    requestAnimationFrame(() => {
+      if (!ownsFocus()) return;
+      const control = $(id);
+      control?.focus({ preventScroll: true });
+      const main = $('workspaceMain');
+      if (!main || !control || document.activeElement !== control || !main.contains(control)) return;
+      const bounds = main.getBoundingClientRect();
+      const dock = $('workspaceDock')?.getBoundingClientRect();
+      const bottom = dock?.height ? Math.min(bounds.bottom, dock.top) : bounds.bottom;
+      const rect = control.getBoundingClientRect();
+      // 给焦点环和切步时的 5px 位移留出空间，只移动正文。
+      if (rect.top < bounds.top + 8) main.scrollTop += Math.floor(rect.top - bounds.top - 8);
+      else if (rect.bottom > bottom - 8) main.scrollTop += Math.ceil(rect.bottom - bottom + 8);
+    });
   }
 
   function renderAuthAvailability() {
@@ -5188,18 +5983,30 @@ IDT_COMPONENT_SETUP
     if (!notice) return;
     let text;
     if (state.adminTokenAvailable == null) {
-      text = '正在检查后台 Token...';
+      text = '正在检查后台 Token…';
       notice.dataset.kind = 'loading';
     } else if (state.adminTokenAvailable) {
       text = '后台 Token 已就绪';
       notice.dataset.kind = 'ready';
     } else {
-      text = '需要后台 Token，请先在“后台账号”标签获取';
-      notice.dataset.kind = 'warning';
+      text = '未获取后台 Token · 请先在后台登录';
+      notice.dataset.kind = 'warn';
     }
     notice.textContent = text;
     notice.title = text;
-    const blocked = state.adminTokenAvailable === false;
+    if (state.adminTokenAvailable === false) {
+      const login = document.createElement('button');
+      login.type = 'button';
+      login.textContent = '去登录';
+      login.addEventListener('keydown', event => event.stopPropagation());
+      login.addEventListener('click', event => {
+        event.stopPropagation();
+        const project = activeScope?.projectId || ns.currentProject.getCachedProjectId();
+        ns.workspaceUi.switchWorkspace(project + ':admin');
+      });
+      notice.appendChild(login);
+    }
+    const blocked = state.adminTokenAvailable !== true;
     ['tenantSearch', 'accountSearchField', 'accountSearch'].forEach((id) => {
       const control = $(id);
       if (control) control.disabled = blocked;
@@ -5403,10 +6210,11 @@ IDT_COMPONENT_SETUP
     return Object.keys(snapshot).filter(key => JSON.stringify(snapshot[key]) !== JSON.stringify(previous[key]));
   }
 
-  async function flushPersistedState({ reload = false } = {}) {
+  async function flushPersistedState({ reload = false, commitPort = true } = {}) {
     scheduledEpoch = undefined;
     const storage = ns.quickLoginStateStorage;
     if (!persistenceReady || !storage) return saveQueue;
+    if (commitPort) commitFocusedPort();
     const epoch = sessionEpoch;
     const snapshot = createPersistedState();
     const signature = JSON.stringify(snapshot);
@@ -5445,13 +6253,13 @@ IDT_COMPONENT_SETUP
     return saving;
   }
 
-  function saveInBackground() {
+  function saveInBackground(notify = relationFeedback(true)) {
     const epoch = sessionEpoch;
-    const saving = flushPersistedState();
+    const saving = flushPersistedState({ commitPort: false });
     const request = pendingSnapshot;
     const version = writeNumber;
     saving.catch((error) => {
-      if (!request?.silent && version === writeNumber && isCurrent(epoch)) setStatus('查询或登录设置保存失败，请重试。' + error.message, 'err');
+      if (!request?.silent && version === writeNumber && isCurrent(epoch)) notify('查询或登录设置保存失败，请重试。' + error.message, 'err');
     });
   }
 
@@ -5461,8 +6269,9 @@ IDT_COMPONENT_SETUP
     const epoch = sessionEpoch;
     if (scheduledEpoch === epoch) return;
     scheduledEpoch = epoch;
+    const notify = relationFeedback(true);
     queueMicrotask(() => {
-      if (scheduledEpoch === epoch && isCurrent(epoch)) saveInBackground();
+      if (scheduledEpoch === epoch && isCurrent(epoch)) saveInBackground(notify);
     });
   }
 
@@ -5664,29 +6473,51 @@ IDT_COMPONENT_SETUP
     setActionStatus('');
   }
 
+  // 用户主动离开后，已请求的匹配结果仍可供手选，后续自动查询和聚焦随之取消。
+  let stepRevision = 0;
+  function leaveStep() {
+    userCard?.cancelMenuCopies?.();
+    stepRevision++;
+    if (state.mode !== 'teacher') return;
+    const t = state.teacher;
+    if (t.loadingSession && !t.selectedUser) {
+      t.sessionRequestId++;
+      t.loadingSession = false;
+      renderTeacherShell();
+    }
+    if (t.loadingDuties || t.loadingStudents) {
+      t.teacherDetailRequestId++;
+      t.studentRequestId++;
+      t.loadingDuties = t.loadingStudents = false;
+      t.studentQueryPending = true;
+    }
+  }
+
   function switchMode(mode) {
     if (mode !== 'student') cancelStudentApply();
     if (state.loadingLogin) {
-      setStatus('正在获取登录链接，请稍候再切换查询模式', '');
+      relationFeedback()('正在获取登录链接，请稍候再切换查询模式', '');
       return;
     }
     const next = mode === 'student' ? 'student' : 'teacher';
     if (next === state.mode) return;
+    leaveStep();
+    const notify = relationFeedback();
+    notify('', '');
     const epoch = sessionEpoch;
     const update = () => {
       if (!isCurrent(epoch)) return;
       state.mode = next;
       // 两种查询模式各自维护独立状态，切换时保留已选账号、分页和关联结果。
       updateModeUI();
-      resumePendingQuery().catch((error) => {
-        if (isCurrent(epoch)) setStatus(error.message, 'err');
+      resumePendingQuery(notify).catch((error) => {
+        if (isCurrent(epoch)) notify(error.message, 'err');
       });
     };
     if (ns.ui?.transitionView) ns.ui.transitionView(update, 'quick');
     else update();
     persistStateSoon();
     setActionStatus('');
-    setStatus('', '');
   }
 
   function updateModeUI() {
@@ -5717,11 +6548,13 @@ IDT_COMPONENT_SETUP
     const maxStep = studentMode ? getStudentReachableStep(targetState) : getTeacherReachableStep(targetState);
     const requestedStep = Number(index);
     if (!Number.isInteger(requestedStep) || requestedStep < 0 || requestedStep > maxStep) return;
+    const notify = relationFeedback();
+    if (targetState.activeStep !== requestedStep) leaveStep();
     targetState.activeStep = requestedStep;
     const epoch = sessionEpoch;
     const update = () => {
       if (!isCurrent(epoch)) return;
-      if (studentMode) renderStudentShell();
+      if (studentMode) renderStudentShell(notify);
       else {
         if (requestedStep === 0) restoreTenantSearch();
         renderTeacherShell();
@@ -5732,6 +6565,7 @@ IDT_COMPONENT_SETUP
     const focusIds = studentMode
       ? ['accountSearch', 'lookupByStudentBtn']
       : ['tenantSearch', 'userSearch', 'teacherNameSearch', 'studentNameSearch'];
+    if (!studentMode && requestedStep === 3) resumePendingQuery(notify);
     focusControl(focusIds[requestedStep]);
   }
 
@@ -5746,18 +6580,15 @@ IDT_COMPONENT_SETUP
     const activeStep = targetState.activeStep;
     const steps = teacherMode
       ? [
-        { label: '租户', complete: Boolean(state.teacher.selectedTenant) },
-        { label: '账号', complete: Boolean(state.teacher.selectedUser) },
-        { label: '教师', complete: Boolean(state.teacher.selectedTeacher) },
-        { label: '学生', complete: Boolean(state.teacher.selectedTeacher) },
+        { label: '选租户', complete: Boolean(state.teacher.selectedTenant) },
+        { label: '教师账号', complete: Boolean(state.teacher.selectedUser) },
+        { label: '确认教师', complete: Boolean(state.teacher.selectedTeacher) },
+        { label: '相关学生', complete: Boolean(state.teacher.selectedTeacher) },
       ]
       : [
         { label: '学生账号', complete: Boolean(state.student.selectedAccount?.session) },
         { label: '关联教师', complete: Boolean(state.student.selectedClassId) },
       ];
-    track.style.setProperty('--step-count', String(steps.length));
-    // 轨道填充比例交给 CSS 做 scaleX 过渡，避免动画 width 触发重排。
-    track.style.setProperty('--step-progress', steps.length > 1 ? String(activeStep / (steps.length - 1)) : '1');
     const existing = [...track.querySelectorAll('.quick-progress-step')];
     steps.forEach((step, index) => {
       let button = existing[index];
@@ -5768,7 +6599,7 @@ IDT_COMPONENT_SETUP
         track.appendChild(button);
       }
       button.dataset.stepIndex = String(index);
-      button.textContent = `${index + 1} ${step.label}`;
+      button.textContent = `0${index + 1} ${step.label}`;
       button.classList.toggle('current', index === activeStep);
       button.classList.toggle('complete', index !== activeStep && step.complete);
       button.disabled = index > maxStep;
@@ -5776,7 +6607,7 @@ IDT_COMPONENT_SETUP
     });
     existing.slice(steps.length).forEach((button) => button.remove());
     compact.textContent = `步骤 ${activeStep + 1}/${steps.length} · ${steps[activeStep].label}`;
-    ns.workspaceUi?.setPath(teacherMode ? '教师 -> 学生' : '学生 -> 教师', 'quickLogin');
+    ns.workspaceUi?.setPath(teacherMode ? '教师 → 学生' : '学生 → 教师', 'quickLogin');
   }
 
   function onProgressClick(event) {
@@ -5845,32 +6676,31 @@ IDT_COMPONENT_SETUP
     el.innerHTML = '';
     if (shouldHide) { el.classList.add('hidden'); return; }
     el.classList.remove('hidden');
-    const add = (label, ariaLabel, target, disabled, active) => {
+    const add = (label, target, disabled) => {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'pager-btn quick-pager-btn' + (active ? ' active' : '');
+      button.className = 'pager-btn quick-pager-btn';
       button.textContent = label;
-      button.setAttribute('aria-label', ariaLabel);
-      button.disabled = Boolean(disabled);
-      if (active) button.setAttribute('aria-current', 'page');
-      if (!disabled && !active) button.addEventListener('click', () => go(target));
+      button.setAttribute('aria-label', label);
+      button.disabled = disabled;
+      button.addEventListener('click', () => button.isConnected && go(target));
       el.appendChild(button);
     };
-    add('‹', '上一页', current - 1, current <= 1, false);
-    const start = Math.max(1, Math.min(current - 2, pages - 4));
-    const end = Math.min(pages, start + 4);
-    for (let i = start; i <= end; i += 1) add(String(i), '第 ' + i + ' 页', i, false, i === current);
-    add('›', '下一页', current + 1, current >= pages, false);
+    add('上一页', current - 1, current <= 1);
     const info = document.createElement('span');
     info.className = 'pager-info';
-    info.textContent = '共 ' + total + ' 条';
+    info.setAttribute('aria-current', 'page');
+    info.textContent = `第 ${current} / ${pages} 页 · 共 ${total} 条`;
     el.appendChild(info);
+    add('下一页', current + 1, current >= pages);
   }
 
   function cardOptions(options) {
-    const meta = withKnownContact(options.meta || {});
+    const meta = options.resolveOnDemand ? options.meta : withKnownContact(options.meta || {});
     const role = meta.role || 'teacher';
     const identity = [String(meta.tenantId || ''), String(meta.id || ''), role];
+    // 相关学生只有学籍记录编号。单独保存其偏好，避免与同编号的后台用户共用端口。
+    if (options.resolveOnDemand) identity.push('relatedStudent', options.studentKey);
     const portKey = JSON.stringify(identity);
     const preferenceKey = JSON.stringify([...identity, options.scene, options.recordEnv || '']);
     const preferred = preferences[preferenceKey];
@@ -5883,7 +6713,7 @@ IDT_COMPONENT_SETUP
     const busy = state.loadingLogin || Boolean(pendingStudentApply && options.scene === 'recent');
     return Object.assign({ busy, adminTokenAvailable: state.adminTokenAvailable }, options, {
       preferenceKey, portKey,
-      pendingAction: pending && pending.env === env && pending.id === meta.id && pending.tenantId === meta.tenantId && pending.role === (meta.role || 'teacher') ? pending.action : '',
+      pendingAction: pending && pending.env === env && pending.portKey === portKey ? pending.action : '',
       phone,
       meta: {
         id: meta.id, tenantId: meta.tenantId, tenantName: meta.tenantName,
@@ -6116,16 +6946,31 @@ IDT_COMPONENT_SETUP
     return /^登录失败\s*[:：]/.test(message) ? message : '登录失败：' + message;
   }
 
+  let openSiteSettings;
+
   function renderStudentAppSiteSummary() {
     const input = $('studentAppSiteUrl');
     const summary = $('studentAppSiteSummary');
     if (!input || !summary) return;
     const url = normalizeAppSiteUrl(input.value);
-    summary.textContent = url ? (siteDraft ? '待确认 · ' : '') + url : '请设置';
-    summary.title = normalizeAppSiteUrl(input.value);
+    const site = siteDraft ? confirmedSite : url;
+    summary.textContent = site || '请设置';
+    summary.title = site;
+    const settings = $('studentAppSiteSettings');
+    if (!settings) return;
+    settings.dataset.draft = String(siteDraft);
+    let hint = settings.querySelector('.quick-site-hint');
+    if (!hint) {
+      hint = document.createElement('p');
+      hint.className = 'quick-site-hint';
+      hint.setAttribute('role', 'status');
+      settings.appendChild(hint);
+    }
+    hint.textContent = !url ? '请输入有效的 HTTP 或 HTTPS 地址' :
+      siteDraft ? '地址待确认，按回车、Tab 或点击确认地址后生效。' : '已确认地址，可登录学生 APP。';
   }
 
-  function validateStudentAppSiteInput(notify = false) {
+  function validateStudentAppSiteInput(showError = false, notify = relationFeedback()) {
     const input = $('studentAppSiteUrl');
     if (!input) return '';
     const raw = input.value.trim();
@@ -6136,11 +6981,11 @@ IDT_COMPONENT_SETUP
       input.value = normalized;
       return normalized;
     }
-    if (notify) {
-      if ($('studentAppSiteSettings')) $('studentAppSiteSettings').open = true;
+    if (showError) {
+      openSiteSettings();
       const message = raw ? 'APP 站点地址无效，请输入 HTTP(S) 地址' : '请输入 APP 站点地址';
       setActionStatus(message, 'error');
-      setStatus(message, 'err');
+      notify(message, 'err');
     }
     return '';
   }
@@ -6155,17 +7000,20 @@ IDT_COMPONENT_SETUP
       const response = await request('APP_GET_CREDENTIALS', { source: 'relations' });
       if (!isCurrent(epoch)) return;
       const siteUrl = normalizeAppSiteUrl(response.siteUrl);
+      const saved = response.siteDraft && activeScope ? await ns.quickLoginStateStorage.loadRelationSite(activeScope) : null;
+      if (!isCurrent(epoch)) return;
       if (siteAt !== initialAt || siteAt > 0 || pendingSiteEdit || input.value !== initialValue) return;
       if (siteUrl) input.value = siteUrl;
       siteAt = response.siteAt || 0;
       siteDraft = Boolean(response.siteDraft);
+      confirmedSite = siteDraft ? normalizeAppSiteUrl(saved?.siteUrl) : siteUrl;
     } catch (error) {
       if (!isCurrent(epoch)) return;
       setActionStatus('学生 APP 站点读取失败。' + error.message, 'error');
     }
     input.setAttribute('aria-invalid', String(!normalizeAppSiteUrl(input.value)));
     renderStudentAppSiteSummary();
-    if ((siteDraft || !normalizeAppSiteUrl(input.value)) && $('studentAppSiteSettings')) $('studentAppSiteSettings').open = true;
+    if (siteDraft || !normalizeAppSiteUrl(input.value)) openSiteSettings();
   }
 
   // 行的归属在渲染时确定。凭证仅留在内存中，旧按钮无法借用点击时的新会话。
@@ -6180,19 +7028,80 @@ IDT_COMPONENT_SETUP
     const teacherId = t.selectedTeacher?.id;
     const userId = t.selectedUser?.id;
     const requestId = t.studentRequestId;
+    const account = student.account;
+    const studentId = student.id;
     const valid = () => isCurrent(epoch) && owner.adminSessionId === adminSessionId &&
       owner.cacheRevision === cacheRevision && state.mode === 'teacher' && t.activeStep === 3 &&
       tenantId && tenantId === String(t.selectedTenant?.tenantId) && tenantId === String(t.selectedUser?.tenantId) &&
       t.selectedUser?.id === userId && t.selectedTeacher?.id === teacherId &&
+      student.account === account && student.id === studentId &&
+      (!student.tenantId || student.tenantId === tenantId) &&
+      (!t.selectedTeacher?.tenantId || t.selectedTeacher.tenantId === tenantId) &&
       t.studentRequestId === requestId && !t.loadingStudents && t.studentPage.records.includes(student) &&
       row.isConnected && row.parentElement === $('studentList') && row.getClientRects().length > 0;
-    studentRows.set(row, { owner, student, valid });
+    const buttons = new Set(row.querySelectorAll('button'));
+    studentRows.set(row, { owner, student, valid, buttons });
   }
 
   async function verifyStudent(action) {
     if (!action.valid()) throw new Error('学生列表已更新，请重新选择学生');
     if (action.owner.scope) await ns.quickLoginStateStorage.assertContext(action.owner);
     if (!action.valid()) throw new Error('学生列表已更新，请重新选择学生');
+  }
+
+  // 学籍编号只用于查学生资料。平台登录必须查到本租户下唯一的学生账号主键。
+  async function resolveStudentLogin(binding) {
+    await verifyStudent(binding);
+    if (activationPromise) await activationPromise;
+    await verifyStudent(binding);
+    const { student } = binding;
+    const { selectedTenant, selectedTeacher, selectedUser } = state.teacher;
+    const tenantId = String(selectedTenant.tenantId);
+    const account = String(student.account || '').trim();
+    if (!account) throw new Error('该学生缺少平台账号');
+    if (!selectedUser.aiToken || !selectedUser.origin) throw new Error('教师会话已失效，请重新选择教师');
+    if ((student.tenantId && student.tenantId !== tenantId) ||
+        (selectedTeacher.tenantId && selectedTeacher.tenantId !== tenantId)) throw new Error('师生租户不一致，请重新查询');
+    const matches = new Map();
+    const seen = new Set();
+    const size = 100;
+    const incomplete = '无法核对完整账号列表，请刷新后重试';
+    let count = 0;
+    for (let current = 1; current <= 50; current++) {
+      const response = await request('FETCH_ACCOUNT_USERS', { account, accountType: 1, current, size });
+      await verifyStudent(binding);
+      const { records } = pageFrom(response);
+      const data = response.data ?? response.result ?? response;
+      const pageKey = JSON.stringify(records.map(item => [item.tenantId, item.id, item.account]));
+      if (seen.has(pageKey) || (data.current && Number(data.current) !== current)) throw new Error(incomplete);
+      seen.add(pageKey);
+      for (const raw of records) {
+        const item = tenant.normalizeAccount(raw);
+        if (item.tenantId !== tenantId || String(raw.account ?? '').trim() !== account ||
+            (raw.user?.tenantId && String(raw.user.tenantId) !== tenantId)) continue;
+        const types = [item.accountType, item.type].filter(Boolean);
+        if (!types.length || !types.every(type => /^(1|学生|学生账号|student)$/i.test(type))) continue;
+        if (!item.loginId) throw new Error('该学生缺少后台用户编号，请重新查询');
+        matches.set(item.loginId, item);
+      }
+      if (matches.size > 1) throw new Error('该租户有多个相同的学生账号，请核对后重试');
+      count += records.length;
+      const more = Number(data.total) > 0 ? count < Number(data.total) : records.length >= (Number(data.size) || size);
+      if (!more) break;
+      if (!records.length || current === 50) throw new Error(incomplete);
+    }
+    const [match] = matches.values();
+    if (!match) throw new Error('当前租户未找到账号一致的学生，请核对账号后重试');
+    const phone = tenant.resolveUserPhone(match, student);
+    // 随后刷新最近使用时复用已核对的联系方式，登录主键仍按每次操作重新核对。
+    const key = JSON.stringify([sessionEpoch, tenantId, match.loginId, 'student']);
+    contactRequests.set(key, Promise.resolve({ phone, account }));
+    return {
+      id: match.loginId, tenantId, account, role: 'student', roleName: '学生',
+      tenantName: selectedTenant.tenantName, userName: match.username || student.name,
+      domain: selectedTenant.domain, industry: selectedTenant.industry || match.industry,
+      phone,
+    };
   }
 
   async function studentCredentials(action) {
@@ -6229,6 +7138,8 @@ IDT_COMPONENT_SETUP
   }
 
   async function copyStudent(action) {
+    const notify = relationFeedback();
+    const updateStatus = beginActionStatus();
     try {
       const student = await studentCredentials(action);
       await verifyStudent(action);
@@ -6236,40 +7147,36 @@ IDT_COMPONENT_SETUP
       const copied = await copyToClipboard(credentials, () => verifyStudent(action));
       await verifyStudent(action);
       if (!copied) throw new Error('复制失败，请检查浏览器剪贴板权限');
-      setActionStatus('已复制学生登录信息', 'success');
-      setStatus('已复制学生登录信息', 'ok');
+      updateStatus('已复制学生登录信息', 'success');
+      notify('已复制学生登录信息', 'ok');
     } catch (error) {
       if (!action.valid()) return;
-      setActionStatus(error.message, 'error');
-      setStatus(error.message, 'err');
+      updateStatus(error.message, 'error');
+      notify(error.message, 'err');
     }
   }
 
-  async function performStudentAppLogin(action, button, row) {
+  async function performStudentAppLogin(action, button, row, notify = relationFeedback()) {
     const epoch = sessionEpoch;
+    const updateStatus = beginActionStatus();
     try { await verifyStudent(action); } catch (_) { return; }
     if (state.loadingLogin || button.disabled) return;
     const input = $('studentAppSiteUrl');
-    const siteUrl = validateStudentAppSiteInput(true);
+    const siteUrl = validateStudentAppSiteInput(true, notify);
     if (!siteUrl || siteDraft) {
-      if (siteUrl) setStatus('请核对 APP 站点，点击“确认地址”后重试', 'err');
-      if ($('studentAppSiteSettings')) $('studentAppSiteSettings').open = true;
-      focusControl('studentAppSiteUrl');
+      if (siteUrl) notify('请核对 APP 站点，点击“确认地址”后重试', 'err');
+      openSiteSettings();
+      focusControl('studentAppSiteUrl', notify.ownsFocus);
       return;
     }
     const at = siteAt;
     const valid = action.valid;
     action.valid = () => valid() && at === siteAt && !siteDraft && siteUrl === normalizeAppSiteUrl(input.value);
-    const originalHtml = button.innerHTML;
-    const originalAriaLabel = button.getAttribute('aria-label');
     state.loadingLogin = true;
-    button.disabled = true;
-    button.classList.add('is-loading');
-    button.setAttribute('aria-busy', 'true');
-    button.setAttribute('aria-label', '登录中');
-    button.innerHTML = '<span class="spinner" aria-hidden="true"></span>';
-    row?.setAttribute('aria-busy', 'true');
-    setActionStatus('');
+    userCard.setBusy(row, true);
+    userCard.setActionPending(button);
+    row.setAttribute('aria-busy', 'true');
+    updateStatus('');
     try {
       if (pendingSiteEdit) await flushPersistedState();
       const student = await studentCredentials(action);
@@ -6281,30 +7188,25 @@ IDT_COMPONENT_SETUP
       }
       await request('APP_LOGIN', { ...payload, source: 'relations' });
       if (!action.valid()) return;
-      setActionStatus('已登录学生 APP', 'success');
-      setStatus('已登录学生 APP', 'ok');
+      updateStatus('已登录学生 APP', 'success');
+      notify('已登录学生 APP', 'ok');
     } catch (error) {
       if (!action.valid()) return;
       const message = formatAppLoginError(error);
-      setActionStatus(message, 'error');
-      setStatus(message, 'err');
+      updateStatus(message, 'error');
+      notify(message, 'err');
     } finally {
       if (!isCurrent(epoch)) return;
       studentAction = null;
       state.loadingLogin = false;
-      row?.removeAttribute('aria-busy');
-      button.disabled = false;
-      button.classList.remove('is-loading');
-      button.removeAttribute('aria-busy');
-      if (originalAriaLabel == null) button.removeAttribute('aria-label');
-      else button.setAttribute('aria-label', originalAriaLabel);
-      button.innerHTML = originalHtml;
+      row.removeAttribute('aria-busy');
+      restoreLoginButtons(new Map());
     }
   }
 
   // ── 教师查学生 ──
 
-  async function loadTenants(reset = true, current = reset ? 1 : state.teacher.tenantPage.current) {
+  async function loadTenants(reset = true, current = reset ? 1 : state.teacher.tenantPage.current, notify = relationFeedback()) {
     if (state.mode !== 'teacher') return;
     const t = state.teacher;
     const keyword = t.tenantKeyword.trim();
@@ -6340,7 +7242,7 @@ IDT_COMPONENT_SETUP
       if (requestId === t.tenantRequestId) {
         setInlineStatus('tenantSearchStatus', error.message, 'error');
         clearList('tenantList', 'tenantEmpty', error.message);
-        setStatus(error.message, 'err');
+        notify(error.message, 'err');
       }
     } finally {
       if (requestId === t.tenantRequestId) {
@@ -6418,7 +7320,8 @@ IDT_COMPONENT_SETUP
     restoreFormValues();
     renderTeacherShell();
     focusControl('userSearch');
-    await Promise.all([loadTeacherDepartments(), loadTeacherUsers(true)]);
+    const notify = relationFeedback();
+    await Promise.all([loadTeacherDepartments(notify), loadTeacherUsers(true, notify)]);
   }
 
   function resetTeacherDepartments() {
@@ -6450,7 +7353,7 @@ IDT_COMPONENT_SETUP
     toggleRegion('teacherDeptRetryBtn', Boolean(t.deptError) && !t.loadingDepts);
   }
 
-  async function loadTeacherDepartments() {
+  async function loadTeacherDepartments(notify = relationFeedback()) {
     const t = state.teacher;
     if (!t.selectedTenant) return;
     const selectedTenant = t.selectedTenant;
@@ -6468,7 +7371,7 @@ IDT_COMPONENT_SETUP
       t.deptOptions = tenant.flattenDeptOptions(response);
       t.deptLoaded = true;
       if (t.deptId && !t.deptOptions.some((dept) => dept.deptId === t.deptId)) {
-        await selectTeacherDepartment('');
+        await selectTeacherDepartment('', notify);
       }
     } catch (error) {
       if (requestId === t.deptRequestId) t.deptError = `组织架构读取失败：${error.message}`;
@@ -6481,7 +7384,7 @@ IDT_COMPONENT_SETUP
     }
   }
 
-  async function selectTeacherDepartment(deptId) {
+  async function selectTeacherDepartment(deptId, notify = relationFeedback()) {
     const t = state.teacher;
     if (!t.selectedTenant || deptId === t.deptId || (deptId && !t.deptOptions.some((dept) => dept.deptId === deptId))) return;
     t.deptId = deptId;
@@ -6496,22 +7399,20 @@ IDT_COMPONENT_SETUP
     restoreFormValues();
     renderTeacherShell();
     renderTeacherStudents();
-    await loadTeacherUsers(true);
+    await loadTeacherUsers(true, notify);
   }
 
-  async function loadTeacherUsers(reset) {
+  async function loadTeacherUsers(reset, notify = relationFeedback()) {
     if (state.mode !== 'teacher') return;
     const t = state.teacher;
     if (!t.selectedTenant) return;
-    if (reset) {
-      t.userPage = resetPage();
-      clearList('userList', 'userEmpty', '正在加载租户用户...');
-    }
+    if (reset) t.userPage = resetPage();
     const requestId = ++t.userRequestId;
     const selectedTenant = t.selectedTenant;
     const deptId = t.deptId;
     const deptSource = t.deptOptions.find((dept) => dept.deptId === deptId)?.deptSource || tenant.DEFAULT_DEPT_SOURCE;
     t.loadingUsers = true;
+    renderTeacherUsers();
     t.userError = '';
     setInlineStatus('teacherSessionStatus', '正在加载租户用户...');
     setStageState('teacherUserStep', 'teacherUserState', { visible: true, status: '加载中' });
@@ -6533,7 +7434,6 @@ IDT_COMPONENT_SETUP
       t.userPage.records = page.records || [];
       validateTeacherSelection();
       setInlineStatus('teacherSessionStatus', '');
-      renderTeacherUsers();
     } catch (error) {
       if (requestId === t.userRequestId) {
         t.userPage.records = [];
@@ -6542,7 +7442,7 @@ IDT_COMPONENT_SETUP
         setInlineStatus('teacherSessionStatus', error.message, 'error');
         clearList('userList', 'userEmpty', error.message);
       }
-      if (requestId === t.userRequestId) setStatus(error.message, 'err');
+      if (requestId === t.userRequestId) notify(error.message, 'err');
     } finally {
       if (requestId === t.userRequestId) {
         t.loadingUsers = false;
@@ -6568,7 +7468,7 @@ IDT_COMPONENT_SETUP
       getEl('userPager')?.classList.add('hidden');
       return;
     }
-    if (!normalized.length) {
+    if (t.loadingUsers || !normalized.length) {
       list.innerHTML = '';
       list.classList.add('hidden');
       empty.textContent = t.loadingUsers
@@ -6594,14 +7494,16 @@ IDT_COMPONENT_SETUP
       create: (user) => {
         const row = userCard.create(cardOptions({
           scene: 'teacherList',
-          details: user.tenantId !== t.selectedTenant.tenantId ? user.tenantName || '租户 ' + user.tenantId : '',
+          details: user.tenantId !== t.selectedTenant.tenantId && !user.tenantName ? '租户 ' + user.tenantId : '',
           className: 'quick-tenant-user-row',
           name: user.userName,
           account: user.account || user.userId,
           phone: user.phone,
           roleLabel: user.roleName,
           selectable: true,
-          selectionDisabled: t.loadingSession,
+          // 平台与评价使用卡片所属租户，查询学生时由 selectTeacherUser 核对当前选择。
+          selectionDisabled: t.loadingSession || !user.id || !user.tenantId || state.adminTokenAvailable === false,
+          note: user.tenantId && user.tenantId !== t.selectedTenant.tenantId ? '查询学生前，请先选择对应租户' : '',
           disabled: t.loadingSession,
           meta: {
             ...user,
@@ -6649,13 +7551,13 @@ IDT_COMPONENT_SETUP
     return t.selectedUser?.id === user.id && (t.selectedUser.tenantId || t.selectedTenant.tenantId) === user.tenantId;
   }
 
-  async function selectTeacherUser(user, row) {
+  async function selectTeacherUser(user, row, notify = relationFeedback()) {
     const t = state.teacher;
-    if (t.loadingSession || !t.selectedTenant || !user.id || !userCard.validateTarget(row)) return false;
+    if (t.loadingSession || (t.loadingUsers && row?.__item) || !t.selectedTenant || !user.id || !commitTarget(row)) return false;
     if (row?.__item && row.isConnected === false) return false;
     user = tenant.tenantUser(user, t.selectedTenant);
     if (!user.tenantId || user.tenantId !== t.selectedTenant.tenantId) {
-      setStatus('账号属于其他租户，请选择对应租户后重新查询', 'err');
+      notify('账号属于其他租户，请选择对应租户后重新查询', 'err');
       return false;
     }
     if (sameTeacherUser(t, user)) {
@@ -6691,25 +7593,29 @@ IDT_COMPONENT_SETUP
       $('teacherNameSearch').value = t.teacherNameKeyword;
       $('teacherAccountSearch').value = t.teacherAccountKeyword;
       renderTeacherUsers();
-      const teacherRequestId = t.teacherRequestId + 1;
-      await loadTeachers(true);
+      const step = stepRevision;
+      let teacherRequestId = t.teacherRequestId + 1;
+      await loadTeachers(true, false, notify);
       // 账号在两个系统中的格式可能不同，精确查询无结果时再按姓名找候选人。
       if (requestId !== t.sessionRequestId) return false;
-      if (teacherRequestId !== t.teacherRequestId) return true;
+      if (step !== stepRevision || teacherRequestId !== t.teacherRequestId) return true;
       if (!t.teacherError && !t.teacherPage.total && t.teacherAccountKeyword && t.selectedUser.userName) {
         t.teacherNameKeyword = t.selectedUser.userName.trim();
         t.teacherAccountKeyword = '';
         $('teacherNameSearch').value = t.teacherNameKeyword;
         $('teacherAccountSearch').value = '';
-        await loadTeachers(true);
+        teacherRequestId++;
+        await loadTeachers(true, false, notify);
       }
       if (requestId !== t.sessionRequestId) return false;
-      focusControl(t.activeStep === 3 ? 'studentNameSearch' : 'teacherNameSearch');
+      if (step === stepRevision && teacherRequestId === t.teacherRequestId && t.activeStep === 2) {
+        focusControl('teacherNameSearch', notify.ownsFocus);
+      }
       return true;
     } catch (error) {
       if (requestId === t.sessionRequestId) {
         t.sessionError = error.message;
-        setStatus(error.message, 'err');
+        notify(error.message, 'err');
       }
       return false;
     } finally {
@@ -6720,7 +7626,7 @@ IDT_COMPONENT_SETUP
     }
   }
 
-  async function loadTeachers(reset, preserveSelection = false) {
+  async function loadTeachers(reset, preserveSelection = false, notify = relationFeedback()) {
     if (state.mode !== 'teacher') return;
     const t = state.teacher;
     if (!t.selectedUser || !t.selectedUser.aiToken) {
@@ -6738,10 +7644,10 @@ IDT_COMPONENT_SETUP
       t.loadingDuties = false;
       t.loadingStudents = false;
     }
+    const step = stepRevision;
     const requestId = ++t.teacherRequestId;
     t.loadingTeachers = true;
     t.teacherError = '';
-    if (reset) clearList('teacherList', 'teacherEmpty', '正在加载 AI 教师...');
     renderTeacherShell();
     try {
       const response = await request('FETCH_TEACHERS', {
@@ -6755,7 +7661,12 @@ IDT_COMPONENT_SETUP
       if (requestId !== t.teacherRequestId) return;
       const page = pageFrom(response);
       t.teacherPage.total = page.total || 0;
-      t.teacherPage.records = (page.records || []).map(tenant.normalizeTeacher);
+      t.teacherPage.records = (page.records || []).map(raw => {
+        const item = tenant.normalizeTeacher(raw);
+        item.subject = tenant.pickFirstString(raw.subjectName, raw.subjectNames?.join?.('、'), raw.deptName, raw.departmentName);
+        if (item.statusOn != null) item.statusText = item.statusOn ? '在职' : '已停用';
+        return item;
+      });
       if (previousTeacher && t.selectedTeacher?.id === previousTeacher.id) {
         const updated = t.teacherPage.records.find((item) => item.id === previousTeacher.id &&
           (!item.tenantId || item.tenantId === t.selectedUser.tenantId));
@@ -6768,16 +7679,16 @@ IDT_COMPONENT_SETUP
           t.loadingDuties = false;
           t.studentPage = resetPage();
           resetTeacherScope(t);
-          t.activeStep = 2;
+          if (t.activeStep > 2) t.activeStep = 2;
           t.teacherError = '当前结果中已找不到原教师，请重新选择';
         }
       }
-      const matchedTeacher = reset && !preserveSelection
+      const matchedTeacher = reset && !preserveSelection && step === stepRevision && state.mode === 'teacher' && t.activeStep === 2
         ? findUniqueTeacherMatch(t.teacherPage, t.selectedUser) : null;
+      t.loadingTeachers = false;
       renderTeachers();
       if (matchedTeacher) {
-        t.loadingTeachers = false;
-        await selectTeacher(matchedTeacher);
+        await selectTeacher(matchedTeacher, notify);
       }
     } catch (error) {
       if (requestId === t.teacherRequestId) {
@@ -6787,7 +7698,7 @@ IDT_COMPONENT_SETUP
         }
         t.teacherError = error.message;
         clearList('teacherList', 'teacherEmpty', error.message);
-        setStatus(error.message, 'err');
+        notify(error.message, 'err');
       }
     } finally {
       if (requestId === t.teacherRequestId) {
@@ -6802,7 +7713,7 @@ IDT_COMPONENT_SETUP
     const list = $('teacherList');
     const empty = $('teacherEmpty');
     if (!list || !empty) return;
-    if (!t.teacherPage.records.length) {
+    if (t.loadingTeachers || !t.teacherPage.records.length) {
       list.innerHTML = '';
       list.classList.add('hidden');
       empty.textContent = t.loadingTeachers
@@ -6817,7 +7728,7 @@ IDT_COMPONENT_SETUP
     list.classList.remove('hidden');
     reconcileList(list, t.teacherPage.records, {
       key: (teacherItem) => JSON.stringify([teacherItem.tenantId, teacherItem.id]),
-      signature: (teacherItem) => [teacherItem.tenantId, teacherItem.id, teacherItem.name, teacherItem.account, teacherItem.statusText, teacherItem.statusOn],
+      signature: (teacherItem) => [teacherItem.tenantId, teacherItem.id, teacherItem.name, teacherItem.account, teacherItem.subject, teacherItem.statusText, teacherItem.statusOn],
       create: (teacherItem) => {
         const row = document.createElement('button');
         row.type = 'button';
@@ -6833,7 +7744,7 @@ IDT_COMPONENT_SETUP
           '<span class="teacher-item-body"><span class="teacher-item-header">' +
           '<span class="teacher-item-name">' + escapeHtml(teacherItem.name || '(未命名)') + '</span>' +
           status + '</span><span class="teacher-item-account">' +
-          escapeHtml(teacherItem.account || '') + '</span></span>';
+          escapeHtml([teacherItem.account, teacherItem.subject].filter(Boolean).join(' · ')) + '</span></span>';
         row.addEventListener('click', () => row.isConnected && selectTeacher(row.__item));
         return row;
       },
@@ -6850,11 +7761,11 @@ IDT_COMPONENT_SETUP
     });
   }
 
-  async function selectTeacher(teacherItem) {
+  async function selectTeacher(teacherItem, notify = relationFeedback()) {
     const t = state.teacher;
     if (!t.selectedUser) return;
     if (teacherItem.tenantId && teacherItem.tenantId !== t.selectedUser.tenantId) {
-      setStatus('教师属于其他租户，请重新查询', 'err');
+      notify('教师属于其他租户，请重新查询', 'err');
       return;
     }
     if (t.selectedTeacher?.id === teacherItem.id) {
@@ -6870,12 +7781,13 @@ IDT_COMPONENT_SETUP
     t.studentPage = resetPage();
     resetTeacherScope(t);
     renderTeacherShell();
-    const epoch = sessionEpoch;
-    await loadTeacherRelations(teacherItem);
-    if (isCurrent(epoch)) focusControl('studentNameSearch');
+    const step = stepRevision;
+    const detail = t.teacherDetailRequestId + 1;
+    await loadTeacherRelations(teacherItem, notify);
+    if (step === stepRevision && detail === t.teacherDetailRequestId && t.activeStep === 3) focusControl('studentNameSearch', notify.ownsFocus);
   }
 
-  async function loadTeacherRelations(teacherItem) {
+  async function loadTeacherRelations(teacherItem, notify = relationFeedback()) {
     if (state.mode !== 'teacher') return;
     const t = state.teacher;
     const requestId = ++t.teacherDetailRequestId;
@@ -6916,14 +7828,14 @@ IDT_COMPONENT_SETUP
         renderTeacherStudentArea('未找到该教师的教学班级');
         return;
       }
-      await loadTeacherStudents(true, requestId);
+      await loadTeacherStudents(true, requestId, notify);
     } catch (error) {
       if (requestId === t.teacherDetailRequestId) {
         teacherItem.detailDuties = [];
         teacherItem.detailDutyOptions = [];
         t.studentError = error.message;
         renderTeacherStudentArea(error.message);
-        setStatus(error.message, 'err');
+        notify(error.message, 'err');
       }
     } finally {
       if (requestId === t.teacherDetailRequestId) {
@@ -7017,6 +7929,7 @@ IDT_COMPONENT_SETUP
 
   function toggleTeacherDutyFilter(duty) {
     if (state.mode !== 'teacher' || state.loadingLogin || state.teacher.loadingDuties) return;
+    if (duty.all) return applyTeacherScopeFilter(normalizeScopeFilter(null));
     const filter = getTeacherDutyFilter(duty);
     if (!filter) return;
     const selected = JSON.stringify(filter) === JSON.stringify(state.teacher.scopeFilter);
@@ -7029,6 +7942,7 @@ IDT_COMPONENT_SETUP
     persistStateSoon();
     if (!el || !t.selectedTeacher) return;
     const duties = getTeacherDutyOptions().map((item) => Object.assign({}, item, { filter: getTeacherDutyFilter(item) }));
+    if (t.classScopes.length) duties.unshift({ label: '全部班级', all: true, filter: normalizeScopeFilter(null) });
     if (!shouldRender('teacher-duties', {
       selectedId: t.selectedTeacher.id,
       loading: t.loadingDuties,
@@ -7052,7 +7966,7 @@ IDT_COMPONENT_SETUP
       signature: (item) => [item.label, Boolean(item.filter)],
       create: (item) => {
         const badge = document.createElement(item.filter ? 'button' : 'span');
-        badge.className = 'teacher-badge teach' + (item.filter ? ' teacher-duty-filter' : '');
+        badge.className = 'teacher-badge teach' + (item.filter ? ' teacher-duty-filter' : '') + (item.all ? ' all-classes' : '');
         badge.textContent = item.label;
         if (item.filter) {
           badge.type = 'button';
@@ -7065,7 +7979,7 @@ IDT_COMPONENT_SETUP
         if (!item.filter) return;
         const selected = JSON.stringify(item.filter) === JSON.stringify(t.scopeFilter);
         badge.setAttribute('aria-pressed', String(selected));
-        badge.title = (selected ? '取消筛选：' : '筛选学生：') + item.label;
+        badge.title = item.all ? '显示全部班级' : (selected ? '取消筛选：' : '筛选学生：') + item.label;
         badge.disabled = state.loadingLogin;
       },
     });
@@ -7105,6 +8019,8 @@ IDT_COMPONENT_SETUP
     // 披露区：有教学范围才出现筛选入口，展开与否由用户控制，收起时靠计数徽标回述已生效条件。
     toggleRegion('studentScopeToggle', hasScope);
     toggleRegion('studentScopeFilters', hasScope && t.scopeExpanded);
+    const filters = $('studentScopeFilters');
+    if (filters) filters.inert = !hasScope || !t.scopeExpanded;
     const toggle = $('studentScopeToggle');
     if (toggle) {
       toggle.setAttribute('aria-expanded', String(hasScope && t.scopeExpanded));
@@ -7153,7 +8069,7 @@ IDT_COMPONENT_SETUP
     return loadTeacherStudents(true, t.teacherDetailRequestId);
   }
 
-  async function loadTeacherStudents(reset, detailRequestId) {
+  async function loadTeacherStudents(reset, detailRequestId, notify = relationFeedback()) {
     if (state.mode !== 'teacher') return;
     const t = state.teacher;
     if (!t.selectedUser || !t.selectedTeacher || !t.classIds.length) return;
@@ -7237,7 +8153,7 @@ IDT_COMPONENT_SETUP
         t.studentError = error.message;
         renderTeacherStudentArea(error.message);
       }
-      if (requestId === t.studentRequestId && detailRequestId === t.teacherDetailRequestId) setStatus(error.message, 'err');
+      if (requestId === t.studentRequestId && detailRequestId === t.teacherDetailRequestId) notify(error.message, 'err');
     } finally {
       if (requestId === t.studentRequestId && detailRequestId === t.teacherDetailRequestId) t.loadingStudents = false;
     }
@@ -7293,31 +8209,40 @@ IDT_COMPONENT_SETUP
     }
     empty.classList.add('hidden');
     list.classList.remove('hidden');
+    list.classList.add('quick-user-card-list');
+    const school = t.selectedTenant;
     reconcileList(list, t.studentPage.records, {
       key: studentKey,
       bind: bindStudentRow,
-      signature: (student) => [
-        sessionEpoch, t.studentRequestId,
+      signature: student => [
+        sessionEpoch, t.studentRequestId, Boolean(t.selectedUser?.aiToken && t.selectedUser.origin), state.adminTokenAvailable, t.selectedTeacher?.id, t.selectedTeacher?.tenantId,
         student.tenantId, student.id, student.name, student.code, student.account, student.className,
-        student.statusText, student.statusOn, t.selectedTenant?.tenantId,
+        tenant.resolveUserPhone(student), student.statusText, student.statusOn, school?.tenantId,
       ],
-      create: (student) => {
-        const row = document.createElement('div');
-        row.className = 'student-item';
-        const status = student.statusText
-          ? '<span class="student-item-badge ' + (student.statusOn === true ? 'status-on' : 'status-off') + '">' + escapeHtml(student.statusText) + '</span>'
-          : '';
-        row.innerHTML = '<div class="student-item-info"><div class="student-item-name">' +
-          escapeHtml(student.name || '(未命名)') + '</div><div class="student-item-meta">' +
-          (student.code ? '<span>学号: ' + escapeHtml(student.code) + '</span>' : '') +
-          (student.className ? '<span>班级: ' + escapeHtml(student.className) + '</span>' : '') +
-          '</div></div><div class="student-item-actions">' + status +
-          '<button class="action-btn quick-action-btn student-app-login-btn" type="button" title="一键登录 APP" aria-label="一键登录 APP"' +
-          (!(student.account || student.code) || !t.selectedTenant?.tenantId ? ' disabled aria-disabled="true"' : '') + '>' +
-          icons.login + '<span>登录 APP</span></button>' +
-          '<button class="action-btn quick-action-btn student-copy-btn" type="button" title="复制学生登录信息" aria-label="复制学生登录信息">' +
-          icons.copy + '</button></div>';
-        return row;
+      create: student => {
+        const mismatch = !school?.tenantId || school.tenantId !== t.selectedUser?.tenantId ||
+          (student.tenantId && student.tenantId !== school.tenantId) ||
+          (t.selectedTeacher.tenantId && t.selectedTeacher.tenantId !== school.tenantId);
+        const disabled = Boolean(mismatch || !(student.account || student.code));
+        const reason = mismatch ? '师生租户不一致，请重新查询' :
+          !student.account ? '缺少学生平台账号' :
+          !t.selectedUser?.aiToken || !t.selectedUser.origin ? '教师会话尚未就绪，请重新选择教师' : '';
+        return userCard.create(cardOptions({
+          scene: 'relatedStudent', className: 'student-item', resolveOnDemand: true,
+          studentKey: student.id || student.account || student.code, reason,
+          name: student.name, roleLabel: '学生', duties: [student.className].filter(Boolean),
+          status: student.statusOn ? '在读' : student.statusText, statusOn: student.statusOn,
+          details: student.code ? '学号 ' + student.code : '',
+          account: student.account === student.code ? '' : student.account,
+          meta: {
+            tenantId: school?.tenantId, tenantName: school?.tenantName, userName: student.name,
+            phone: tenant.resolveUserPhone(student), account: student.account, role: 'student',
+          },
+          extraActions: [
+            { action: 'studentApp', className: 'student-app-login-btn', label: '登录 APP', ariaLabel: '一键登录 APP', icon: 'login', placement: 'target', disabled },
+            { action: 'credentials', className: 'student-copy-btn', label: '复制学生登录信息', icon: 'clipboard', disabled },
+          ],
+        }));
       },
     });
     buildPagerUI($('studentPager'), t.studentPage, (page) => {
@@ -7358,11 +8283,9 @@ IDT_COMPONENT_SETUP
     toggleRegion('teacherUserStepBody', tenantReady && activeStep === 1);
     renderUserSummary('teacherUserSummary', userReady ? {
       name: t.selectedUser.userName,
-      details: t.selectedUser.tenantName,
-      detailsSeparator: ' / ',
       roleLabel: t.selectedUser.roleName,
       meta: t.selectedUser,
-      extraActions: [{ action: 'changeTeacherUser', label: '更换账号', icon: 'change', placement: 'toolbar', id: 'changeTeacherUserBtn' }],
+      extraActions: [{ action: 'changeTeacherUser', label: '更换账号', icon: 'change', placement: 'target', id: 'changeTeacherUserBtn' }],
     } : null);
     setInlineStatus(
       'teacherSessionStatus',
@@ -7405,47 +8328,51 @@ IDT_COMPONENT_SETUP
     return !types.length || types.includes('1') || /学生|student/i.test(item.type);
   }
 
-  async function loadAccountUsers() {
+  let accountErrorFeedback;
+  async function loadAccountUsers(current = state.student.accountPage.current, notify) {
     if (state.mode !== 'student') return;
     const s = state.student;
+    if (s.accountError) accountErrorFeedback?.('', '');
+    accountErrorFeedback = null;
+    notify ||= relationFeedback();
     const keyword = s.keyword.trim();
     if (!keyword) {
       // 空条件也要使在途请求失效，避免清空输入后旧响应把结果重新画回来。
       s.accountRequestId += 1;
       s.loadingAccounts = false;
-      clearList('accountList', 'accountEmpty', '请输入学生姓名、账号或租户');
+      s.accountError = '';
       s.accountPage = resetPage();
-      persistStateSoon();
+      renderStudentShell(notify);
       return;
     }
     const requestId = ++s.accountRequestId;
     s.loadingAccounts = true;
     s.accountError = '';
-    clearList('accountList', 'accountEmpty', '正在搜索学生账号...');
-    renderStudentShell();
+    // 只保存已成功加载的整页，等待和失败期间不提供上一页的操作。
+    s.accountTargetPage = current;
+    renderStudentShell(notify);
     try {
       if (!(await hasAdminToken())) throw new Error('请先在「后台账号」获取后台 Token');
       if (requestId !== s.accountRequestId) return;
-      const payload = { current: s.accountPage.current, size: s.accountPage.size, accountType: 1 };
+      const payload = { current, size: s.accountPage.size, accountType: 1 };
       payload[s.field] = keyword;
       const response = await request('FETCH_ACCOUNT_USERS', payload);
       if (requestId !== s.accountRequestId) return;
       const page = pageFrom(response);
-      s.accountPage.total = page.total || 0;
-      s.accountPage.records = (page.records || []).map(tenant.normalizeAccount).filter(isStudentAccount);
-      renderAccountUsers();
+      s.accountPage = {
+        current, size: payload.size, total: page.total || 0,
+        records: (page.records || []).map(tenant.normalizeAccount).filter(isStudentAccount),
+      };
     } catch (error) {
       if (requestId === s.accountRequestId) {
-        s.accountPage.records = [];
-        s.accountPage.total = 0;
-        s.accountError = error.message;
-        clearList('accountList', 'accountEmpty', error.message);
+        s.accountError = error.message || '学生账号查询失败';
+        accountErrorFeedback = notify;
+        notify(s.accountError, 'err');
       }
-      if (requestId === s.accountRequestId) setStatus(error.message, 'err');
     } finally {
       if (requestId === s.accountRequestId) {
         s.loadingAccounts = false;
-        renderStudentShell();
+        renderStudentShell(notify);
       }
     }
   }
@@ -7456,15 +8383,22 @@ IDT_COMPONENT_SETUP
     list?.classList.add('quick-user-card-list');
     const empty = $('accountEmpty');
     if (!list || !empty) return;
-    if (!s.accountPage.records.length) {
+    if (s.loadingAccounts || s.accountError || !s.accountPage.records.length) {
       list.innerHTML = '';
       list.classList.add('hidden');
       empty.textContent = s.loadingAccounts
         ? '正在搜索学生账号...'
         : (s.accountError || (s.keyword ? '未找到学生账号' : '请输入学生姓名、账号或租户'));
       empty.classList.remove('hidden');
-      const pager = $('accountPager');
-      if (pager) pager.classList.add('hidden');
+      if (s.accountError) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'btn btn-ghost';
+        retry.textContent = '重试第 ' + s.accountTargetPage + ' 页';
+        retry.addEventListener('click', () => retry.isConnected && loadAccountUsers(s.accountTargetPage));
+        empty.appendChild(retry);
+      }
+      buildPagerUI($('accountPager'), resetPage(), () => {});
       return;
     }
     empty.classList.add('hidden');
@@ -7482,10 +8416,10 @@ IDT_COMPONENT_SETUP
           scene: 'studentList',
           name: account.username,
           account: account.account || '无账号',
-          details: account.tenantName || account.tenantId || '未知租户',
+          details: account.tenantName ? '' : account.tenantId || '未知租户',
           roleLabel: typeText,
           selectable: true,
-          selectionDisabled: s.loadingSession,
+          selectionDisabled: s.loadingSession || !account.loginId || !account.tenantId || state.adminTokenAvailable === false,
           disabled: s.loadingSession,
           meta: Object.assign({}, account, {
             id: account.loginId,
@@ -7501,16 +8435,15 @@ IDT_COMPONENT_SETUP
         userCard.setSelected(row, selected);
       },
     });
-    buildPagerUI($('accountPager'), s.accountPage, (page) => {
-      s.accountPage.current = page;
-      loadAccountUsers();
-    });
+    buildPagerUI($('accountPager'), s.loadingSession ? resetPage() : s.accountPage, loadAccountUsers);
   }
 
-  async function selectStudentAccount(account, row) {
+  async function selectStudentAccount(account, row, notify = relationFeedback()) {
     const s = state.student;
     const recent = Boolean(row?.dataset.recordEnv);
-    if ((!recent && s.loadingSession) || !account.loginId || !account.tenantId || !userCard.validateTarget(row)) return;
+    if (!recent && (s.loadingSession || s.loadingAccounts || s.accountError || row?.isConnected === false ||
+        !s.accountPage.records.includes(account))) return;
+    if (!account.loginId || !account.tenantId || !commitTarget(row)) return;
     if (!recent) cancelStudentApply();
     if (!recent && s.selectedAccount?.tenantId === account.tenantId && s.selectedAccount.loginId === account.loginId &&
         s.selectedAccount.session?.aiToken) {
@@ -7526,7 +8459,7 @@ IDT_COMPONENT_SETUP
     s.loadingSession = true;
     s.relationError = '';
     s.selectedAccount = Object.assign({}, account, { env, localPort });
-    renderStudentShell();
+    renderStudentShell(notify);
     try {
       const result = await request('RESOLVE_USER_SESSION', {
         tenantId: account.tenantId,
@@ -7544,20 +8477,20 @@ IDT_COMPONENT_SETUP
       s.activeStep = 1;
       s.editingRelationSelection = false;
       s.loadingSession = false;
-      renderStudentShell();
-      if (state.mode === 'student') await loadStudentRelationData();
+      renderStudentShell(notify);
+      if (state.mode === 'student') await loadStudentRelationData(notify);
       else s.relationPending = true;
-      if (requestId === s.sessionRequestId && state.mode === 'student') focusControl('lookupByStudentBtn');
+      if (requestId === s.sessionRequestId && state.mode === 'student' && s.activeStep === 1) focusControl('lookupByStudentBtn', notify.ownsFocus);
     } catch (error) {
       if (requestId === s.sessionRequestId) {
         s.relationError = error.message;
-        renderStudentShell();
-        setStatus(error.message, 'err');
+        renderStudentShell(notify);
+        notify(error.message, 'err');
       }
     } finally {
       if (requestId === s.sessionRequestId) {
         s.loadingSession = false;
-        renderStudentShell();
+        renderStudentShell(notify);
       }
     }
   }
@@ -7712,15 +8645,17 @@ IDT_COMPONENT_SETUP
     if (selectionComplete) {
       const semester = s.semesters.find((item) => String(item.id) === String(s.semesterId));
       $('relationSelectionSummaryTitle').textContent = s.selectedStudent?.name || selectedClass.label || selectedClass.name || selectedClass.id;
-      $('relationSelectionSummaryMeta').textContent = [selectedClass.label || selectedClass.name, semester?.label].filter(Boolean).join(' / ');
+      $('relationSelectionSummaryMeta').textContent = [s.selectedStudent && (selectedClass.label || selectedClass.name), semester?.label].filter(Boolean).join(' / ');
     }
     const note = $('studentSessionNote');
     if (note) {
-      note.dataset.kind = s.relationError ? 'error' : '';
+      const error = s.relationMode === 'class' && s.classes.length ? '' : s.relationError;
+      note.dataset.kind = error ? 'error' : '';
       if (!ready) note.textContent = '';
       else if (s.relationLoading) note.textContent = '正在读取该学生所在租户的学期、班级与教师关系…';
-      else if (s.relationError) note.textContent = s.relationError;
+      else if (error) note.textContent = error;
       else if (selectionComplete) note.textContent = '已定位班级，可查看关联教师。';
+      else if (s.relationMode === 'class') note.textContent = '已连接学生所在租户，请选择班级查看教师。';
       else note.textContent = s.matchedBy ? '已按' + (s.matchedBy === 'account' ? '账号' : '姓名') + '严格匹配 AI 学生，请选择后查看班级教师。' : '';
     }
     renderRelationSemesters();
@@ -7728,7 +8663,7 @@ IDT_COMPONENT_SETUP
     renderMatchedStudents();
   }
 
-  function renderStudentShell() {
+  function renderStudentShell(notify = relationFeedback(true)) {
     const s = state.student;
     const accountReady = Boolean(s.selectedAccount?.session);
     s.activeStep = boundedStep(s.activeStep, getStudentReachableStep(s));
@@ -7743,15 +8678,13 @@ IDT_COMPONENT_SETUP
     toggleRegion('studentAccountStepBody', activeStep === 0);
     renderUserSummary('studentAccountSummary', accountReady ? {
       name: s.selectedAccount.username,
-      details: s.selectedAccount.tenantName,
-      detailsSeparator: ' / ',
       roleLabel: '学生',
       meta: Object.assign({}, s.selectedAccount, {
         id: s.selectedAccount.loginId,
         userName: s.selectedAccount.username,
         role: 'student',
       }),
-      extraActions: [{ action: 'changeStudentAccount', label: '更换账号', icon: 'change', placement: 'toolbar', id: 'changeStudentAccountBtn' }],
+      extraActions: [{ action: 'changeStudentAccount', label: '更换账号', icon: 'change', placement: 'target', id: 'changeStudentAccountBtn' }],
     } : null);
     setInlineStatus(
       'accountSessionStatus',
@@ -7761,7 +8694,7 @@ IDT_COMPONENT_SETUP
     renderAccountUsers();
     renderStudentRelationShell();
     if (activeStep === 1) {
-      if (s.selectedClassId) renderRelationTeachers(s.selectedClassId);
+      if (s.selectedClassId) renderRelationTeachers(s.selectedClassId, { notify });
       else if (!s.selectedStudent) clearRelationTeacherResult('请选择学生或班级');
     }
     renderProgress();
@@ -7838,7 +8771,7 @@ IDT_COMPONENT_SETUP
     return candidates;
   }
 
-  async function loadStudentRelationData() {
+  async function loadStudentRelationData(notify = relationFeedback()) {
     if (state.mode !== 'student') return;
     const s = state.student;
     const account = s.selectedAccount;
@@ -7896,14 +8829,14 @@ IDT_COMPONENT_SETUP
       if (requestId !== s.relationRequestId) return;
       s.matchedStudents = candidates.matches || [];
       s.matchedBy = candidates.matchedBy || '';
-      if (!s.matchedStudents.length) s.relationError = '未找到严格匹配的 AI 学生，请检查账号/姓名或租户';
-      renderStudentShell();
+      if (!s.matchedStudents.length && s.relationMode === 'student') s.relationError = '未找到严格匹配的 AI 学生，请检查账号/姓名或租户';
+      renderStudentShell(notify);
     } catch (error) {
       if (requestId !== s.relationRequestId) return;
       s.relationError = error.message;
       clearRelationTeacherResult(error.message);
       renderStudentRelationShell();
-      setStatus(error.message, 'err');
+      notify(error.message, 'err');
     } finally {
       if (requestId === s.relationRequestId) {
         s.relationLoading = false;
@@ -8006,18 +8939,23 @@ IDT_COMPONENT_SETUP
   }
 
   function resolveRelationAccount(relation, accounts, tenantId) {
-    accounts = accounts.filter(item => !item.tenantId || item.tenantId === tenantId);
-    const exact = (value, field) => value && accounts.find((item) => String(item[field] || '') === String(value));
-    // 关系接口通常给 tmbId/userId；兼容少数版本把关系里的 id 直接返回为账号分页主键。
-    const byTmb = relation.tmbId && accounts.find((item) =>
-      String(item.tmbId || '') === String(relation.tmbId) || String(item.loginId || '') === String(relation.tmbId));
-    const byUser = exact(relation.userId, 'userId');
-    const byRelationId = exact(relation.id, 'loginId');
-    const byAccount = relation.account && accounts.find((item) =>
-      String(item.account || '') === String(relation.account) || String(item.phone || '') === String(relation.account));
-    const name = String(relation.name || '').trim();
-    const byName = name ? accounts.filter((item) => String(item.username || '').trim() === name) : [];
-    return byTmb || byUser || byRelationId || byAccount || (byName.length === 1 ? byName[0] : null);
+    const candidates = accounts.filter(item => item.tenantId === tenantId && item.loginId);
+    // 同名无法消除主键冲突。各字段命中不同账号时，保留关系信息并停用登录。
+    const matches = candidates.filter(item =>
+      (relation.tmbId && (item.tmbId === relation.tmbId || item.loginId === relation.tmbId)) ||
+      (relation.userId && item.userId === relation.userId) ||
+      (relation.id && item.loginId === relation.id) ||
+      (relation.account && (item.account === relation.account || item.phone === relation.account)));
+    if (matches.length === 1) {
+      const [match] = matches;
+      if (relation.userId && match.userId && relation.userId !== match.userId) return null;
+      if (relation.tmbId && match.tmbId && relation.tmbId !== match.tmbId) return null;
+      return match;
+    }
+    if (matches.length || relation.userId || relation.account || !relation.name) return null;
+    const sameName = candidates.filter(item => item.username?.trim() === relation.name.trim() &&
+      (!relation.tmbId || !item.tmbId || item.tmbId === relation.tmbId));
+    return sameName.length === 1 ? sameName[0] : null;
   }
 
   function relationOwner(relation, account, session) {
@@ -8052,12 +8990,13 @@ IDT_COMPONENT_SETUP
     // 已渲染好的教师列表拆掉重放一遍。班级与学生都没变、列表也已填充时直接跳过。
     const rawTeachers = s.classTeacherMap[String(classId)] || [];
     const renderKey = JSON.stringify([s.selectedAccount?.tenantId, s.selectedAccount?.loginId, String(classId),
-      s.selectedStudent?.id, s.relationRequestId, rawTeachers.map(item => [item.tenantId, item.id])]);
+      s.selectedStudent?.id, s.relationRequestId, state.adminTokenAvailable, rawTeachers.map(item => [item.tenantId, item.id])]);
     const resultList = $('lookupTeacherList');
     if (!options.force && !s.resolvingTeachers &&
         resultList?.dataset.relationRenderKey === renderKey && resultList.children.length) {
       return;
     }
+    const notify = options.notify || relationFeedback();
     if (resultList) resultList.dataset.relationRenderKey = renderKey;
     const relationRequestId = s.relationRequestId;
     const teacherResolveRequestId = invalidateRelationTeacherResolution();
@@ -8074,7 +9013,8 @@ IDT_COMPONENT_SETUP
     const empty = $('lookupTeacherEmpty');
     if (!head || !title || !count || !list || !empty) return;
     head.classList.remove('hidden');
-    title.textContent = (s.selectedStudent?.name ? s.selectedStudent.name + ' · ' : '') + (cls.label || cls.name || cls.id);
+    title.textContent = '关联教师';
+    title.title = [s.selectedStudent?.name, cls.label || cls.name || cls.id].filter(Boolean).join(' · ');
     count.textContent = rawTeachers.length + ' 位教师';
     if (!rawTeachers.length) {
       list.innerHTML = '';
@@ -8108,7 +9048,7 @@ IDT_COMPONENT_SETUP
         create: (teacherItem) => {
           const accountText = teacherItem.loginAccount || teacherItem.account || teacherItem.userId || '未解析后台账号';
           const unresolvedText = teacherItem.tenantId && teacherItem.tenantId !== s.selectedAccount?.tenantId
-            ? '教师属于其他租户，请核对后重新查询' : !teacherItem.loginId ? '关系字段未反查到后台账号' : '';
+            ? '教师属于其他租户，请核对后重新查询' : !teacherItem.loginId ? '未找到唯一匹配的教师账号，请刷新后重试' : '';
           return userCard.create(cardOptions({
             scene: 'relationTeacher',
             className: 'lookup-teacher-item' + (!teacherItem.loginId ? ' relation-disabled' : ''),
@@ -8149,7 +9089,7 @@ IDT_COMPONENT_SETUP
         loginAccount: relation.account || relation.userId || relation.tmbId || '',
       }));
       renderRows(unresolved, message);
-      setStatus(message, 'err');
+      notify(message, 'err');
     } finally {
       if (relationRequestId === s.relationRequestId && teacherResolveRequestId === s.teacherResolveRequestId) {
         s.resolvingTeachers = false;
@@ -8159,15 +9099,15 @@ IDT_COMPONENT_SETUP
     }
   }
 
-  async function refreshStudentRelation() {
+  async function refreshStudentRelation(notify = relationFeedback()) {
     if (!getStudentSession()) {
-      setStatus('请先选择学生账号', 'err');
+      notify('请先选择学生账号', 'err');
       return;
     }
     const s = state.student;
     delete s.regularAccountsByTenant[String(s.selectedAccount?.tenantId || '')];
     s.relationTeacherCache = {};
-    await loadStudentRelationData();
+    await loadStudentRelationData(notify);
   }
 
   function resetStudentSelectionForSearch() {
@@ -8307,20 +9247,45 @@ IDT_COMPONENT_SETUP
 
   async function performLoginAction(meta, action, button, row) {
     const epoch = sessionEpoch;
-    if (!meta.id || !meta.tenantId || state.loadingLogin) return;
+    const binding = studentRows.get(row);
+    if ((!meta.id && !binding) || !meta.tenantId || state.loadingLogin || state.adminTokenAvailable === false) return;
+    const mode = state.mode;
+    const selected = () => mode === 'student' ? state.student.selectedAccount : state.teacher.selectedTenant;
+    const selection = selected();
+    const version = ns.workspaceUi?.viewVersion;
+    const teacher = state.teacher.selectedUser;
+    const sessionToken = teacher?.aiToken;
+    const sessionRequest = state.teacher.sessionRequestId;
+    const valid = () => isCurrent(epoch) && state.mode === mode && selected() === selection && row?.isConnected !== false &&
+      version === ns.workspaceUi?.viewVersion && state.adminTokenAvailable !== false &&
+      (!binding || (studentRows.get(row) === binding && binding.valid() && binding.buttons.has(button) &&
+        row.contains(button) && teacher === state.teacher.selectedUser &&
+        teacher?.aiToken === sessionToken && sessionRequest === state.teacher.sessionRequestId));
+    if (!valid()) return;
+    const notify = relationFeedback();
+    const updateStatus = beginActionStatus();
     const allActions = [...document.querySelectorAll('#quickLoginBody .action-btn, #recentList .action-btn, .quick-user-extra-btn')];
     const disabledStates = new Map(allActions.map((item) => [item, item.disabled]));
     let refreshRecentAfter = false;
     let navigation;
     state.loadingLogin = true;
-    pendingLoginAction = { id: meta.id, tenantId: meta.tenantId, role: meta.role || 'teacher', env: meta.env, action };
+    pendingLoginAction = { portKey: row?.dataset.portKey, env: meta.env, action };
     allActions.forEach((item) => { item.disabled = true; });
     document.querySelectorAll('.quick-user-card').forEach((card) => userCard.setBusy(card, true));
     if (row) row.setAttribute('aria-busy', 'true');
     userCard.setActionPending(button);
     const appName = { open: 'AI 平台', student: '学生评价', teacher: '教师评价', aiReview: 'AI评价（前海港湾）' }[action];
-    setActionStatus(action === 'copy' ? '正在复制 Token…' : '正在打开 ' + appName + '…');
+    updateStatus(action === 'copy' ? '正在复制 Token…' : '正在打开 ' + appName + '…');
     try {
+      if (action !== 'copy') {
+        navigation = await watchLoginPage(valid);
+        if (!valid()) return;
+      }
+      if (binding) {
+        const resolved = await resolveStudentLogin({ ...binding, valid });
+        if (!valid()) return;
+        meta = { ...resolved, env: meta.env, localPort: meta.localPort };
+      }
       const env = meta.env === 'local' ? 'local' : 'online';
       const savedLocalPort = meta.localPort ? normalizePort(meta.localPort) : '';
       const targetLocalPort = env === 'local' ? normalizePort(meta.localPort) : '';
@@ -8331,23 +9296,23 @@ IDT_COMPONENT_SETUP
           id: meta.id,
           industry: meta.industry, env, localPort: savedLocalPort, role: meta.role,
         });
+        if (!valid()) return;
+        if ((result.tenantId && String(result.tenantId) !== meta.tenantId) || (result.id && String(result.id) !== meta.id)) {
+          throw new Error('登录会话与账号不匹配，请重新查询');
+        }
         url = result.url;
         const query = extractTokenQuery(url);
         if (!query) throw new Error('URL 中未找到 token query');
-        const copied = await copyToClipboard(query);
-        if (!isCurrent(epoch)) return;
+        const copied = await copyToClipboard(query, binding ? () => verifyStudent({ ...binding, valid }) : undefined);
+        if (!valid()) return;
         if (!copied) throw new Error('复制失败，请检查浏览器剪贴板权限');
-        setActionStatus('已复制 Token', 'success');
-        setStatus('已复制 ?token=…', 'ok');
+        updateStatus('已复制 Token', 'success');
+        notify('已复制 ?token=…', 'ok');
         return;
       }
-      const mode = state.mode;
-      const selected = () => mode === 'student' ? state.student.selectedAccount : state.teacher.selectedTenant;
-      const selection = selected();
-      const valid = () => isCurrent(epoch) && state.mode === mode && selected() === selection && row?.isConnected !== false;
-      navigation = await watchLoginPage(valid);
-      if (!valid()) return;
       const result = await request('QUICK_LOGIN', Object.assign({}, meta, { env, localPort: savedLocalPort }));
+      if (!valid()) return;
+      if (result.id && String(result.id) !== meta.id) throw new Error('登录链接与账号不匹配，请重新查询');
       url = result.url;
       if (!url || typeof url !== 'string') throw new Error('virtualLogin 未返回有效 URL');
       let target = url;
@@ -8365,19 +9330,21 @@ IDT_COMPONENT_SETUP
         actionId: navigation.actionId, windowId: navigation.windowId,
         ...tabOptions(meta, selection, result),
       });
+      if (!valid()) return;
       const successText = action === 'open'
         ? (opened?.reused ? '已在当前标签页打开 AI 平台' : '已打开 AI 平台')
         : '已打开 ' + appName;
       const feedback = successText + ' · ' + meta.userName + ' · ' + (env === 'local' ? '本地服务 :' + targetLocalPort : '租户网站');
-      setActionStatus(feedback, 'success');
-      setStatus(feedback, 'ok');
+      updateStatus(feedback, 'success');
+      notify(feedback, 'ok');
       refreshRecentAfter = true;
     } catch (error) {
-      if (!isCurrent(epoch)) return;
-      setActionStatus(error.message, 'error');
-      setStatus(error.message, 'err');
+      if (!valid()) return;
+      updateStatus(error.message, 'error');
+      notify(error.message, 'err');
     } finally {
       navigation?.dispose();
+      if (isCurrent(epoch) && !valid()) updateStatus('');
       if (!isCurrent(epoch)) return;
       state.loadingLogin = false;
       pendingLoginAction = null;
@@ -8396,27 +9363,10 @@ IDT_COMPONENT_SETUP
     event.preventDefault();
     event.stopPropagation();
     if (!button.isConnected || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
-    const row = button.closest('.student-item');
-    if (row) {
-      const binding = studentRows.get(row);
-      if (!binding?.valid() || state.loadingLogin) return;
-      const login = button.classList.contains('student-app-login-btn');
-      const selector = login ? '.student-app-login-btn' : '.student-copy-btn';
-      const action = { ...binding, valid: () => binding.valid() && studentRows.get(row) === binding &&
-        row.querySelector(selector) === button && (login || !button.disabled) &&
-        button.getAttribute('aria-disabled') !== 'true' };
-      if (!action.valid()) return;
-      if (login) performStudentAppLogin(action, button, row);
-      else copyStudent(action);
-      return;
-    }
-    if (!userCard.validateTarget(button.closest('.quick-user-card'))) return;
-    performLoginAction(
-      actionMeta(button),
-      button.dataset.action,
-      button,
-      button.closest('.quick-user-card'),
-    );
+    const row = button.closest('.quick-user-card');
+    if (row?.classList.contains('student-item') && !studentRows.get(row)?.buttons.has(button)) return;
+    if (!commitTarget(row)) { userCard.closeMenu(row); return; }
+    performLoginAction(actionMeta(button), button.dataset.action, button, row);
   }
 
   function syncActionTarget(container, env, localPort, syncInput = true) {
@@ -8453,13 +9403,14 @@ IDT_COMPONENT_SETUP
   }
 
   function onActionTargetChange(event) {
-    const select = event.target.closest('.quick-user-env-select');
-    if (!select) return;
+    const select = event.target.closest('.env-opt');
+    if (!select || select.disabled) return;
     event.stopPropagation();
     const container = select.closest('.quick-target-container');
+    if (container?.dataset.portDraft) commitTarget(container, false);
     // 切换只记录当前卡片的目标，隐藏输入框可能仍是上次渲染的默认值。
     const port = preferences[container?.dataset.portKey] || container?.dataset.validLocalPort;
-    syncActionTarget(container, select.value, port || DEFAULT_DEV_PORT);
+    syncActionTarget(container, select.dataset.val, port || DEFAULT_DEV_PORT);
     persistSummaryTarget(container);
   }
 
@@ -8471,17 +9422,20 @@ IDT_COMPONENT_SETUP
     event.stopPropagation();
     const phone = button.dataset.phone || '';
     if (!phone) return;
+    const notify = relationFeedback();
+    const updateStatus = beginActionStatus();
+    const version = ns.workspaceUi?.viewVersion;
     button.disabled = true;
     const copied = await copyToClipboard(phone);
-    if (!isCurrent(epoch)) return;
     button.disabled = false;
+    if (!isCurrent(epoch) || !button.isConnected || version !== ns.workspaceUi?.viewVersion) return;
     userCard.markPhoneCopied(button, copied);
     if (copied) {
-      setActionStatus('已复制手机号 ' + phone, 'success');
-      setStatus('已复制手机号 ' + phone, 'ok');
+      updateStatus('已复制手机号 ' + phone, 'success');
+      notify('已复制手机号 ' + phone, 'ok');
     } else {
-      setActionStatus('复制失败，请检查剪贴板权限', 'error');
-      setStatus('复制手机号失败', 'err');
+      updateStatus('复制失败，请检查剪贴板权限', 'error');
+      notify('复制手机号失败', 'err');
     }
   }
 
@@ -8507,16 +9461,40 @@ IDT_COMPONENT_SETUP
     if (!container || container.dataset.env !== 'local') return;
     event.stopPropagation();
     syncActionTarget(container, container.dataset.env, input.value, false);
-    if (commit ? !userCard.validateTarget(container) : !userCard.validPort(input.value)) return;
+    container.dataset.portDraft = 'true';
+    if (commit) commitTarget(container, false);
+  }
+
+  function commitFocusedPort() {
+    const card = document.activeElement?.closest?.('.quick-user-card[data-port-draft]');
+    if (card) commitTarget(card, false);
+  }
+
+  // 逐键输入只更新本卡的校验和动作。失焦、确认或执行动作时才共享完整端口。
+  function commitTarget(container, focusError = true) {
+    const draft = container?.dataset.portDraft;
+    if (!focusError && !userCard.validPort(container.dataset.localPort)) return false;
+    if (!userCard.validateTarget(container)) return false;
+    if (!draft) return true;
     const { portKey, localPort } = container.dataset;
     if (portKey) {
       dirtyPreferences[portKey] = localPort;
       syncUserPort(portKey, localPort, container);
     }
     persistSummaryTarget(container);
+    return true;
   }
 
-  async function renderRecent({ lookupContacts = true } = {}) {
+  function recentTime(at) {
+    const elapsed = Math.max(0, Date.now() - Number(at));
+    if (!at || !Number.isFinite(elapsed)) return '';
+    if (elapsed < 60000) return '刚刚';
+    if (elapsed < 3600000) return Math.floor(elapsed / 60000) + ' 分钟前';
+    if (elapsed < 86400000) return Math.floor(elapsed / 3600000) + ' 小时前';
+    return Math.floor(elapsed / 86400000) + ' 天前';
+  }
+
+  async function renderRecent({ lookupContacts = true, toggle } = {}) {
     const epoch = sessionEpoch;
     const renderId = ++recentRenderId;
     const list = $('recentList');
@@ -8524,7 +9502,7 @@ IDT_COMPONENT_SETUP
     const count = $('quickRecentCount');
     if (!list) return;
     list.setAttribute('aria-busy', 'true');
-    list.innerHTML = '<div class="recent-empty">正在读取最近登录...</div>';
+    if (!toggle) list.innerHTML = '<div class="recent-empty">正在读取最近登录...</div>';
     let records = [];
     try {
       const response = await request('GET_QUICK_LOGIN_RECENT');
@@ -8532,13 +9510,13 @@ IDT_COMPONENT_SETUP
       if (lookupContacts) records = await Promise.all(records.slice(0, 60).map(completeUserContact));
     } catch (error) {
       if (!isCurrent(epoch) || renderId !== recentRenderId) return;
+      if (toggle?.ownsFocus()) $('quickHistoryRoleFilter').focus();
       list.innerHTML = '<div class="recent-empty">' + escapeHtml(error.message || '最近登录读取失败') + '</div>';
       if (count) count.textContent = '读取失败';
       list.removeAttribute('aria-busy');
       return;
     }
     if (!isCurrent(epoch) || renderId !== recentRenderId) return;
-    list.innerHTML = '';
     const allRecords = records.slice(0, 60);
     records = allRecords.filter((record) => {
       if (state.recentRoleFilter && record.role !== state.recentRoleFilter) return false;
@@ -8550,6 +9528,7 @@ IDT_COMPONENT_SETUP
         ? `${allRecords.length} 条`
         : `${records.length}/${allRecords.length} 条`;
     }
+    if (!records.length && toggle?.ownsFocus()) $('quickHistoryRoleFilter').focus();
     if (!allRecords.length) {
       list.innerHTML = '<div class="recent-empty">暂无最近登录记录</div>';
       list.removeAttribute('aria-busy');
@@ -8560,45 +9539,44 @@ IDT_COMPONENT_SETUP
       list.removeAttribute('aria-busy');
       return;
     }
-    const shown = state.recentExpanded ? records : records.slice(0, DEFAULT_RECENT_VISIBLE);
-    shown.forEach((record) => {
+    if (!toggle && records.length <= DEFAULT_RECENT_VISIBLE) {
+      list.innerHTML = '';
+      for (const record of records) list.appendChild(createRow(record));
+    } else {
+      ns.ui.renderHistoryRows(list, records, {
+        limit: DEFAULT_RECENT_VISIBLE, expanded: state.recentExpanded, toggle, createRow,
+        onToggle(next) {
+          state.recentExpanded = !state.recentExpanded;
+          persistStateSoon();
+          return renderRecent({ toggle: next });
+        },
+      });
+    }
+    list.removeAttribute('aria-busy');
+
+    function createRow(record) {
       const recordEnv = normalizeEnv(record.env);
       const recordLabel = recordEnv === 'local' ? '本地服务' : '租户网站';
-      const row = userCard.create(cardOptions({
+      return userCard.create(cardOptions({
         scene: 'recent', recordEnv,
         className: 'quick-recent-row',
         name: record.userName || record.id,
-        details: record.account ? '' : record.tenantName || '(未知租户)',
+        details: record.tenantName ? '' : '(未知租户)',
         roleLabel: record.role === 'student' ? '学生' : '教师',
-        time: [recordLabel, record.at ? new Date(record.at).toLocaleString() : ''].filter(Boolean).join(' · '),
+        time: [recordLabel, recentTime(record.at)].filter(Boolean).join(' · '),
         meta: record,
         extraActions: [
           {
             action: 'apply', label: '应用', icon: 'apply', ariaLabel: record.role === 'student' ? '应用到学生查教师' : '应用到教师查学生',
-            disabled: state.adminTokenAvailable === false,
+            disabled: state.adminTokenAvailable === false || !record.id || !record.tenantId,
           },
           { action: 'delete', label: '删除', icon: 'delete', ariaLabel: '删除' + recordLabel + '记录', danger: true, disabled: !record.id || !record.tenantId },
         ],
       }));
-      list.appendChild(row);
-    });
-    if (records.length > DEFAULT_RECENT_VISIBLE) {
-      const more = document.createElement('button');
-      more.type = 'button';
-      more.className = 'load-more';
-      more.setAttribute('aria-expanded', String(state.recentExpanded));
-      more.textContent = state.recentExpanded ? '收起' : '显示更多 (' + (records.length - shown.length) + ' 条)';
-      more.addEventListener('click', () => {
-        state.recentExpanded = !state.recentExpanded;
-        persistStateSoon();
-        renderRecent();
-      });
-      list.appendChild(more);
     }
-    list.removeAttribute('aria-busy');
   }
 
-  async function applyRecentToStudentLookup(meta, row) {
+  async function applyRecentToStudentLookup(meta, row, notify) {
     const s = state.student;
     const requestId = ++s.accountRequestId;
     s.loadingAccounts = false;
@@ -8620,7 +9598,7 @@ IDT_COMPONENT_SETUP
         $('accountSearchField').value = s.field;
         $('accountSearch').value = s.keyword;
         $('accountSearch').placeholder = account.account ? '输入学生账号' : '输入学生姓名';
-        const selecting = selectStudentAccount(account, row);
+        const selecting = selectStudentAccount(account, row, notify);
         const session = s.sessionRequestId;
         await selecting;
         if (session !== s.sessionRequestId) return;
@@ -8636,7 +9614,7 @@ IDT_COMPONENT_SETUP
     throw new Error('未找到该租户下的学生账号，请重新搜索学生或重试');
   }
 
-  async function applyRecentToTeacherLookup(meta, row) {
+  async function applyRecentToTeacherLookup(meta, row, notify, updateStatus) {
     const epoch = sessionEpoch;
     const selection = buildRecentTeacherSelection(meta);
     const t = state.teacher;
@@ -8667,17 +9645,17 @@ IDT_COMPONENT_SETUP
     $('teacherModePanel')?.scrollIntoView({ block: 'start' });
 
     const session = t.sessionRequestId;
-    await loadTeacherDepartments();
+    await loadTeacherDepartments(notify);
     if (!isCurrent(epoch) || session !== t.sessionRequestId) return;
-    const selecting = selectTeacherUser(selection.selectedUser, row);
+    const selecting = selectTeacherUser(selection.selectedUser, row, notify);
     const requestId = t.sessionRequestId;
     const selected = await selecting;
     if (!isCurrent(epoch) || t.sessionRequestId !== requestId) return;
     if (!selected) throw new Error(t.sessionError || '最近登录账号应用失败');
     if (!t.selectedTeacher) {
       if (t.teacherPage.records.length && !t.teacherError) {
-        setActionStatus('账号已应用，请核对并选择教师', '');
-        setStatus('账号已应用，请核对并选择教师', '');
+        updateStatus('账号已应用，请核对并选择教师', '');
+        notify('账号已应用，请核对并选择教师', '');
         return;
       }
       throw new Error(t.teacherError || '未找到与该账号对应的 AI 教师');
@@ -8691,7 +9669,7 @@ IDT_COMPONENT_SETUP
     if (!String(meta.tenantId).trim() || !String(meta.id).trim()) {
       const error = '最近记录缺少租户或账号编号，请重新搜索账号';
       setActionStatus(error, 'error');
-      setStatus(error, 'err');
+      relationFeedback()(error, 'err');
       return;
     }
     const epoch = sessionEpoch;
@@ -8701,9 +9679,9 @@ IDT_COMPONENT_SETUP
     // 同一窗口可能仍显示原方向，而另一窗口已保存了不同的方向。
     pendingFields = [...new Set([...pendingFields, 'mode'])];
     switchMode(meta.role);
+    const notify = relationFeedback();
+    const updateStatus = beginActionStatus();
     persistStateSoon();
-    const original = button.innerHTML;
-    const originalLabel = button.getAttribute('aria-label');
     // 校验学生时仍允许在查询区改选账号。最近列表重绘后同样防止重复应用。
     const cards = student ? '#recentList .quick-user-card' : '.quick-user-card';
     const operation = {
@@ -8712,10 +9690,6 @@ IDT_COMPONENT_SETUP
         else state.loadingLogin = false;
         document.querySelectorAll(cards).forEach(card => userCard.setBusy(card, state.loadingLogin));
         row.removeAttribute('aria-busy');
-        button.classList.remove('is-loading');
-        button.removeAttribute('aria-busy');
-        button.innerHTML = original;
-        button.setAttribute('aria-label', originalLabel);
       },
     };
     if (student) pendingStudentApply = operation;
@@ -8723,25 +9697,22 @@ IDT_COMPONENT_SETUP
     const current = () => isCurrent(epoch) && (!student || pendingStudentApply === operation);
     document.querySelectorAll(cards).forEach(card => userCard.setBusy(card, true));
     row.setAttribute('aria-busy', 'true');
-    button.classList.add('is-loading');
-    button.setAttribute('aria-busy', 'true');
-    button.setAttribute('aria-label', student ? '正在应用到学生查教师' : '正在应用到教师查学生');
-    button.innerHTML = '<span class="spinner" aria-hidden="true"></span>';
-    setActionStatus(student ? '正在核对学生账号并查询关联数据…' : '正在应用最近登录信息...');
+    userCard.setActionPending(row.querySelector('.quick-user-more-btn'));
+    updateStatus(student ? '正在核对学生账号并查询关联数据…' : '正在应用最近登录信息...');
 
     try {
-      const message = student ? await applyRecentToStudentLookup(meta, row) : await applyRecentToTeacherLookup(meta, row);
+      const message = student ? await applyRecentToStudentLookup(meta, row, notify) : await applyRecentToTeacherLookup(meta, row, notify, updateStatus);
       if (!message || !current()) return;
-      setActionStatus('已应用最近登录信息', 'success');
-      setStatus(message, 'ok');
+      updateStatus('已应用最近登录信息', 'success');
+      notify(message, 'ok');
     } catch (error) {
       if (!current()) return;
-      setActionStatus(error.message, 'error');
-      setStatus(error.message, 'err');
+      updateStatus(error.message, 'error');
+      notify(error.message, 'err');
     } finally {
       if (current()) {
         operation.finish();
-        if (student) renderStudentShell();
+        if (student) renderStudentShell(notify);
         else renderTeacherShell();
       }
     }
@@ -8752,24 +9723,59 @@ IDT_COMPONENT_SETUP
     if (!button) return;
     event.preventDefault();
     event.stopPropagation();
-    if (state.loadingLogin || button.disabled || button.isConnected === false) return;
+    if (state.loadingLogin || button.disabled || button.isConnected === false || button.getAttribute('aria-disabled') === 'true') return;
     userCard.closeMenu(button.closest('.quick-user-card'));
     const action = button.dataset.cardAction;
+    if (action === 'studentApp' || action === 'credentials') {
+      const row = button.closest('.student-item');
+      const binding = studentRows.get(row);
+      const login = action === 'studentApp';
+      const selector = login ? '.student-app-login-btn' : '.student-copy-btn';
+      const version = ns.workspaceUi?.viewVersion;
+      const operation = { ...binding, valid: () => binding?.valid() && studentRows.get(row) === binding &&
+        binding.buttons.has(button) && row.querySelector(selector) === button &&
+        version === ns.workspaceUi?.viewVersion && (login || button.getAttribute('aria-disabled') !== 'true') };
+      if (!operation.valid()) return;
+      if (login) return performStudentAppLogin(operation, button, row);
+      const copy = userCard.beginMenuCopy(row, button);
+      if (!copy) return;
+      const valid = operation.valid;
+      operation.valid = () => copy.current() && valid();
+      try { await copyStudent(operation); } finally { copy.finish(); }
+      return;
+    }
+    if (action === 'copyAccount' || action === 'copyPhone') {
+      const value = action === 'copyAccount' ? button.dataset.account : button.dataset.phone;
+      if (!value) return;
+      const copy = userCard.beginMenuCopy(button.closest('.quick-user-card'), button);
+      if (!copy) return;
+      const notify = relationFeedback();
+      try {
+        const copied = await copyToClipboard(value);
+        if (copy.current() && button.isConnected) notify(copied ? (action === 'copyAccount' ? '已复制账号' : '已复制手机号') : '复制失败，请检查剪贴板权限', copied ? 'ok' : 'err');
+      } finally {
+        copy.finish();
+      }
+      return;
+    }
     if (action === 'changeTeacherUser') return changeTeacherUser();
     if (action === 'changeStudentAccount') return changeStudentAccount();
     if (action === 'apply') {
       const row = button.closest('.quick-user-card');
-      if (!userCard.validateTarget(row)) return;
+      if (!commitTarget(row)) return;
       await applyRecent(actionMeta(button), button, row);
       return;
     }
     const meta = actionMeta(button);
     if (action === 'delete') {
+      const notify = relationFeedback();
+      const updateStatus = beginActionStatus();
       const epoch = sessionEpoch;
       const row = button.closest('.quick-user-card');
-      row?.setAttribute('aria-busy', 'true');
-      button.disabled = true;
-      setActionStatus('正在删除最近登录记录...');
+      row.setAttribute('aria-busy', 'true');
+      userCard.setBusy(row, true);
+      userCard.setActionPending(row.querySelector('.quick-user-more-btn'));
+      updateStatus('正在删除最近登录记录...');
       try {
         await request('DELETE_QUICK_LOGIN_RECENT', {
           tenantId: meta.tenantId,
@@ -8778,15 +9784,15 @@ IDT_COMPONENT_SETUP
           env: normalizeEnv(row?.dataset.recordEnv),
         });
         if (!isCurrent(epoch)) return;
-        setActionStatus('已删除最近登录记录', 'success');
-        setStatus('已删除最近登录记录', 'ok');
+        updateStatus('已删除最近登录记录', 'success');
+        notify('已删除最近登录记录', 'ok');
         await renderRecent();
       } catch (error) {
         if (!isCurrent(epoch)) return;
-        button.disabled = false;
-        row?.removeAttribute('aria-busy');
-        setActionStatus(error.message, 'error');
-        setStatus(error.message, 'err');
+        userCard.setBusy(row, false);
+        row.removeAttribute('aria-busy');
+        updateStatus(error.message, 'error');
+        notify(error.message, 'err');
       }
       return;
     }
@@ -8795,9 +9801,15 @@ IDT_COMPONENT_SETUP
   // ── 事件绑定 / 初始化 ──
 
   function bindEvents() {
+    // 在业务处理前记下新操作，包含浮卡已打开时在正文和筛选框间移动焦点。
+    for (const event of ['focusin', 'input', 'click']) {
+      document.addEventListener(event, () => { focusRevision++; }, true);
+    }
     const header = $('quickLoginHeader');
     if (header) {
+      header.setAttribute('aria-label', '展开或收起师生查询');
       const toggleSection = () => {
+        userCard.closeMenu();
         state.expanded = !state.expanded;
         $('quickLoginSection')?.classList.toggle('expanded', state.expanded);
         header.setAttribute('aria-expanded', String(state.expanded));
@@ -8837,7 +9849,7 @@ IDT_COMPONENT_SETUP
       renderTeacherShell();
       setInlineStatus('tenantSearchStatus', keyword ? '等待搜索...' : '');
       clearList('tenantList', 'tenantEmpty', keyword ? '等待搜索...' : '请输入租户条件');
-    }, () => loadTenants());
+    }, (_, notify) => loadTenants(true, 1, notify));
     tenantSearch?.addEventListener('input', () => {
       if (state.mode !== 'teacher') return;
       scheduleTenantSearch(tenantSearch.value.trim());
@@ -8851,7 +9863,7 @@ IDT_COMPONENT_SETUP
       t.userRequestId += 1;
       t.loadingUsers = false;
       t.userError = '';
-      if (t.selectedUser) clearTeacherSession();
+      if (t.selectedUser || t.loadingSession) clearTeacherSession();
       t.userKeyword = keyword;
       t.userPage = resetPage();
       renderTeacherShell();
@@ -8861,7 +9873,7 @@ IDT_COMPONENT_SETUP
         pager.innerHTML = '';
         pager.classList.add('hidden');
       }
-    }, () => loadTeacherUsers(true));
+    }, (_, notify) => loadTeacherUsers(true, notify));
     userSearch?.addEventListener('input', () => {
       if (state.mode !== 'teacher') return;
       scheduleUserSearch(userSearch.value.trim());
@@ -8888,18 +9900,20 @@ IDT_COMPONENT_SETUP
         pager.classList.add('hidden');
       }
     };
-    const scheduleTeacherSearch = createDebouncedSearch(invalidateTeacherSearch, () => loadTeachers(true));
+    const scheduleTeacherSearch = createDebouncedSearch(invalidateTeacherSearch, (step, notify) => {
+      if (step === stepRevision && state.teacher.activeStep === 2) loadTeachers(true, false, notify);
+    });
     const teacherName = $('teacherNameSearch');
     teacherName?.addEventListener('input', () => {
       if (state.mode !== 'teacher') return;
       state.teacher.teacherNameKeyword = teacherName.value.trim();
-      scheduleTeacherSearch();
+      scheduleTeacherSearch(stepRevision);
     });
     const teacherAccount = $('teacherAccountSearch');
     teacherAccount?.addEventListener('input', () => {
       if (state.mode !== 'teacher') return;
       state.teacher.teacherAccountKeyword = teacherAccount.value.trim();
-      scheduleTeacherSearch();
+      scheduleTeacherSearch(stepRevision);
     });
 
     const invalidateTeacherStudentSearch = () => {
@@ -8912,19 +9926,21 @@ IDT_COMPONENT_SETUP
     };
     const scheduleTeacherStudentSearch = createDebouncedSearch(
       invalidateTeacherStudentSearch,
-      () => loadTeacherStudents(true, state.teacher.teacherDetailRequestId),
+      (step, notify) => {
+        if (step === stepRevision && state.teacher.activeStep === 3) loadTeacherStudents(true, state.teacher.teacherDetailRequestId, notify);
+      },
     );
     const studentName = $('studentNameSearch');
     studentName?.addEventListener('input', () => {
       if (state.mode !== 'teacher') return;
       state.teacher.studentNameKeyword = studentName.value.trim();
-      scheduleTeacherStudentSearch();
+      scheduleTeacherStudentSearch(stepRevision);
     });
     const studentCode = $('studentCodeSearch');
     studentCode?.addEventListener('input', () => {
       if (state.mode !== 'teacher') return;
       state.teacher.studentCodeKeyword = studentCode.value.trim();
-      scheduleTeacherStudentSearch();
+      scheduleTeacherStudentSearch(stepRevision);
     });
     $('teacherRefreshBtn')?.addEventListener('click', () => {
       if (state.mode === 'teacher') loadTeachers(true, true);
@@ -8961,11 +9977,11 @@ IDT_COMPONENT_SETUP
       persistStateSoon();
     });
     const accountSearch = $('accountSearch');
-    const scheduleAccountSearch = debounce(requestId => {
+    const scheduleAccountSearch = debounce((requestId, notify) => {
       if (state.mode !== 'student' || requestId !== state.student.accountRequestId) return;
       state.student.keyword = accountSearch.value.trim();
       state.student.accountPage.current = 1;
-      loadAccountUsers();
+      loadAccountUsers(1, notify);
     }, SEARCH_DEBOUNCE);
     accountSearch?.addEventListener('input', () => {
       if (state.mode !== 'student') return;
@@ -9001,16 +10017,21 @@ IDT_COMPONENT_SETUP
       renderRelationClasses();
       renderStudentRelationShell();
     });
+    const siteSettings = $('studentAppSiteSettings');
+    openSiteSettings = ns.ui.bindDetails?.(siteSettings, '.quick-app-site-field') || (() => {
+      siteSettings.open = true;
+    });
     const siteInput = $('studentAppSiteUrl');
     function editSite(confirmed) {
       const url = confirmed ? validateStudentAppSiteInput(true) : normalizeAppSiteUrl(siteInput.value);
       if (!confirmed) {
         siteInput.setAttribute('aria-invalid', String(!url));
       }
+      siteDraft = !confirmed || !url;
+      if (!siteDraft) confirmedSite = url;
+      renderStudentAppSiteSummary();
       if (!activeScope || !persistenceReady || !isCurrent(sessionEpoch)) return;
       if (!confirmed || !siteAt) siteAt = Math.max(siteAt + 0.01, performance.timeOrigin + performance.now());
-      siteDraft = !confirmed || !url;
-      renderStudentAppSiteSummary();
       pendingSiteEdit = { url, at: siteAt, confirmed: !siteDraft };
       saveInBackground();
     }
@@ -9025,18 +10046,25 @@ IDT_COMPONENT_SETUP
         reply(studentAction.valid());
       }
     });
-    // 最近登录会被工作台移到独立页面，两处入口使用同一组卡片事件。
+    // 最近使用会移到滚动区顶部，两处入口使用同一组卡片事件。
     for (const id of ['quickLoginBody', 'recentList']) {
       $(id)?.addEventListener('click', onActionClick);
       $(id)?.addEventListener('click', onUserPhoneCopy);
-      $(id)?.addEventListener('change', onActionTargetChange);
+      $(id)?.addEventListener('click', onActionTargetChange);
       $(id)?.addEventListener('click', onUserCardExtraClick);
       $(id)?.addEventListener('input', (event) => onActionTargetPortInput(event, false));
       $(id)?.addEventListener('change', (event) => onActionTargetPortInput(event, true));
+      $(id)?.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && event.target.matches('.quick-user-port')) {
+          event.preventDefault();
+          onActionTargetPortInput(event, true);
+        }
+      });
       // 另一窗口更新端口时保留当前输入，失焦后再同步未被编辑的旧值。
       $(id)?.addEventListener('focusout', event => {
         const input = event.target.closest('.quick-user-port');
         const card = input?.closest('.quick-user-card');
+        if (card?.dataset.portDraft) commitTarget(card, false);
         const port = preferences[card?.dataset.portKey];
         if (card && port && userCard.validPort(input.value) && card.dataset.localPort !== port) {
           syncActionTarget(card, card.dataset.env, port);
@@ -9059,14 +10087,14 @@ IDT_COMPONENT_SETUP
     function saveEdit(event) {
       if (!persistenceReady || event.target === siteInput) return;
       if (event.type === 'click' && !event.target.closest('button, .quick-row-select')) return;
-      if (event.target.closest('.action-btn, .quick-user-more-btn, .quick-user-phone-copy')) return;
+      if (event.target.closest('.action-btn, .quick-user-more-btn, .quick-user-phone-copy, .quick-user-menu-item, .student-app-login-btn')) return;
       const now = performance.timeOrigin + performance.now();
       if (event.currentTarget.id !== 'quickLoginBody') {
         if (event.target.id === 'quickHistoryRoleFilter') editTimes.recentRoleFilter = now;
         if (event.target.id === 'quickHistoryEnvFilter') editTimes.recentEnvFilter = now;
         if (event.target.matches('.load-more, #quickHistoryRoleFilter, #quickHistoryEnvFilter')) editTimes.recentExpanded = now;
       } else {
-        const cardSetting = event.target.matches('.quick-user-env-select, .quick-user-port');
+        const cardSetting = event.target.matches('.env-opt, .quick-user-port');
         const summary = event.target.closest('#teacherUserSummary, #studentAccountSummary');
         if (!cardSetting) editTimes.mode = now;
         if (!event.target.closest('.quick-mode-switcher') && (!cardSetting || summary)) editTimes[state.mode] = now;
@@ -9082,6 +10110,7 @@ IDT_COMPONENT_SETUP
     // 文档销毁后本页的异步读取会中断。立即把最后的改动交给后台核对版本并落盘。
     window.addEventListener('pagehide', () => {
       if (!persistenceReady || !activeScope || !isCurrent(sessionEpoch)) return;
+      commitFocusedPort();
       const snapshot = createPersistedState();
       const changedFields = [...new Set([...pendingFields, ...(queryChanges(snapshot) || [])])];
       const changed = changedFields.length > 0;
@@ -9095,6 +10124,7 @@ IDT_COMPONENT_SETUP
   }
 
   function resetState(session, tokenAvailable = null) {
+    userCard?.cancelMenuCopies?.();
     persistenceReady = false;
     activeScope = ns.adminEnvironment?.current();
     preferences = {};
@@ -9103,6 +10133,7 @@ IDT_COMPONENT_SETUP
     pendingSiteEdit = null;
     siteAt = 0;
     siteDraft = false;
+    confirmedSite = '';
     studentAction = null;
     pendingStudentApply = null;
     sessionEpoch += 1;
@@ -9175,6 +10206,7 @@ IDT_COMPONENT_SETUP
         siteAt = siteChange.at;
         pendingSiteEdit = null;
         siteDraft = Boolean(siteChange.draft);
+        confirmedSite = normalizeAppSiteUrl(siteChange.siteUrl);
         input.value = siteChange.draft || siteChange.siteUrl || input.value;
         input.setAttribute('aria-invalid', String(!normalizeAppSiteUrl(input.value)));
         renderStudentAppSiteSummary();
@@ -9197,6 +10229,7 @@ IDT_COMPONENT_SETUP
       // 换账号后可能紧接着撤下凭证。异步恢复前也要保留新会话编号，供下一次清理核对。
       resetState(session ? session.newValue : { id: previous.adminSessionId }, token && !token.newValue?.token ? false : null);
       const epoch = sessionEpoch;
+      const notify = relationFeedback(true);
       const reset = async () => {
         if (cleared && !session) {
           if (Object.keys(edits).length) await ns.quickLoginStateStorage.savePreferences(previous, edits);
@@ -9205,15 +10238,15 @@ IDT_COMPONENT_SETUP
         // 单独改 Token 仍撤掉原查询。迁移一次提交新会话和快照，按持久化会话及清理版本重读，
         // 不依赖另一个窗口何时收到环境切换通知。普通登录同时写入空快照。
         if (token && !session) await ns.quickLoginStateStorage?.clear(previous.scope, previous.adminSessionId, token);
-        if (isCurrent(epoch)) await restoreContext(!cleared);
+        if (isCurrent(epoch)) await restoreContext(!cleared, notify);
       };
       reset().catch((error) => {
-        if (isCurrent(epoch)) setStatus('关系页更新失败。' + error.message, 'err');
+        if (isCurrent(epoch)) notify('关系页更新失败。' + error.message, 'err');
       });
     });
   }
 
-  async function restoreContext(restoreQuery) {
+  async function restoreContext(restoreQuery, notify = relationFeedback(true)) {
     const epoch = sessionEpoch;
     const storage = ns.quickLoginStateStorage;
     const [session, revision] = await Promise.all([
@@ -9233,7 +10266,7 @@ IDT_COMPONENT_SETUP
     if (state.teacher.activeStep === 0) restoreTenantSearch();
     renderTeacherShell();
     renderTeacherStudents();
-    renderStudentShell();
+    renderStudentShell(notify);
     await renderRecent({ lookupContacts: restoreQuery });
   }
 
@@ -9241,8 +10274,9 @@ IDT_COMPONENT_SETUP
     if (!initialized) return;
     resetState();
     const epoch = sessionEpoch;
-    await restoreContext(true);
-    if (isCurrent(epoch)) await activate();
+    const notify = relationFeedback(true);
+    await restoreContext(true, notify);
+    if (isCurrent(epoch)) await activate(null, notify);
   }
 
   async function init() {
@@ -9256,45 +10290,46 @@ IDT_COMPONENT_SETUP
     $('quickLoginSection')?.classList.add('expanded');
     $('quickLoginHeader')?.setAttribute('aria-expanded', 'true');
     const epoch = sessionEpoch;
+    const notify = relationFeedback(true);
     try {
-      await restoreContext(true);
+      await restoreContext(true, notify);
     } catch (error) {
-      if (isCurrent(epoch)) setStatus('关系页读取失败。' + error.message, 'err');
+      if (isCurrent(epoch)) notify('关系页读取失败。' + error.message, 'err');
     }
   }
 
-  async function resumePendingQuery() {
+  async function resumePendingQuery(notify = relationFeedback()) {
     if (state.mode === 'student') {
-      if (state.student.relationPending && !state.student.relationLoading) await loadStudentRelationData();
+      if (state.student.relationPending && !state.student.relationLoading) await loadStudentRelationData(notify);
       return;
     }
     const t = state.teacher;
-    if (!t.studentQueryPending || !t.selectedTeacher || !t.selectedUser?.aiToken) return;
-    if (!t.classIds.length) return loadTeacherRelations(t.selectedTeacher);
-    return loadTeacherStudents(false, t.teacherDetailRequestId);
+    if (t.activeStep !== 3 || !t.studentQueryPending || !t.selectedTeacher || !t.selectedUser?.aiToken) return;
+    if (!t.classIds.length) return loadTeacherRelations(t.selectedTeacher, notify);
+    return loadTeacherStudents(false, t.teacherDetailRequestId, notify);
   }
 
-  function activate() {
+  function activate(workspace, notify = relationFeedback(true)) {
     if (activationPromise) return activationPromise;
     const epoch = sessionEpoch;
     activationPromise = (async () => {
       if (initialized && !persistenceReady) {
-        await restoreContext(true);
+        await restoreContext(true, notify);
         if (!isCurrent(epoch)) return;
       }
       await hasAdminToken();
       if (!isCurrent(epoch)) return;
-      if (state.teacher.selectedTenant && !state.teacher.deptLoaded) await loadTeacherDepartments();
+      if (state.teacher.selectedTenant && !state.teacher.deptLoaded) await loadTeacherDepartments(notify);
       if (!isCurrent(epoch)) return;
       await rehydratePersistedSessions();
       if (!isCurrent(epoch)) return;
-      await resumePendingQuery();
+      await resumePendingQuery(notify);
       if (!isCurrent(epoch)) return;
       await completeSelectedContacts();
       if (!isCurrent(epoch)) return;
       renderTeacherShell();
       renderTeacherStudents();
-      renderStudentShell();
+      renderStudentShell(notify);
       await renderRecent();
     })().finally(() => { if (epoch === sessionEpoch) activationPromise = null; });
     return activationPromise;
@@ -9328,7 +10363,7 @@ IDT_COMPONENT_SETUP
       findUniqueTeacherMatch,
       normalizeAppSiteUrl,
       bindEvents,
-      renderTeacherShell,
+      renderTeacherStudents, renderAuthAvailability, renderTeacherShell,
       renderTeacherUsers,
       renderStudentShell,
       renderRelationTeachers,
@@ -9375,6 +10410,7 @@ IDT_COMPONENT_SETUP
     tokenUpdated: 'otherTokenUpdated',
     copyTokenBtn: 'otherCopyTokenBtn',
     userMeta: 'otherUserMeta',
+    historyCount: 'otherHistoryCount',
     history: 'otherHistoryList',
     teacherList: 'otherTeacherList',
     teacherEmpty: 'otherTeacherEmpty',
@@ -9383,7 +10419,6 @@ IDT_COMPONENT_SETUP
   };
 
   const icons = {
-    enter: '<svg class="icon-svg" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>',
     zhique: '<svg class="icon-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
     delete: '<svg class="icon-svg" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
   };
@@ -9396,6 +10431,7 @@ IDT_COMPONENT_SETUP
   let historyExpanded = false;
   let teacherLoading = false;
   let teacherRevision = 0;
+  let pendingTeacher;
   let initialized = false;
   let activationPromise = null;
   let teacherState = {
@@ -9418,10 +10454,6 @@ IDT_COMPONENT_SETUP
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
-  }
-
-  function setStatus(text, kind) {
-    ns.ui.toast(text, kind);
   }
 
   function fillForm(form = {}) {
@@ -9454,12 +10486,12 @@ IDT_COMPONENT_SETUP
 
   function validateForm() {
     const form = readForm();
-    if (!form.siteUrl) {
-      setStatus('请输入网站地址', 'err');
+    if (!credentials.origin()) {
+      ns.ui.toast('请输入网站地址', 'err');
       return null;
     }
     if (!form.account || !form.password) {
-      setStatus('请输入账号和密码', 'err');
+      ns.ui.toast('请输入账号和密码', 'err');
       return null;
     }
     return form;
@@ -9490,43 +10522,22 @@ IDT_COMPONENT_SETUP
     if (zhiqueBtn) zhiqueBtn.textContent = active && focus === 'zhique' ? loadingLabels.zhique : labels.zhique;
   }
 
-  async function renderCredentials() {
-    try {
-      const res = await messages.sendToBackground({ type: 'OTHER_GET_CREDENTIALS' });
-      if (!res || !res.ok) return;
-      if ($('siteUrl')) $('siteUrl').value = res.siteUrl || '';
-      if ($('account')) $('account').value = res.account || '';
-      if ($('password')) $('password').value = res.password || '';
-    } catch (_) {}
+  let credentials;
+  function renderCredentials() {
+    return credentials.render();
   }
 
   let tokenEditor;
-  async function renderToken() {
-    const version = tokenEditor?.revision;
-    const tokenEl = $('tokenValue');
-    const tokenWrap = $('tokenWrap');
-    if (!tokenEl || !tokenWrap) return;
-
-    let tokenState = { token: '', updatedAt: 0, user: null };
-    try {
-      const res = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
-      if (res && res.ok) {
-        tokenState = {
-          token: res.token || '',
-          updatedAt: res.updatedAt || 0,
-          user: res.user || null,
-        };
-      }
-    } catch (_) {}
-
-    if (version === tokenEditor?.revision && !tokenEditor?.dirty) showToken(tokenState);
+  function renderToken() {
+    return tokenEditor.render();
   }
 
   function showToken(tokenState) {
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     lastSavedToken = tokenState.token || '';
-    if (document.activeElement !== tokenEl) {
+    $('teacherRefreshBtn').disabled = !lastSavedToken || teacherLoading;
+    if (tokenEl.textContent !== lastSavedToken) {
       setEditableText(tokenEl, lastSavedToken);
     }
     syncEditableState(tokenEl, tokenWrap, lastSavedToken);
@@ -9537,7 +10548,7 @@ IDT_COMPONENT_SETUP
       const updatedAt = tokenState.updatedAt
         ? new Date(tokenState.updatedAt).toLocaleString()
         : '未知';
-      if (updatedEl) updatedEl.textContent = `获取时间: ${updatedAt}`;
+      if (updatedEl) updatedEl.textContent = `更新于 ${updatedAt}`;
       if (copyBtn) copyBtn.disabled = false;
     } else {
       if (updatedEl) updatedEl.textContent = '';
@@ -9553,7 +10564,7 @@ IDT_COMPONENT_SETUP
           u.tenantName || '',
           Array.isArray(u.roleNames) && u.roleNames.length ? u.roleNames.join('/') : '',
         ].filter(Boolean);
-        metaEl.textContent = parts.join(' · ');
+        metaEl.textContent = '当前用户 · ' + parts.join(' · ');
         metaEl.classList.remove('hidden');
       } else {
         metaEl.textContent = '';
@@ -9563,117 +10574,89 @@ IDT_COMPONENT_SETUP
   }
 
 
-  async function handleLoginOnly() {
-    if (loading) return;
+  async function login(action, form = validateForm(), request, feedback) {
+    if (loading || !form) return;
+    const setStatus = feedback || ns.ui.feedback('otherLogin');
+    if (!request) historyActions.cancel();
+    tokenEditor.cancelCopy();
+    const type = { login: 'OTHER_LOGIN', enter: 'OTHER_ENTER', zhique: 'OTHER_ZHIQUE_ENTER' }[action];
+    const edit = credentials.revision;
+    const tokenVersion = tokenEditor.revision;
+    const unchanged = () => edit === credentials.revision && tokenVersion === tokenEditor.revision;
+    const current = () => unchanged() && (!request || request.current());
+    invalidateTeachers();
     const listRevision = teacherRevision;
-    const form = validateForm();
-    if (!form) return;
-
-    setButtonsLoading(true, 'login');
-    setStatus('正在获取 token...', '');
+    const historyBefore = historyRevision;
+    setButtonsLoading(true, action);
+    setStatus(action === 'zhique' ? '正在登录并跳转知雀...' : '正在获取 Token...', '');
     try {
-      const res = await messages.sendToBackground({
-        type: 'OTHER_LOGIN',
-        payload: form,
-      });
-      if (!res || !res.ok) throw new Error(res?.error || '登录失败');
-      if (res.siteUrl && $('siteUrl')) $('siteUrl').value = res.siteUrl;
+      if (!await credentials.save({ current, notify: setStatus }) || !current()) return;
+      if (request) request.submitted = true;
+      const res = await messages.sendToBackground({ type, payload: { ...form, editedAt: ns.ui.editTime() } });
+      if (!current()) return;
+      if (!res?.ok) throw new Error(res?.error || '登录失败');
+      if (res.siteUrl && credentials.origin(res.siteUrl) !== credentials.origin()) throw new Error('登录站点已变更');
+      if (res.siteUrl) $('siteUrl').value = res.siteUrl;
+      credentials.accept();
       await renderToken();
+      if (!current()) return;
       if (res.needResetPassword) {
         setStatus('登录成功，但该账号需要修改密码', 'err');
         return;
       }
       const name = res.user?.username || res.user?.account || '';
-      setStatus(name ? `登录成功：${name}` : '登录成功，token 已保存', 'ok');
-      if (teacherRevision === listRevision) await loadTeachers(true);
+      const label = { login: '登录成功', enter: '已登入', zhique: '已跳转知雀' }[action];
+      setStatus(name ? label + '：' + name : label, 'ok');
+      if (action !== 'login' && historyBefore === historyRevision) await renderHistory();
+      if (unchanged() && teacherRevision === listRevision) await loadTeachers(true, setStatus);
     } catch (err) {
-      setStatus(`登录失败: ${err.message}`, 'err');
+      if (!current()) return;
+      await renderToken();
+      if (current()) setStatus(err.message || '登录失败', 'err');
     } finally {
       setButtonsLoading(false);
     }
   }
 
-  async function handleEnter(formOverride) {
-    if (loading) return;
-    const listRevision = teacherRevision;
-    const form = formOverride || validateForm();
-    if (!form) return;
-
-    setButtonsLoading(true, 'enter');
-    setStatus('正在获取 token 并进入系统...', '');
-    try {
-      const res = await messages.sendToBackground({
-        type: 'OTHER_ENTER',
-        payload: form,
-      });
-      // 即使失败也可能已拿到 token（例如需改密），刷新展示
-      await renderToken();
-      if (!res || !res.ok) throw new Error(res?.error || '一键登入失败');
-      if (res.siteUrl) fillForm({ siteUrl: res.siteUrl, account: form.account, password: form.password });
-      const name = res.user?.username || res.user?.account || '';
-      setStatus(name ? `已登入：${name}` : '已获取 token 并打开系统', 'ok');
-      await renderHistory();
-      if (teacherRevision === listRevision) await loadTeachers(true);
-    } catch (err) {
-      await renderToken();
-      setStatus(err.message || '一键登入失败', 'err');
-    } finally {
-      setButtonsLoading(false);
-    }
-  }
-
-  // 对齐教师端「AI数字课」：登录 → zhique/redirectUrl → OAuth SSO → a.zhique.cn/home
-  async function handleZhiqueEnter(formOverride) {
-    if (loading) return;
-    const listRevision = teacherRevision;
-    const form = formOverride || validateForm();
-    if (!form) return;
-
-    setButtonsLoading(true, 'zhique');
-    setStatus('正在登录并跳转知雀...', '');
-    try {
-      const res = await messages.sendToBackground({
-        type: 'OTHER_ZHIQUE_ENTER',
-        payload: form,
-      });
-      await renderToken();
-      if (!res || !res.ok) throw new Error(res?.error || '知雀跳转失败');
-      if (res.siteUrl) fillForm({ siteUrl: res.siteUrl, account: form.account, password: form.password });
-      const name = res.user?.username || res.user?.account || '';
-      setStatus(name ? `已跳转知雀：${name}` : '已打开知雀 SSO 链接', 'ok');
-      await renderHistory();
-      if (teacherRevision === listRevision) await loadTeachers(true);
-    } catch (err) {
-      await renderToken();
-      setStatus(err.message || '知雀跳转失败', 'err');
-    } finally {
-      setButtonsLoading(false);
-    }
-  }
-
-  async function renderHistory() {
+  let historyActions;
+  let historyRevision = 0;
+  async function renderHistory({ toggle } = {}) {
+    const revision = ++historyRevision;
     const wrap = $('history');
     if (!wrap) return;
 
-    let records = [];
-    try {
-      const res = await messages.sendToBackground({ type: 'OTHER_GET_HISTORY' });
-      if (res && res.ok && Array.isArray(res.records)) records = res.records;
-    } catch (_) {}
-
-    wrap.innerHTML = '';
+    if (wrap.querySelector('.history-retry')) {
+      wrap.innerHTML = '<div class="recent-empty" role="status">正在读取历史记录…</div>';
+    }
+    const records = await ns.ui.readHistory('OTHER_GET_HISTORY');
+    if (revision !== historyRevision) return;
+    const focus = toggle?.ownsFocus();
+    if (!records) {
+      $('historyCount').textContent = '最近登录';
+      ns.ui.showHistoryError(wrap, renderHistory);
+      if (focus) wrap.querySelector('.history-retry').focus();
+      return;
+    }
+    $('historyCount').textContent = `最近登录（${records.length} 条）`;
     if (!records.length) {
+      if (focus) document.getElementById('workspaceHistoryBtn').focus();
       wrap.innerHTML = '<div class="recent-empty">暂无历史记录</div>';
       return;
     }
 
-    const displayLimit = historyExpanded ? 20 : 5;
-    const displayRecords = records.slice(0, displayLimit);
-    const hasMore = records.length > displayLimit;
+    ns.ui.renderHistoryRows(wrap, records, {
+      limit: 5, expanded: historyExpanded, toggle, revision, createRow,
+      rowKey: r => JSON.stringify([r.at, r.siteUrl, r.account, r.username, r.tenantName, r.lastAction]),
+      onToggle(next) {
+        historyExpanded = !historyExpanded;
+        return renderHistory({ toggle: next });
+      },
+    });
 
-    for (const r of displayRecords) {
+    function createRow(r) {
       const row = document.createElement('div');
       row.className = 'recent-item fade-in';
+      row.dataset.at = r.at || 0;
       const time = r.at ? new Date(r.at).toLocaleString() : '';
       const titleName = r.username || r.account || '(未知账号)';
       const tenant = r.tenantName || '';
@@ -9690,37 +10673,20 @@ IDT_COMPONENT_SETUP
         `<div class="recent-item-time">${escapeHtml(r.account || '')}${time ? ` · ${escapeHtml(time)}` : ''}</div>` +
         `</div>` +
         `<div class="recent-item-actions">` +
-        `<button class="recent-action-btn" data-action="enter" ${dataAttrs} title="一键登入">${icons.enter}</button>` +
+        `<button class="recent-action-btn" data-action="enter" ${dataAttrs} title="一键登入">登入</button>` +
         `<button class="recent-action-btn" data-action="zhique" ${dataAttrs} title="知雀">${icons.zhique}</button>` +
         `<button class="recent-action-btn danger" data-action="delete" ${dataAttrs} title="删除记录">${icons.delete}</button>` +
         `</div>`;
-      wrap.appendChild(row);
-    }
-
-    if (hasMore || historyExpanded) {
-      const expandBtn = document.createElement('button');
-      expandBtn.className = 'load-more';
-      expandBtn.textContent = historyExpanded
-        ? '收起'
-        : `显示更多 (${records.length - displayLimit} 条)`;
-      expandBtn.addEventListener('click', () => {
-        historyExpanded = !historyExpanded;
-        renderHistory();
-      });
-      wrap.appendChild(expandBtn);
+      return row;
     }
   }
 
   async function findHistoryRecord(siteUrl, account) {
-    try {
-      const res = await messages.sendToBackground({ type: 'OTHER_GET_HISTORY' });
-      const records = res && res.ok && Array.isArray(res.records) ? res.records : [];
-      return records.find((r) =>
-        (r.siteUrl || '') === siteUrl && (r.account || '') === account
-      ) || null;
-    } catch (_) {
-      return null;
-    }
+    const records = await ns.ui.readHistory('OTHER_GET_HISTORY');
+    if (!records) return undefined;
+    return records.find((r) =>
+      (r.siteUrl || '') === siteUrl && (r.account || '') === account
+    ) || null;
   }
 
   async function onHistoryClick(e) {
@@ -9732,58 +10698,54 @@ IDT_COMPONENT_SETUP
     const account = btn.dataset.account || '';
     if (!action) return;
 
+    if (loading) return;
+    const key = JSON.stringify([siteUrl, account]);
     if (action === 'delete') {
-      if (loading) return;
-      try {
-        await messages.sendToBackground({
-          type: 'OTHER_DELETE_HISTORY',
-          payload: { siteUrl, account },
-        });
-        setStatus('已删除历史记录', 'ok');
-        await renderHistory();
-      } catch (err) {
-        setStatus(`删除失败: ${err.message}`, 'err');
-      }
-      return;
+      return historyActions.remove(btn, key, {
+        type: 'OTHER_DELETE_HISTORY', payload: { siteUrl, account },
+      });
     }
 
     if (!account) {
-      setStatus('历史记录缺少账号', 'err');
+      ns.ui.toast('历史记录缺少账号', 'err');
       return;
     }
-    if (loading) return;
+    const request = historyActions.begin(btn, key);
+    if (!request) return;
+    const setStatus = ns.ui.feedback('otherLogin');
 
-    const view = ns.workspaceUi?.viewVersion;
-    const record = await findHistoryRecord(siteUrl, account);
-    if (loading || view !== ns.workspaceUi?.viewVersion) return;
-    if (!record?.password) {
-      setStatus('历史记录缺少密码，请重新填写后登录', 'err');
-      if (record) fillForm({ siteUrl: record.siteUrl, account: record.account, password: '' });
-      return;
-    }
-
-    const form = {
-      siteUrl: record.siteUrl || siteUrl,
-      account: record.account || account,
-      password: record.password,
-    };
-    fillForm(form);
-
-    const row = btn.closest('.recent-item');
-    const groupBtns = row ? row.querySelectorAll('.recent-action-btn') : [btn];
     const originalHtml = btn.innerHTML;
-    groupBtns.forEach((b) => { b.disabled = true; });
+    btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span>';
-
-    try {
-      if (action === 'enter') {
-        await handleEnter(form);
-      } else if (action === 'zhique') {
-        await handleZhiqueEnter(form);
-      }
-    } finally {
-      groupBtns.forEach((b) => { b.disabled = false; });
+    request.restore = () => {
+      btn.disabled = false;
       btn.innerHTML = originalHtml;
+    };
+    try {
+      const edit = ns.otherLoginUi.editVersion;
+      const record = await findHistoryRecord(siteUrl, account);
+      if (loading || edit !== ns.otherLoginUi.editVersion || !request.current()) return;
+      if (record === undefined) return setStatus('历史记录读取失败，请重试', 'err');
+      if (!record || Number(btn.closest('.recent-item').dataset.at) !== (record.at || 0)) {
+        setStatus(record ? '历史记录已变更，请重新选择' : '历史记录已删除，请重新选择', 'err');
+        return renderHistory();
+      }
+      if (!record.password) {
+        setStatus('历史记录缺少密码，请重新填写后登录', 'err');
+        credentials.replace({ siteUrl: record.siteUrl, account: record.account, password: '' });
+        await credentials.save({ current: request.current, notify: setStatus });
+        return;
+      }
+
+      const form = {
+        siteUrl: record.siteUrl || siteUrl,
+        account: record.account || account,
+        password: record.password,
+      };
+      credentials.replace(form);
+      if (action === 'enter' || action === 'zhique') await login(action, form, request, setStatus);
+    } finally {
+      request.finish();
     }
   }
 
@@ -9800,6 +10762,7 @@ IDT_COMPONENT_SETUP
   }
 
   function renderTeacherList(emptyText = '暂无教师数据') {
+    pendingTeacher = null;
     const list = $('teacherList');
     const empty = $('teacherEmpty');
     const loadMore = $('teacherLoadMore');
@@ -9821,7 +10784,7 @@ IDT_COMPONENT_SETUP
     for (const t of records) {
       const row = document.createElement('div');
       row.className = 'list-item fade-in';
-      const phone = t.phone || t.account || '';
+      const phone = String(t.phone || t.account || '').trim();
       const dataAttrs =
         `data-phone="${escapeHtml(phone)}" ` +
         `data-name="${escapeHtml(t.name || '')}"`;
@@ -9831,8 +10794,8 @@ IDT_COMPONENT_SETUP
         `<div class="list-item-meta">${escapeHtml(phone || '无手机号')}</div>` +
         `</div>` +
         `<div class="list-item-actions">` +
-        `<button class="action-btn primary" data-action="enter" ${dataAttrs} title="一键登入" ${phone ? '' : 'disabled'}>${icons.enter}</button>` +
-        `<button class="action-btn" data-action="zhique" ${dataAttrs} title="知雀" ${phone ? '' : 'disabled'}>${icons.zhique}</button>` +
+        `<button class="action-btn primary" data-action="enter" ${dataAttrs} title="一键登入" aria-label="一键登入 ${escapeHtml(t.name || phone)}" ${phone ? '' : 'disabled'}>直达</button>` +
+        `<button class="action-btn" data-action="zhique" ${dataAttrs} title="知雀单点登录" ${phone ? '' : 'disabled'}>${icons.zhique}</button>` +
         `</div>`;
       list.appendChild(row);
     }
@@ -9843,8 +10806,10 @@ IDT_COMPONENT_SETUP
     loadMore.textContent = teacherLoading ? '加载中...' : '加载更多';
   }
 
-  async function loadTeachers(reset = false) {
-    if (teacherLoading) return;
+  async function loadTeachers(reset = false, feedback) {
+    if (teacherLoading || tokenEditor?.dirty || !credentials.matches() || !lastSavedToken) return;
+    if (!reset && teacherState.records.length >= teacherState.total) return;
+    const setStatus = feedback || ns.ui.feedback('otherLogin');
     const revision = teacherRevision;
 
     const list = $('teacherList');
@@ -9864,7 +10829,7 @@ IDT_COMPONENT_SETUP
       const tokenRes = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
       if (revision !== teacherRevision) return;
       const token = tokenRes?.token || '';
-      if (!token) {
+      if (!tokenRes?.ok || !credentials.matches(tokenRes) || token !== lastSavedToken) {
         resetTeacherState('登录后可加载教师列表');
         return;
       }
@@ -9885,11 +10850,11 @@ IDT_COMPONENT_SETUP
       }
 
       const nextPage = reset ? 1 : (teacherState.current || 0) + 1;
-      const siteUrl = ($('siteUrl')?.value || '').trim() || teacherState.siteUrl;
+      const siteUrl = credentials.origin();
       const res = await messages.sendToBackground({
         type: 'OTHER_LIST_TEACHERS',
         payload: {
-          siteUrl,
+          siteUrl, account: readForm().account, token,
           current: nextPage,
           size: teacherState.size || TEACHER_PAGE_SIZE,
         },
@@ -9897,13 +10862,14 @@ IDT_COMPONENT_SETUP
       if (revision !== teacherRevision) return;
       if (!res || !res.ok) throw new Error(res?.error || '获取教师列表失败');
 
+      if (res.siteUrl && credentials.origin(res.siteUrl) !== siteUrl) throw new Error('教师名单站点已变更');
       const pageRecords = Array.isArray(res.records) ? res.records : [];
       teacherState = {
         records: reset ? pageRecords : teacherState.records.concat(pageRecords),
         total: Number(res.total) || 0,
         current: Number(res.current) || nextPage,
         size: Number(res.size) || TEACHER_PAGE_SIZE,
-        siteUrl: res.siteUrl || siteUrl,
+        siteUrl, token,
         defaultPassword: res.defaultPassword || DEFAULT_TEACHER_PASSWORD,
       };
       renderTeacherList(reset ? '暂无教师数据' : '暂无更多教师');
@@ -9933,35 +10899,55 @@ IDT_COMPONENT_SETUP
     const action = btn.dataset.action;
     const phone = (btn.dataset.phone || '').trim();
     if (!action || !phone) {
-      setStatus('该教师缺少手机号，无法登录', 'err');
+      ns.ui.toast('该教师缺少手机号，无法登录', 'err');
       return;
     }
     if (loading) return;
 
-    const siteUrl = ($('siteUrl')?.value || '').trim() || teacherState.siteUrl;
-    const form = {
-      siteUrl,
-      account: phone,
-      password: teacherState.defaultPassword || DEFAULT_TEACHER_PASSWORD,
+    const { siteUrl, token } = teacherState;
+    if (!siteUrl || siteUrl !== credentials.origin() || !credentials.matches() || tokenEditor.dirty ||
+        !$('teacherList').contains(btn) || btn.disabled) return;
+    if (action !== 'enter' && action !== 'zhique') return;
+    if (pendingTeacher?.btn === btn && pendingTeacher.current()) return;
+
+    // 核对时仍可改选。切走再返回、同批次改选和名单重绘都要使旧回执失效。
+    const revision = teacherRevision;
+    const edit = ns.otherLoginUi.editVersion;
+    const view = ns.workspaceUi?.viewVersion;
+    const subview = ns.workspaceUi?.otherViewVersion;
+    const sameView = () => view === ns.workspaceUi?.viewVersion && subview === ns.workspaceUi?.otherViewVersion;
+    const choice = {
+      btn,
+      current: () => pendingTeacher === choice && sameView() && revision === teacherRevision &&
+        edit === ns.otherLoginUi.editVersion && !loading && !tokenEditor.dirty && token === lastSavedToken &&
+        credentials.matches() && $('teacherList').contains(btn) && !btn.disabled,
     };
-    fillForm(form);
-
-    const row = btn.closest('.list-item');
-    const groupBtns = row ? row.querySelectorAll('.action-btn') : [btn];
-    const originalHtml = btn.innerHTML;
-    groupBtns.forEach((b) => { b.disabled = true; });
-    btn.innerHTML = '<span class="spinner"></span>';
-
+    pendingTeacher = choice;
+    historyActions.cancel();
+    const notify = ns.ui.feedback('otherLogin');
     try {
-      if (action === 'enter') {
-        await handleEnter(form);
-      } else if (action === 'zhique') {
-        await handleZhiqueEnter(form);
+      const latest = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
+      if (!choice.current()) return;
+      if (!latest?.ok) {
+        notify(latest?.error || '登录信息核对失败，请重试', 'err');
+        return;
       }
+      if (token !== latest.token || !credentials.matches(latest)) {
+        invalidateTeachers('登录信息已变更，请重新登录');
+        return;
+      }
+    } catch (error) {
+      if (choice.current()) notify(error.message || '登录信息核对失败，请重试', 'err');
+      return;
     } finally {
-      groupBtns.forEach((b) => { b.disabled = false; });
-      btn.innerHTML = originalHtml;
+      if (pendingTeacher === choice) pendingTeacher = null;
     }
+
+    // 替换凭据会主动清空原名单。保存完成前仍核对来源页，登录已发出后沿用原有数据更新。
+    const form = { siteUrl, account: phone, password: teacherState.defaultPassword || DEFAULT_TEACHER_PASSWORD };
+    const request = { current: () => request.submitted || sameView() };
+    credentials.replace(form);
+    await login(action, form, request, notify);
   }
 
   function bindEvents() {
@@ -9972,75 +10958,87 @@ IDT_COMPONENT_SETUP
         const showing = passwordEl.type === 'text';
         passwordEl.type = showing ? 'password' : 'text';
         pwdToggle.textContent = showing ? '显示' : '隐藏';
+        pwdToggle.setAttribute('aria-pressed', String(!showing));
       });
     }
 
-    $('loginBtn')?.addEventListener('click', () => handleLoginOnly());
-    $('enterBtn')?.addEventListener('click', () => handleEnter());
-    $('zhiqueBtn')?.addEventListener('click', () => handleZhiqueEnter());
+    $('loginBtn')?.addEventListener('click', () => login('login'));
+    $('enterBtn')?.addEventListener('click', () => login('enter'));
+    $('zhiqueBtn')?.addEventListener('click', () => login('zhique'));
+    historyActions = ns.ui.createHistoryActions($('history'), () => historyRevision, 'otherLoginHistory', renderHistory);
     $('history')?.addEventListener('click', onHistoryClick);
     $('teacherList')?.addEventListener('click', onTeacherClick);
     $('teacherLoadMore')?.addEventListener('click', () => loadTeachers(false));
     $('teacherRefreshBtn')?.addEventListener('click', () => loadTeachers(true));
 
-    $('copyTokenBtn')?.addEventListener('click', async () => {
-      try {
-        const res = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
-        const token = res?.token || '';
-        if (!token) {
-          setStatus('暂无 Token', 'err');
-          return;
-        }
-        await navigator.clipboard.writeText(token);
-        setStatus('Token 已复制', 'ok');
-      } catch (err) {
-        setStatus(`复制失败: ${err.message}`, 'err');
-      }
-    });
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     if (tokenEl && tokenWrap) {
       tokenEl.addEventListener('input', () => {
+        invalidateTeachers();
         syncEditableState(tokenEl, tokenWrap, getEditableText(tokenEl).trim());
       });
       tokenEditor = ns.ui.bindTokenEditor({
-        input: tokenEl, saved: () => lastSavedToken, apply: showToken,
+        clearButton: $('otherClearTokenToolBtn'), show: showToken,
+        copyButton: $('copyTokenBtn'), getType: 'OTHER_GET_TOKEN', storageKey: 'otherLoginToken',
+        credentials, input: tokenEl, saved: () => lastSavedToken,
+        apply(result) {
+          showToken(result);
+          if (!loading) {
+            invalidateTeachers();
+            // 保存后自动刷新属于预加载，继续保留等待本次保存的复制提示。
+            if (lastSavedToken && $('panel-other').classList.contains('active')) {
+              activate(null, ns.ui.feedback('otherLogin', { passive: true }));
+            }
+          }
+        },
         saveType: 'OTHER_SAVE_TOKEN', clearType: 'OTHER_CLEAR_TOKEN',
       });
-      $('otherClearTokenToolBtn')?.addEventListener('click', async () => {
-        setEditableText(tokenEl, '');
-        tokenEl.dispatchEvent(new Event('input'));
-        if (await tokenEditor.save() === true) resetTeacherState();
-      });
     }
+  }
+
+  function invalidateTeachers(message) {
+    teacherRevision++;
+    if ($('teacherList').querySelector('[aria-expanded="true"]')) ns.ui.closeActionMenu(false);
+    teacherLoading = false;
+    activationPromise = null;
+    $('teacherRefreshBtn').disabled = !lastSavedToken || !credentials.matches();
+    resetTeacherState(message);
   }
 
   async function init() {
     if (initialized) return;
     initialized = true;
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'local' || !changes.pluginListRevision) return;
-      teacherRevision++;
-      teacherLoading = false;
-      activationPromise = null;
-      $('teacherRefreshBtn').disabled = false;
-      resetTeacherState('缓存已清除，点击刷新重新加载');
+      if (area !== 'local') return;
+      if (changes.otherLoginCredentials) pendingTeacher = null;
+      if (changes.pluginListRevision) invalidateTeachers('缓存已清除，点击刷新重新加载');
+    });
+    credentials = ns.ui.bindCredentialEditor({
+      $, readForm, fillForm, getType: 'OTHER_GET_CREDENTIALS', saveType: 'OTHER_SAVE_CREDENTIALS',
+      busy: () => loading,
+      invalidate(siteChanged) {
+        tokenEditor?.reset();
+        showToken({});
+        invalidateTeachers();
+      },
     });
     bindEvents();
+    ns.workspaceUi?.registerBeforeLeave('other-history', historyActions.cancel);
     ns.workspaceUi?.registerBeforeLeave('other-token', () => tokenEditor?.leave());
-    await Promise.all([renderCredentials(), renderToken(), renderHistory()]);
+    await Promise.all([renderCredentials().then(renderToken), renderHistory()]);
   }
 
-  function activate() {
-    if (!activationPromise) activationPromise = loadTeachers(true);
+  function activate(workspace, feedback) {
+    if (!activationPromise) activationPromise = loadTeachers(true, feedback);
     return activationPromise;
   }
 
   ns.otherLoginUi = {
     init,
     activate,
-    flushPersistedState: () => tokenEditor?.flush(),
-    get editVersion() { return tokenEditor?.revision || 0; },
+    flushPersistedState: () => credentials?.flush(tokenEditor),
+    get editVersion() { return (credentials?.revision || 0) + (tokenEditor?.revision || 0); },
     renderToken,
     renderCredentials,
     renderHistory,
@@ -10075,11 +11073,11 @@ IDT_COMPONENT_SETUP
     historyTenantFilter: 'appHistoryTenantFilter',
     historyClassFilter: 'appHistoryClassFilter',
     historyPager: 'appHistoryPager',
+    historyCount: 'appHistoryCount',
     history: 'appHistoryList',
   };
 
   const icons = {
-    login: '<svg class="icon-svg" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>',
     delete: '<svg class="icon-svg" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
   };
 
@@ -10112,19 +11110,7 @@ IDT_COMPONENT_SETUP
       .replace(/'/g, '&#39;');
   }
 
-  function debounce(fn, ms) {
-    let t = 0;
-    return (...args) => {
-      clearTimeout(t);
-      t = setTimeout(() => fn(...args), ms);
-    };
-  }
-
   const HISTORY_PAGE_SIZE = 5;
-
-  function setStatus(text, kind) {
-    ns.ui.toast(text, kind);
-  }
 
   function formatLoginError(error) {
     const message = String(error?.message || '').trim();
@@ -10133,7 +11119,7 @@ IDT_COMPONENT_SETUP
   }
 
   function getEditableText(el) {
-    return (el.textContent || '').replace(/ /g, ' ');
+    return (el.textContent || '').replace(/\u00a0/g, ' ');
   }
 
   function setEditableText(el, text) {
@@ -10162,16 +11148,16 @@ IDT_COMPONENT_SETUP
 
   function validateForm() {
     const form = readForm();
-    if (!form.siteUrl) {
-      setStatus('请输入站点地址', 'err');
+    if (!credentials.origin()) {
+      ns.ui.toast('请输入站点地址', 'err');
       return null;
     }
     if (!form.account || !form.password) {
-      setStatus('请输入账号和密码', 'err');
+      ns.ui.toast('请输入账号和密码', 'err');
       return null;
     }
     if (!state.selectedSchool) {
-      setStatus('请选择学校', 'err');
+      ns.ui.toast('请选择学校', 'err');
       return null;
     }
     return form;
@@ -10179,6 +11165,7 @@ IDT_COMPONENT_SETUP
 
   function setButtonsLoading(active, updateButton = true) {
     state.loading = active;
+    $('schoolSearch').disabled = active;
     if (!updateButton) return;
     const loginBtn = $('loginBtn');
     const labels = { login: '一键登录' };
@@ -10190,52 +11177,21 @@ IDT_COMPONENT_SETUP
   }
 
   // ── 凭据 ──
-  async function renderCredentials() {
-    try {
-      const res = await messages.sendToBackground({ type: 'APP_GET_CREDENTIALS' });
-      if (!res || !res.ok) return;
-      if ($('siteUrl')) $('siteUrl').value = res.siteUrl || '';
-      if ($('account')) $('account').value = res.account || '';
-      if ($('password')) $('password').value = res.password || '';
-    } catch (_) {}
+  let credentials;
+  function renderCredentials() {
+    return credentials.render();
   }
 
-  // ── Token ──
   let tokenEditor;
-  async function renderToken() {
-    const version = tokenEditor?.revision;
-    const tokenEl = $('tokenValue');
-    const tokenWrap = $('tokenWrap');
-    if (!tokenEl || !tokenWrap) return;
-
-    let tokenState = {
-      token: '',
-      updatedAt: 0,
-      user: null,
-      gradeName: '',
-      className: '',
-    };
-    try {
-      const res = await messages.sendToBackground({ type: 'APP_GET_TOKEN' });
-      if (res && res.ok) {
-        tokenState = {
-          token: res.token || '',
-          updatedAt: res.updatedAt || 0,
-          user: res.user || null,
-          gradeName: res.gradeName || '',
-          className: res.className || '',
-        };
-      }
-    } catch (_) {}
-
-    if (version === tokenEditor?.revision && !tokenEditor?.dirty) showToken(tokenState);
+  function renderToken() {
+    return tokenEditor.render();
   }
 
   function showToken(tokenState) {
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     lastSavedToken = tokenState.token || '';
-    if (document.activeElement !== tokenEl) {
+    if (tokenEl.textContent !== lastSavedToken) {
       setEditableText(tokenEl, lastSavedToken);
     }
     syncEditableState(tokenEl, tokenWrap, lastSavedToken);
@@ -10246,7 +11202,7 @@ IDT_COMPONENT_SETUP
       const updatedAt = tokenState.updatedAt
         ? new Date(tokenState.updatedAt).toLocaleString()
         : '未知';
-      if (updatedEl) updatedEl.textContent = `获取时间: ${updatedAt}`;
+      if (updatedEl) updatedEl.textContent = `更新于 ${updatedAt}`;
       if (copyBtn) copyBtn.disabled = false;
     } else {
       if (updatedEl) updatedEl.textContent = '';
@@ -10264,7 +11220,7 @@ IDT_COMPONENT_SETUP
         Array.isArray(u.roleNames) && u.roleNames.length ? u.roleNames.join('/') : '',
       ].filter(Boolean);
       if (parts.length) {
-        metaEl.textContent = parts.join(' · ');
+        metaEl.textContent = '当前学生 · ' + parts.join(' · ');
         metaEl.classList.remove('hidden');
       } else {
         metaEl.textContent = '';
@@ -10286,77 +11242,101 @@ IDT_COMPONENT_SETUP
     });
   }
 
+  let activeSchool = -1;
+  let loadingSchools = false;
+
   function renderSchoolList(records) {
     const list = $('schoolList');
     const empty = $('schoolEmpty');
-    if (!list || !empty) return;
-    list.innerHTML = '';
-    if (!records || !records.length) {
-      list.classList.add('hidden');
-      empty.classList.remove('hidden');
-      return;
-    }
-    empty.classList.add('hidden');
-    list.classList.remove('hidden');
-    for (const s of records) {
+    activeSchool = -1;
+    $('schoolSearch').removeAttribute('aria-activedescendant');
+    list.replaceChildren();
+    list.classList.toggle('hidden', !records.length);
+    empty.classList.toggle('hidden', Boolean(records.length));
+    empty.textContent = loadingSchools ? '正在加载学校…' : '未找到学校';
+    const options = document.createDocumentFragment();
+    for (const [index, school] of records.entries()) {
       const row = document.createElement('div');
-      row.className = 'list-item' + (state.selectedSchool?.tenantId === s.tenantId ? ' active' : '');
+      const selected = state.selectedSchool?.tenantId === school.tenantId;
+      row.id = 'appSchoolOption-' + index;
+      row.className = 'list-item' + (selected ? ' active' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(selected));
       row.innerHTML =
-        `<div class="list-item-content">` +
-        `<div class="list-item-title">${escapeHtml(s.tenantName || '(未命名)')}</div>` +
-        `<div class="list-item-meta">${escapeHtml(s.tenantId)}</div>` +
-        `</div>`;
-      row.addEventListener('mousedown', (e) => e.preventDefault()); // 防止失焦收起
-      row.addEventListener('click', () => selectSchool(s));
-      list.appendChild(row);
+        `<span class="list-item-title">${escapeHtml(school.tenantName || '(未命名)')}</span>` +
+        `<span class="list-item-meta">${escapeHtml(school.tenantId)}</span>`;
+      row.addEventListener('click', () => selectSchool(school));
+      options.appendChild(row);
     }
+    list.appendChild(options);
   }
 
+  let selectionRevision = 0;
   function selectSchool(school) {
+    if (!state.schools.includes(school)) return;
+    selectionRevision++;
     state.selectedSchool = school;
-    const search = $('schoolSearch');
-    if (search) search.value = school.tenantName || '';
+    $('schoolSearch').value = school.tenantName || '';
     collapseSchoolList();
   }
 
   function expandSchoolList() {
+    const search = $('schoolSearch');
     state.listOpen = true;
-    renderSchoolList(matchSchools($('schoolSearch')?.value || ''));
+    search.setAttribute('aria-expanded', 'true');
+    // 已选学校是回填值，重新展开时仍可看到其他学校。
+    renderSchoolList(matchSchools(search.value === state.selectedSchool?.tenantName ? '' : search.value));
   }
 
   function collapseSchoolList() {
     state.listOpen = false;
-    const list = $('schoolList');
-    const empty = $('schoolEmpty');
-    if (list) {
-      list.innerHTML = '';
-      list.classList.add('hidden');
-    }
-    if (empty) empty.classList.add('hidden');
+    const search = $('schoolSearch');
+    search.setAttribute('aria-expanded', 'false');
+    search.removeAttribute('aria-activedescendant');
+    $('schoolList').replaceChildren();
+    $('schoolList').classList.add('hidden');
+    $('schoolEmpty').classList.add('hidden');
+    search.value = state.selectedSchool?.tenantName || '';
   }
 
-  function onSchoolSearchBlur() {
-    // 延迟收起，留出点击事件触发时间
-    setTimeout(() => {
-      if (state.listOpen) collapseSchoolList();
-      // 若搜索框内容与已选学校不一致，回填已选学校名
-      const search = $('schoolSearch');
-      if (search && state.selectedSchool && search.value.trim() !== state.selectedSchool.tenantName) {
-        search.value = state.selectedSchool.tenantName || '';
-      }
-    }, 150);
+  function onSchoolKeyDown(event) {
+    if (event.isComposing) return;
+    const rows = $('schoolList').children;
+    if (event.key === 'Escape' && state.listOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      collapseSchoolList();
+    } else if (event.key === 'Enter' && rows[activeSchool]) {
+      event.preventDefault();
+      rows[activeSchool].click();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!state.listOpen) expandSchoolList();
+      if (!rows.length) return;
+      rows[activeSchool]?.classList.remove('highlighted');
+      const down = event.key === 'ArrowDown';
+      activeSchool = down ? (activeSchool + 1) % rows.length :
+        (activeSchool <= 0 ? rows.length - 1 : activeSchool - 1);
+      const option = rows[activeSchool];
+      option.classList.add('highlighted');
+      $('schoolSearch').setAttribute('aria-activedescendant', option.id);
+      option.scrollIntoView({ block: 'nearest' });
+    }
   }
 
   let schoolRevision = 0;
-  async function loadSchools() {
+  async function loadSchools(setStatus = ns.ui.feedback('appLogin')) {
     const revision = ++schoolRevision;
-    const siteUrl = ($('siteUrl')?.value || '').trim();
+    const siteUrl = credentials.origin();
     if (!siteUrl) {
+      loadingSchools = false;
       state.schools = [];
       state.selectedSchool = null;
       state.schoolsLoaded = false;
       return;
     }
+    loadingSchools = true;
+    if (state.listOpen) renderSchoolList([]);
     setStatus('加载学校列表...', '');
     try {
       const res = await messages.sendToBackground({
@@ -10365,17 +11345,19 @@ IDT_COMPONENT_SETUP
       });
       if (revision !== schoolRevision) return;
       if (!res || !res.ok) throw new Error(res?.error || '获取学校列表失败');
+      if (res.siteUrl && credentials.origin(res.siteUrl) !== siteUrl) throw new Error('学校列表站点已变更');
       state.schools = Array.isArray(res.schools) ? res.schools : [];
       state.schoolsLoaded = true;
-      // 默认选中「未来智慧学校AI平台」，无则选首条
+      // 从历史登录回填的学校优先，其次使用站点默认学校。
       const defaultName = res.defaultSchoolName;
       const target =
+        state.schools.find(s => s.tenantId === state.selectedSchool?.tenantId) ||
         state.schools.find((s) => s.tenantName === defaultName) ||
         state.schools[0] ||
         null;
       state.selectedSchool = target;
       const search = $('schoolSearch');
-      if (search && target) search.value = target.tenantName || '';
+      if (!state.listOpen || !search.value) search.value = target?.tenantName || '';
       setStatus('', '');
     } catch (err) {
       if (revision !== schoolRevision) return;
@@ -10383,6 +11365,11 @@ IDT_COMPONENT_SETUP
       state.selectedSchool = null;
       state.schoolsLoaded = false;
       setStatus(err.message, 'err');
+    } finally {
+      if (revision === schoolRevision) {
+        loadingSchools = false;
+        if (state.listOpen) expandSchoolList();
+      }
     }
   }
 
@@ -10391,6 +11378,13 @@ IDT_COMPONENT_SETUP
     if (state.loading) return;
     const form = formOverride || validateForm();
     if (!form) return;
+    if (!options.current) historyActions.cancel();
+    tokenEditor.cancelCopy();
+    const setStatus = options.feedback || ns.ui.feedback('appLogin');
+    const edit = ns.appLoginUi.editVersion;
+    const selected = selectionRevision;
+    const current = () => edit === ns.appLoginUi.editVersion && selected === selectionRevision &&
+      (!options.current || options.current());
     const updateMainButton = options.updateMainButton !== false;
     const refreshHistory = options.refreshHistory !== false;
     const shouldRecordHistory = options.recordHistory !== false;
@@ -10398,9 +11392,11 @@ IDT_COMPONENT_SETUP
     setStatus('', '');
     setButtonsLoading(true, updateMainButton);
     try {
+      if (!await credentials.save({ current, notify: setStatus }) || !current()) return;
       const res = await messages.sendToBackground({
         type: 'APP_LOGIN',
         payload: {
+          editedAt: ns.ui.editTime(),
           siteUrl: form.siteUrl,
           account: form.account,
           password: form.password,
@@ -10409,15 +11405,19 @@ IDT_COMPONENT_SETUP
           recordHistory: shouldRecordHistory,
         },
       });
+      if (!current()) return;
       if (!res || !res.ok) throw new Error(res?.error || '登录失败');
+      credentials.accept();
       await renderToken();
+      if (!current()) return;
       if (refreshHistory) {
         if (shouldRecordHistory) state.historyPage = 1;
         await renderHistory();
       }
     } catch (err) {
+      if (!current()) return;
       await renderToken();
-      setStatus(formatLoginError(err), 'err');
+      if (current()) setStatus(formatLoginError(err), 'err');
     } finally {
       setButtonsLoading(false, updateMainButton);
     }
@@ -10482,40 +11482,38 @@ IDT_COMPONENT_SETUP
   function renderHistoryPager(page) {
     const pager = $('historyPager');
     if (!pager) return;
-    pager.innerHTML = '';
-    if (!page || page.totalPages <= 1) {
-      pager.classList.add('hidden');
-      return;
-    }
-    pager.classList.remove('hidden');
-    const addButton = (label, targetPage, disabled, active, ariaLabel) => {
+    $('historyCount').textContent = `APP 登录历史（${page?.total || 0} 条）`;
+    pager.replaceChildren();
+    pager.classList.toggle('hidden', !page?.totalPages);
+    if (!page?.totalPages) return;
+    const { current, totalPages } = page;
+    const go = target => {
+      state.historyPage = target;
+      renderHistory();
+    };
+    const addButton = (label, target) => {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'pager-btn' + (active ? ' active' : '');
+      button.className = 'pager-btn';
       button.textContent = label;
-      button.disabled = disabled;
-      button.setAttribute('aria-label', ariaLabel);
-      if (active) button.setAttribute('aria-current', 'page');
-      if (!disabled && !active) {
-        button.addEventListener('click', () => {
-          state.historyPage = targetPage;
-          renderHistory();
-        });
-      }
+      button.disabled = target < 1 || target > totalPages;
+      button.addEventListener('click', () => go(target));
       pager.appendChild(button);
     };
-
-    addButton('‹', page.current - 1, page.current <= 1, false, '上一页');
-    const start = Math.max(1, Math.min(page.current - 2, page.totalPages - 4));
-    const end = Math.min(page.totalPages, start + 4);
-    for (let pageNumber = start; pageNumber <= end; pageNumber += 1) {
-      addButton(String(pageNumber), pageNumber, false, pageNumber === page.current, `第 ${pageNumber} 页`);
-    }
-    addButton('›', page.current + 1, page.current >= page.totalPages, false, '下一页');
-    const info = document.createElement('span');
+    addButton('上一页', current - 1);
+    const info = document.createElement(totalPages > 1 ? 'select' : 'span');
     info.className = 'pager-info';
-    info.textContent = `共 ${page.total} 条`;
+    if (totalPages > 1) {
+      info.setAttribute('aria-label', '选择历史页码');
+      for (let i = 1; i <= totalPages; i++) {
+        info.add(new Option(`第 ${i} / ${totalPages} 页`, String(i), false, i === current));
+      }
+      info.addEventListener('change', () => go(Number(info.value)));
+    } else {
+      info.textContent = '第 1 / 1 页';
+    }
     pager.appendChild(info);
+    addButton('下一页', current + 1);
   }
 
   function setHistoryFilterOptions(select, allLabel, options, selectedValue) {
@@ -10567,16 +11565,25 @@ IDT_COMPONENT_SETUP
     if (classSelect) classSelect.disabled = !scopedOptions.classes.length;
   }
 
+  let historyActions;
+  let historyRevision = 0;
   async function renderHistory() {
+    const revision = ++historyRevision;
     const wrap = $('history');
     if (!wrap) return;
 
-    let records = [];
-    try {
-      const res = await messages.sendToBackground({ type: 'APP_GET_HISTORY' });
-      if (res && res.ok && Array.isArray(res.records)) records = res.records;
-    } catch (_) {}
-
+    if (wrap.querySelector('.history-retry')) {
+      wrap.innerHTML = '<div class="recent-empty" role="status">正在读取历史记录…</div>';
+    }
+    const records = await ns.ui.readHistory('APP_GET_HISTORY');
+    if (revision !== historyRevision) return;
+    if (!records) {
+      $('historyCount').textContent = 'APP 登录历史';
+      $('historyFilters').classList.add('hidden');
+      $('historyPager').classList.add('hidden');
+      ns.ui.showHistoryError(wrap, renderHistory);
+      return;
+    }
     renderHistoryFilters(records);
     const filteredRecords = filterHistoryRecords(records, {
       tenantKey: state.historyTenantKey,
@@ -10601,6 +11608,8 @@ IDT_COMPONENT_SETUP
     for (const r of page.records) {
       const row = document.createElement('div');
       row.className = 'recent-item fade-in';
+      row.dataset.revision = revision;
+      row.dataset.at = r.at || 0;
       const time = r.at ? new Date(r.at).toLocaleString() : '';
       const titleName = r.username || r.account || '(未知账号)';
       const tenant = r.tenantName || '';
@@ -10622,7 +11631,7 @@ IDT_COMPONENT_SETUP
         `<div class="recent-item-time">${escapeHtml(metaParts.join(' · '))}</div>` +
         `</div>` +
         `<div class="recent-item-actions">` +
-        `<button class="recent-action-btn" data-action="login" ${dataAttrs} title="一键登录">${icons.login}</button>` +
+        `<button class="recent-action-btn" data-action="login" ${dataAttrs} title="一键登录">登录</button>` +
         `<button class="recent-action-btn danger" data-action="delete" ${dataAttrs} title="删除记录">${icons.delete}</button>` +
         `</div>`;
       wrap.appendChild(row);
@@ -10630,17 +11639,13 @@ IDT_COMPONENT_SETUP
   }
 
   async function findHistoryRecord(siteUrl, account, tenantId) {
-    try {
-      const res = await messages.sendToBackground({ type: 'APP_GET_HISTORY' });
-      const records = res && res.ok && Array.isArray(res.records) ? res.records : [];
-      return records.find((r) =>
-        (r.siteUrl || '') === siteUrl &&
-        (r.account || '') === account &&
-        (r.tenantId || '') === tenantId
-      ) || null;
-    } catch (_) {
-      return null;
-    }
+    const records = await ns.ui.readHistory('APP_GET_HISTORY');
+    if (!records) return undefined;
+    return records.find((r) =>
+      (r.siteUrl || '') === siteUrl &&
+      (r.account || '') === account &&
+      (r.tenantId || '') === tenantId
+    ) || null;
   }
 
   async function onHistoryClick(e) {
@@ -10654,27 +11659,22 @@ IDT_COMPONENT_SETUP
     const tenantName = btn.dataset.tenantName || '';
     if (!action) return;
 
+    if (state.loading) return;
+    const key = JSON.stringify([siteUrl, account, tenantId]);
     if (action === 'delete') {
-      if (state.loading) return;
-      try {
-        await messages.sendToBackground({
-          type: 'APP_DELETE_HISTORY',
-          payload: { siteUrl, account, tenantId },
-        });
-        setStatus('已删除历史记录', 'ok');
-        await renderHistory();
-      } catch (err) {
-        setStatus(`删除失败: ${err.message}`, 'err');
-      }
-      return;
+      return historyActions.remove(btn, key, {
+        type: 'APP_DELETE_HISTORY', payload: { siteUrl, account, tenantId },
+      });
     }
 
     if (action !== 'login') return;
     if (!account || !tenantId) {
-      setStatus('历史记录缺少账号或学校', 'err');
+      ns.ui.toast('历史记录缺少账号或学校', 'err');
       return;
     }
-    if (state.loading) return;
+    const request = historyActions.begin(btn, key);
+    if (!request) return;
+    const setStatus = ns.ui.feedback('appLogin');
 
     const originalHtml = btn.innerHTML;
     const originalAriaLabel = btn.getAttribute('aria-label');
@@ -10684,34 +11684,7 @@ IDT_COMPONENT_SETUP
     btn.setAttribute('aria-label', '登录中');
     btn.innerHTML = '<span class="spinner" aria-hidden="true"></span>';
 
-    try {
-      const revision = schoolRevision;
-      const view = ns.workspaceUi?.viewVersion;
-      const record = await findHistoryRecord(siteUrl, account, tenantId);
-      if (state.loading || revision !== schoolRevision || view !== ns.workspaceUi?.viewVersion) return;
-      if (!record?.password) {
-        setStatus('历史记录缺少密码，请重新填写后登录', 'err');
-        return;
-      }
-
-      const form = {
-        siteUrl: record.siteUrl || siteUrl,
-        account: record.account || account,
-        password: record.password,
-      };
-      fillForm(form);
-      state.selectedSchool = {
-        tenantId: record.tenantId || tenantId,
-        tenantName: record.tenantName || tenantName,
-      };
-      const search = $('schoolSearch');
-      if (search) search.value = state.selectedSchool.tenantName || '';
-      await handleLogin(form, {
-        updateMainButton: false,
-        refreshHistory: false,
-        recordHistory: false,
-      });
-    } finally {
+    request.restore = () => {
       btn.disabled = false;
       btn.classList.remove('is-loading');
       btn.removeAttribute('aria-busy');
@@ -10721,6 +11694,52 @@ IDT_COMPONENT_SETUP
         btn.setAttribute('aria-label', originalAriaLabel);
       }
       btn.innerHTML = originalHtml;
+    };
+    try {
+      const revision = schoolRevision;
+      const edit = ns.appLoginUi.editVersion;
+      const selected = selectionRevision;
+      const record = await findHistoryRecord(siteUrl, account, tenantId);
+      if (state.loading || edit !== ns.appLoginUi.editVersion || selected !== selectionRevision ||
+          revision !== schoolRevision || !request.current()) return;
+      if (record === undefined) return setStatus('历史记录读取失败，请重试', 'err');
+      if (!record || Number(btn.closest('.recent-item').dataset.at) !== (record.at || 0)) {
+        setStatus(record ? '历史记录已变更，请重新选择' : '历史记录已删除，请重新选择', 'err');
+        return renderHistory();
+      }
+      if (!record.password) {
+        setStatus('历史记录缺少密码，请重新填写后登录', 'err');
+        return;
+      }
+
+      const form = {
+        siteUrl: record.siteUrl || siteUrl,
+        account: record.account || account,
+        password: record.password,
+      };
+      // 历史账号可属于其他站点，正在请求的旧学校列表应随之失效。
+      schoolRevision++;
+      loadingSchools = false;
+      if (form.siteUrl !== $('siteUrl').value.trim()) {
+        state.schools = [];
+        state.schoolsLoaded = false;
+      }
+      credentials.replace(form);
+      state.selectedSchool = {
+        tenantId: record.tenantId || tenantId,
+        tenantName: record.tenantName || tenantName,
+      };
+      const search = $('schoolSearch');
+      if (search) search.value = state.selectedSchool.tenantName || '';
+      await handleLogin(form, {
+        current: request.current,
+        feedback: setStatus,
+        updateMainButton: false,
+        refreshHistory: false,
+        recordHistory: false,
+      });
+    } finally {
+      request.finish();
     }
   }
 
@@ -10736,40 +11755,64 @@ IDT_COMPONENT_SETUP
         const showing = passwordEl.type === 'text';
         passwordEl.type = showing ? 'password' : 'text';
         pwdToggle.textContent = showing ? '显示' : '隐藏';
+        pwdToggle.setAttribute('aria-pressed', String(!showing));
       });
     }
 
-    // 站点地址变更：清空学校缓存，重新加载
-    const siteUrlEl = $('siteUrl');
-    if (siteUrlEl) {
-      siteUrlEl.addEventListener('change', () => {
-        state.schools = [];
-        state.selectedSchool = null;
-        state.schoolsLoaded = false;
-        const search = $('schoolSearch');
-        if (search) search.value = '';
-        loadSchools();
-      });
-    }
+    $('siteUrl').addEventListener('change', () => {
+      if (!state.schoolsLoaded && !loadingSchools) loadSchools();
+    });
 
     // 学校搜索框
     const schoolSearch = $('schoolSearch');
     if (schoolSearch) {
+      schoolSearch.setAttribute('role', 'combobox');
+      schoolSearch.setAttribute('aria-autocomplete', 'list');
+      schoolSearch.setAttribute('aria-controls', 'appSchoolList');
+      schoolSearch.setAttribute('aria-expanded', 'false');
+      $('schoolList').setAttribute('role', 'listbox');
+      $('schoolList').addEventListener('mousedown', event => event.preventDefault());
+      $('schoolEmpty').setAttribute('role', 'status');
       schoolSearch.addEventListener('focus', () => {
-        if (!state.schools.length) {
-          loadSchools();
-          return;
-        }
+        expandSchoolList();
+        if (!state.schoolsLoaded && !loadingSchools) loadSchools();
+      });
+      schoolSearch.addEventListener('click', () => {
+        if (!state.listOpen) expandSchoolList();
+      });
+      schoolSearch.addEventListener('input', () => {
+        selectionRevision++;
         expandSchoolList();
       });
-      schoolSearch.addEventListener('input', debounce(() => {
-        if (!state.schools.length) return;
-        renderSchoolList(matchSchools(schoolSearch.value || ''));
-      }, 300));
-      schoolSearch.addEventListener('blur', onSchoolSearchBlur);
+      schoolSearch.addEventListener('keydown', onSchoolKeyDown);
+      // 鼠标和触摸生成的兼容 mousedown 均先于失焦。让浏览器先确定点击目标，
+      // 再移除占位列表。拖出松开或控件停用时可能没有 click。
+      let outsidePress;
+      function finishPress() {
+        if (!outsidePress) return;
+        outsidePress = null;
+        if (state.listOpen) collapseSchoolList();
+      }
+      document.addEventListener('mousedown', event => {
+        if (!state.listOpen || event.target === schoolSearch || $('schoolList').contains(event.target)) return;
+        outsidePress = event;
+      }, true);
+      document.addEventListener('mouseup', () => {
+        const press = outsidePress;
+        if (press) requestAnimationFrame(() => {
+          if (press === outsidePress) finishPress();
+        });
+      }, true);
+      document.addEventListener('click', finishPress, true);
+      document.addEventListener('pointercancel', finishPress, true);
+      window.addEventListener('blur', finishPress);
+      schoolSearch.addEventListener('blur', () => {
+        if (!outsidePress) collapseSchoolList();
+      });
     }
 
     $('loginBtn')?.addEventListener('click', () => handleLogin());
+    historyActions = ns.ui.createHistoryActions($('history'), () => historyRevision, 'appLoginHistory', renderHistory);
     $('history')?.addEventListener('click', onHistoryClick);
     $('historyTenantFilter')?.addEventListener('change', (event) => {
       state.historyTenantKey = event.target.value || '';
@@ -10783,20 +11826,6 @@ IDT_COMPONENT_SETUP
       renderHistory();
     });
 
-    $('copyTokenBtn')?.addEventListener('click', async () => {
-      try {
-        const res = await messages.sendToBackground({ type: 'APP_GET_TOKEN' });
-        const token = res?.token || '';
-        if (!token) {
-          setStatus('暂无 Token', 'err');
-          return;
-        }
-        await navigator.clipboard.writeText(token);
-        setStatus('Token 已复制', 'ok');
-      } catch (err) {
-        setStatus(`复制失败: ${err.message}`, 'err');
-      }
-    });
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     if (tokenEl && tokenWrap) {
@@ -10804,15 +11833,23 @@ IDT_COMPONENT_SETUP
         syncEditableState(tokenEl, tokenWrap, getEditableText(tokenEl).trim());
       });
       tokenEditor = ns.ui.bindTokenEditor({
-        input: tokenEl, saved: () => lastSavedToken, apply: showToken,
+        clearButton: $('appClearTokenToolBtn'), show: showToken,
+        copyButton: $('copyTokenBtn'), getType: 'APP_GET_TOKEN', storageKey: 'appLoginToken',
+        credentials, input: tokenEl, saved: () => lastSavedToken, apply: showToken,
         saveType: 'APP_SAVE_TOKEN', clearType: 'APP_CLEAR_TOKEN',
       });
-      $('appClearTokenToolBtn')?.addEventListener('click', async () => {
-        setEditableText(tokenEl, '');
-        tokenEl.dispatchEvent(new Event('input'));
-        await tokenEditor.save();
-      });
     }
+  }
+
+  function resetSchools() {
+    schoolRevision++;
+    loadingSchools = false;
+    activationPromise = null;
+    state.schools = [];
+    state.selectedSchool = null;
+    state.schoolsLoaded = false;
+    $('schoolSearch').value = '';
+    collapseSchoolList();
   }
 
   async function init() {
@@ -10820,25 +11857,29 @@ IDT_COMPONENT_SETUP
     initialized = true;
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || !changes.pluginListRevision) return;
-      schoolRevision++;
-      activationPromise = null;
-      state.schools = [];
-      state.selectedSchool = null;
-      state.schoolsLoaded = false;
-      $('schoolSearch').value = '';
-      $('schoolList').replaceChildren();
-      collapseSchoolList();
+      resetSchools();
+    });
+    credentials = ns.ui.bindCredentialEditor({
+      $, readForm, fillForm, getType: 'APP_GET_CREDENTIALS', saveType: 'APP_SAVE_CREDENTIALS',
+      busy: () => state.loading,
+      invalidate(siteChanged) {
+        tokenEditor?.reset();
+        showToken({});
+        if (siteChanged) resetSchools();
+      },
     });
     bindEvents();
+    ns.workspaceUi?.registerBeforeLeave('app-history', historyActions.cancel);
     ns.workspaceUi?.registerBeforeLeave('app-token', () => tokenEditor?.leave());
-    await Promise.all([renderCredentials(), renderToken(), renderHistory()]);
+    await Promise.all([renderCredentials().then(renderToken), renderHistory()]);
   }
 
-  function activate() {
+  function activate(workspace, feedback) {
     if (activationPromise) return activationPromise;
     activationPromise = (async () => {
-      const siteUrl = ($('siteUrl')?.value || '').trim();
-      if (siteUrl) await loadSchools();
+      const siteUrl = credentials.origin();
+      if (state.schoolsLoaded || loadingSchools) return;
+      if (siteUrl) await loadSchools(feedback);
     })();
     return activationPromise;
   }
@@ -10846,8 +11887,8 @@ IDT_COMPONENT_SETUP
   ns.appLoginUi = {
     init,
     activate,
-    flushPersistedState: () => tokenEditor?.flush(),
-    get editVersion() { return tokenEditor?.revision || 0; },
+    flushPersistedState: () => credentials?.flush(tokenEditor),
+    get editVersion() { return (credentials?.revision || 0) + (tokenEditor?.revision || 0); },
     renderToken,
     renderCredentials,
     renderHistory,
@@ -10917,9 +11958,10 @@ IDT_COMPONENT_SETUP
           const result = await ns.workspaceUi.flushPersistedState();
           if (result.modules.length) {
             confirmation = result;
-            $('reloadWarningText').textContent = '保存超时或后台未响应。' + result.modules.join('、') +
-              '的更改尚未确认保存。可以返回检查，或点击“重新加载”重试。仍然重新加载可能丢失这些更改。';
+            $('reloadWarningText').textContent = '保存超过 5 秒或后台未响应。' + result.modules.join('、') +
+              '的更改尚未确认保存。可返回检查或重试。仍然重新加载可能丢失这些更改。';
             warning.hidden = false;
+            warning.scrollIntoView({ block: 'nearest' });
             return;
           }
         }
@@ -10941,6 +11983,7 @@ IDT_COMPONENT_SETUP
       warning.hidden = true;
       dialog.showModal();
       $('cacheScope').scrollTop = 0;
+      $('cancelClearCacheBtn').focus({ preventScroll: true });
     });
     dialog.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') event.stopPropagation();
@@ -11062,10 +12105,10 @@ IDT_COMPONENT_SETUP
     if (!edited.has('tokenValue')) {
       setEditableText(tokenEl, lastSavedToken);
     }
-    syncEditableState(tokenEl, tokenWrap, lastSavedToken);
+    syncEditableState(tokenEl, tokenWrap, getEditableText(tokenEl).trim());
     if (lastSavedToken) {
       const updatedAt = tokenState.updatedAt ? new Date(tokenState.updatedAt).toLocaleString() : '未知';
-      $('tokenUpdated').textContent = `获取时间: ${updatedAt}`;
+      $('tokenUpdated').textContent = `更新于 ${updatedAt} · ${env.current().environment === 'production' ? '生产' : '测试'}环境`;
       $('copyTokenBtn').disabled = false;
     } else {
       $('tokenUpdated').textContent = '';
@@ -11089,13 +12132,13 @@ IDT_COMPONENT_SETUP
     if (!edited.has('domainValue')) {
       setEditableText(domainEl, effective);
     }
-    syncEditableState(domainEl, domainWrap, effective);
+    syncEditableState(domainEl, domainWrap, getEditableText(domainEl).trim());
     if (effective) {
       if (lastSavedDomain) {
         const updatedAt = domainState.updatedAt ? new Date(domainState.updatedAt).toLocaleString() : '未知';
         $('domainUpdated').textContent = `自定义 · 更新于 ${updatedAt}`;
       } else {
-        $('domainUpdated').textContent = defaultUrl ? `环境默认 · ${defaultUrl}` : '';
+        $('domainUpdated').textContent = defaultUrl ? '使用当前环境默认地址' : '';
       }
     } else {
       $('domainUpdated').textContent = '';
@@ -11111,25 +12154,36 @@ IDT_COMPONENT_SETUP
     }
     const openButton = $('openCurrentDomainBtn');
     if (openButton) openButton.disabled = !effective.trim();
+    const production = env.current().environment === 'production';
+    $('adminPanelSection').dataset.environment = production ? 'production' : 'test';
+    const login = $('apiLoginBtn');
+    login.title = `${production ? '登录生产后台' : '登录测试后台'} · ${effective}`;
+    if (!adminLoginPending) login.textContent = production ? '登录生产后台' : '登录';
   }
 
-  function setLoginStatus(text, kind) {
-    ns.ui.toast(text, kind);
+  function adminFeedback(scope, options) {
+    const notify = ns.ui.feedback('adminPanel', options);
+    const start = revision;
+    return (text, kind) => {
+      if (start === revision && env.isCurrent(scope)) notify(text, kind);
+    };
   }
 
   // 同一次失焦和返回共用写入队列。只保存确实编辑过的字段，避免用旧页面覆盖新会话。
-  function saveAdminSettings({ reload = false } = {}) {
+  function saveAdminSettings({ reload = false, notify } = {}) {
     if (activeSave?.version === adminEditVersion) {
       if (reload) activeSave.silent = true;
+      // 点击操作可能复用刚刚失焦发出的保存。失败时由等待该保存的操作提示。
+      if (notify) activeSave.notify = notify;
       return pendingSave;
     }
     if (!edited.size) return Promise.resolve(true);
     if (reload && edited.has('domainValue')) {
       throw new Error('请在原窗口核对并应用后台地址');
     }
-    const request = { version: adminEditVersion, silent: reload };
-    activeSave = request;
     const scope = env.current();
+    const request = { version: adminEditVersion, silent: reload, notify: notify || adminFeedback(scope, { passive: reload }) };
+    activeSave = request;
     const run = async () => {
       if (!env.isCurrent(scope)) return false;
       for (const id of ['domainValue', 'tokenValue']) {
@@ -11137,7 +12191,8 @@ IDT_COMPONENT_SETUP
         if (!edited.has(id)) continue;
         if (edited.get(id) !== sessionId) {
           if (request.silent) throw new Error('后台账号或凭证已变更，请到原窗口核对');
-          edited.delete(id);
+          // 保留冲突草稿，用户看到提示并重新编辑后再关联当前会话。
+          edited.set(id, null);
           await refreshAdminSession(scope);
           throw new Error('后台账号或凭证已变更，请重新编辑');
         }
@@ -11148,7 +12203,7 @@ IDT_COMPONENT_SETUP
             await ns.customDomain.saveDomain(value, scope, sessionId);
             if (!env.isCurrent(scope)) return false;
             ns.messages.sendToBackground({ type: 'REFRESH_BASE_URL', payload: { scope } }).catch(() => {});
-            if (!request.silent) setLoginStatus(value ? '域名已保存' : '已恢复当前环境默认域名', 'ok');
+            if (!request.silent) request.notify(value ? '域名已保存' : '已恢复当前环境默认域名', 'ok');
           }
         } else if (next !== lastSavedToken) {
           const previous = sessionId;
@@ -11163,7 +12218,7 @@ IDT_COMPONENT_SETUP
             }
             return false;
           }
-          if (!request.silent) setLoginStatus(next ? 'Token 已保存' : 'Token 已清除', 'ok');
+          if (!request.silent) request.notify(next ? 'Token 已保存' : 'Token 已清除', 'ok');
         }
         if (request.version !== adminEditVersion) return false;
         if (next === getEditableText($(id)).trim()) edited.delete(id);
@@ -11173,7 +12228,7 @@ IDT_COMPONENT_SETUP
       return true;
     };
     pendingSave = pendingSave.then(run).catch((error) => {
-      if (!request.silent && env.isCurrent(scope)) setLoginStatus(`保存失败，请检查后重试。${error.message}`, 'err');
+      if (!request.silent && env.isCurrent(scope)) request.notify(`保存失败，请检查后重试。${error.message}`, 'err');
       return false;
     }).finally(() => { if (activeSave === request) activeSave = null; });
     return pendingSave;
@@ -11191,19 +12246,19 @@ IDT_COMPONENT_SETUP
     if (!el || !wrap) return;
     el.addEventListener('input', () => {
       adminEditVersion++;
-      if (!edited.has(id)) edited.set(id, sessionId);
+      if (edited.get(id) == null) edited.set(id, sessionId);
       syncEditableState(el, wrap, getEditableText(el).trim());
     });
     el.addEventListener('blur', onBlur);
   }
 
-  async function copyToClipboard(text, successText = '内容已复制') {
+  async function copyToClipboard(text, successText, notify) {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      setLoginStatus(successText, 'ok');
+      notify(successText, 'ok');
     } catch (err) {
-      setLoginStatus(`复制失败: ${err.message}`, 'err');
+      notify(`复制失败: ${err.message}`, 'err');
     }
   }
 
@@ -11217,14 +12272,16 @@ IDT_COMPONENT_SETUP
     for (const id of ['injectAdminTokenBtn', 'injectAdminTokenToolBtn']) {
       const button = $(id);
       button.disabled = busy || !lastSavedToken.trim();
-      button.textContent = adminInjectionPending ? '正在注入…' : '一键注入当前网站';
+      button.textContent = adminInjectionPending ? '正在注入…' :
+        (id === 'injectAdminTokenBtn' ? '一键注入' : '一键注入当前网站');
     }
   }
 
   function setAdminLoginPending(pending) {
     adminLoginPending = pending;
     syncAdminButtons();
-    $('apiLoginBtn').textContent = pending ? '正在登录…' : '登录';
+    $('apiLoginBtn').textContent = pending ? '正在登录…' :
+      (env.current().environment === 'production' ? '登录生产后台' : '登录');
   }
 
   function renderAdminHistory(records) {
@@ -11236,9 +12293,9 @@ IDT_COMPONENT_SETUP
       const usedAt = new Date(record.lastUsedAt || record.updatedAt).toLocaleString();
       return `<div class="admin-history-item"><div class="admin-history-info">` +
         `<strong class="admin-history-account">${escapeHtml(record.account)}</strong>` +
-        `<div class="admin-history-domain">${escapeHtml(record.baseUrl)}</div>` +
+        `<div class="admin-history-domain" title="${escapeHtml(record.baseUrl)}">${escapeHtml(record.baseUrl)}</div>` +
         `<div class="admin-history-meta">密码已保存 · ${tokenStatus}<br>最近使用：${escapeHtml(usedAt)}</div></div>` +
-        `<button class="btn btn-primary" type="button" data-apply-admin-history="${index}" aria-label="应用 ${escapeHtml(record.account)}，${escapeHtml(record.baseUrl)}">应用</button></div>`;
+        `<button class="btn btn-ghost" type="button" data-apply-admin-history="${index}" aria-label="应用 ${escapeHtml(record.account)}，${escapeHtml(record.baseUrl)}">应用</button></div>`;
     }).join('') : '<div class="recent-empty">暂无登录历史，成功登录后会自动保存。</div>';
     syncAdminButtons();
   }
@@ -11266,21 +12323,19 @@ IDT_COMPONENT_SETUP
     ns.workspaceUi?.syncHeader();
   }
 
-  async function finishLoginResponse(response, scope, loginSession, viewVersion) {
+  async function finishLoginResponse(response, scope, loginSession, viewVersion, notify) {
     if (!env.isCurrent(scope)) return null;
     if (!response?.ok) throw new Error(response?.error || '登录失败');
     let result = response;
     if (result.requiresVerification) {
       await env.assertCurrent(scope, loginSession);
       // 请求发出后用户可能已进过设置或切页，旧验证弹窗不应抢占当前页面。
-      if (viewVersion !== ns.workspaceUi.viewVersion) {
-        setLoginStatus('登录需要验证码，请重新发起登录', '');
-        return null;
-      }
+      if (viewVersion !== ns.workspaceUi.viewVersion) return null;
+      notify('', '');
       result = await requestAdminVerification(result.verification, scope, loginSession);
       if (!env.isCurrent(scope)) return null;
       if (!result) {
-        setLoginStatus('已取消登录', '');
+        notify('已取消登录', '');
         return null;
       }
     }
@@ -11295,15 +12350,16 @@ IDT_COMPONENT_SETUP
     const scope = env.current();
     const loginSession = sessionId;
     const viewVersion = ns.workspaceUi.viewVersion;
+    const notify = ns.ui.feedback('adminPanel');
     setAdminLoginPending(true);
-    setLoginStatus('正在检查历史 Token，过期时将重新登录…', '');
+    notify('正在检查历史 Token，过期时将重新登录…', '');
     try {
       const response = await sendAdmin('APPLY_ADMIN_LOGIN_HISTORY', scope, { id: record.id }, loginSession);
-      const result = await finishLoginResponse(response, scope, loginSession, viewVersion);
+      const result = await finishLoginResponse(response, scope, loginSession, viewVersion, notify);
       if (!result) return;
-      setLoginStatus(result.reused ? '已应用账号及对应 API 域名' : '已重新登录并应用账号信息', 'ok');
+      notify(result.reused ? '已应用账号及对应 API 域名' : '已重新登录并应用账号信息', 'ok');
     } catch (error) {
-      if (env.isCurrent(scope)) setLoginStatus(`应用失败: ${error.message}`, 'err');
+      if (env.isCurrent(scope)) notify(`应用失败: ${error.message}`, 'err');
     } finally {
       if (env.isCurrent(scope)) setAdminLoginPending(false);
     }
@@ -11312,18 +12368,19 @@ IDT_COMPONENT_SETUP
   async function injectAdminToken() {
     if (adminLoginPending || adminInjectionPending) return;
     const scope = env.current();
+    const notify = adminFeedback(scope);
     adminInjectionPending = true;
     syncAdminButtons();
     try {
       // 先保存同页的 Token 和 API 域名，再读取最新凭证与地址。
-      if (!(await saveAdminSettings())) return;
+      if (!(await saveAdminSettings({ notify }))) return;
       const response = await sendAdmin('INJECT_ADMIN_TOKEN', scope, {
         baseUrl: ns.currentProject.getBaseUrl(),
       });
       if (!response?.ok || !response.injected) throw new Error(response?.error || 'Token 注入失败');
-      setLoginStatus('已注入当前网站并跳转到根目录', 'ok');
+      notify('已注入当前网站并跳转到根目录', 'ok');
     } catch (error) {
-      if (env.isCurrent(scope)) setLoginStatus(`注入失败: ${error.message}`, 'err');
+      if (env.isCurrent(scope)) notify(`注入失败: ${error.message}`, 'err');
     } finally {
       if (env.isCurrent(scope)) {
         adminInjectionPending = false;
@@ -11356,12 +12413,12 @@ IDT_COMPONENT_SETUP
       cancelBtn.textContent = value ? '关闭并等待结果' : '取消';
       confirmBtn.textContent = value ? '验证中…' : '确定';
       form.setAttribute('aria-busy', String(value));
+      if (value) cancelBtn.focus();
     }
 
     form.reset();
     showError();
     setSubmitting(false);
-    setLoginStatus('', '');
     $('apiLoginBtn').textContent = '等待验证码…';
 
     return new Promise((resolve, reject) => {
@@ -11400,9 +12457,10 @@ IDT_COMPONENT_SETUP
       }
 
       function onKeyDown(event) {
-        if (event.key !== 'Escape') return;
+        if (event.key !== 'Escape' || event.isComposing) return;
         // 弹窗内的 Escape 只处理本次验证，不触发工作台返回。
         event.stopPropagation();
+        onCancel(event);
       }
 
       function cleanup() {
@@ -11448,33 +12506,43 @@ IDT_COMPONENT_SETUP
       const showing = input.type === 'text';
       input.type = showing ? 'password' : 'text';
       $('pwdToggle').textContent = showing ? '显示' : '隐藏';
+      $('pwdToggle').setAttribute('aria-pressed', String(!showing));
     });
 
     $('clearBtn').addEventListener('click', async () => {
       const scope = env.current();
+      const notify = adminFeedback(scope);
       try {
+        if (!(await saveAdminSettings({ notify })) || !env.isCurrent(scope)) return;
         await writeCredentials(null, scope);
         if (!env.isCurrent(scope)) return;
         await refreshAdminSession(scope);
-        if (env.isCurrent(scope)) setLoginStatus('已清除', 'ok');
+        if (env.isCurrent(scope)) notify('已清除', 'ok');
       } catch (err) {
-        if (env.isCurrent(scope)) setLoginStatus(`清除失败: ${err.message}`, 'err');
+        if (env.isCurrent(scope)) notify(`清除失败: ${err.message}`, 'err');
       }
     });
 
     $('apiLoginBtn').addEventListener('click', async () => {
       if (adminLoginPending || adminInjectionPending) return;
       const scope = env.current();
+      const notify = adminFeedback(scope);
+      const viewVersion = ns.workspaceUi.viewVersion;
+      // 浮卡展开时主面板仍可操作，先完成失焦保存，避免把原账号提交到新地址。
+      if (edited.size) {
+        const previous = sessionId;
+        if (!(await saveAdminSettings({ notify })) || !env.isCurrent(scope) || previous !== sessionId) return;
+        if (adminLoginPending || adminInjectionPending) return;
+      }
       const account = $('account').value.trim();
       const password = $('password').value;
       if (!account || !password) {
-        setLoginStatus('请输入账号和密码', 'err');
+        notify('请输入账号和密码', 'err');
         return;
       }
 
-      const viewVersion = ns.workspaceUi.viewVersion;
       setAdminLoginPending(true);
-      setLoginStatus('正在登录...', '');
+      notify('正在登录...', '');
       try {
         await writeCredentials({ account, password }, scope);
         const context = await env.assertCurrent(scope);
@@ -11482,17 +12550,17 @@ IDT_COMPONENT_SETUP
         const response = await sendAdmin('LOGIN_API', scope, {
           account, password, baseUrl: context.baseUrl,
         }, context.sessionId);
-        const res = await finishLoginResponse(response, scope, context.sessionId, viewVersion);
+        const res = await finishLoginResponse(response, scope, context.sessionId, viewVersion, notify);
         if (!res) return;
         if (res.injection?.injected) {
-          setLoginStatus('登录成功，已注入当前网站并跳转到根目录', 'ok');
+          notify('登录成功，已注入当前网站并跳转到根目录', 'ok');
         } else if (res.injection?.error) {
-          setLoginStatus(`登录成功，Token 已保存；自动注入失败: ${res.injection.error}`, 'err');
+          notify(`登录成功，Token 已保存；自动注入失败: ${res.injection.error}`, 'err');
         } else {
-          setLoginStatus('登录成功，Token 已保存', 'ok');
+          notify('登录成功，Token 已保存', 'ok');
         }
       } catch (err) {
-        if (env.isCurrent(scope)) setLoginStatus(`登录失败: ${err.message}`, 'err');
+        if (env.isCurrent(scope)) notify(`登录失败: ${err.message}`, 'err');
       } finally {
         if (env.isCurrent(scope)) setAdminLoginPending(false);
       }
@@ -11507,11 +12575,13 @@ IDT_COMPONENT_SETUP
 
     $('copyTokenBtn').addEventListener('click', async () => {
       const scope = env.current();
+      const notify = adminFeedback(scope);
       try {
+        if (!(await saveAdminSettings({ notify })) || !env.isCurrent(scope)) return;
         await env.assertCurrent(scope, sessionId);
-        if (env.isCurrent(scope)) await copyToClipboard(lastSavedToken, 'Token 已复制');
+        if (env.isCurrent(scope)) await copyToClipboard(lastSavedToken, 'Token 已复制', notify);
       } catch (error) {
-        if (env.isCurrent(scope)) setLoginStatus(error.message, 'err');
+        if (env.isCurrent(scope)) notify(error.message, 'err');
       }
     });
     $('clearTokenToolBtn')?.addEventListener('click', () => {
@@ -11531,26 +12601,29 @@ IDT_COMPONENT_SETUP
     });
     $('copyDomainBtn').addEventListener('click', async () => {
       const url = getEditableText($('domainValue')).trim();
-      await copyToClipboard(url, '域名已复制');
+      await copyToClipboard(url, '域名已复制', adminFeedback(env.current()));
     });
     $('openCurrentDomainBtn')?.addEventListener('click', async () => {
+      const scope = env.current();
+      const notify = adminFeedback(scope);
       try {
-        await env.assertCurrent(env.current(), sessionId);
+        await env.assertCurrent(scope, sessionId);
         const url = new URL((lastSavedDomain || getDefaultBaseUrl()).trim());
         if (!['http:', 'https:'].includes(url.protocol)) {
           throw new Error('API 地址须以 http:// 或 https:// 开头');
         }
         await chrome.tabs.create({ url: url.href });
       } catch (err) {
-        setLoginStatus(`打开失败: ${err.message}`, 'err');
+        notify(`打开失败: ${err.message}`, 'err');
       }
     });
     $('applyDomainBtn').addEventListener('click', async () => {
+      const notify = adminFeedback(env.current());
       const button = $('applyDomainBtn');
       button.disabled = true;
       button.textContent = '应用中…';
       try {
-        if (await saveAdminSettings()) setLoginStatus('API 域名已应用', 'ok');
+        if (await saveAdminSettings({ notify })) notify('API 域名已应用', 'ok');
       } finally {
         button.disabled = false;
         button.textContent = '应用';
@@ -11570,7 +12643,9 @@ IDT_COMPONENT_SETUP
     const body = $('adminPanelBody');
     if (!section || !header || !body) return;
     header.addEventListener('click', () => {
-      section.classList.toggle('expanded');
+      const expanded = section.classList.toggle('expanded');
+      header.setAttribute('aria-expanded', String(expanded));
+      body.inert = !expanded;
     });
   }
 
@@ -11594,6 +12669,8 @@ IDT_COMPONENT_SETUP
 
   async function recoverLegacy() {
     const scope = env.current();
+    // 恢复本身会刷新环境版本，成功时另行核对项目和环境。
+    const notify = ns.ui.feedback('adminPanel');
     const button = $('recoverLegacyBtn');
     let resume;
     button.disabled = true;
@@ -11606,6 +12683,7 @@ IDT_COMPONENT_SETUP
       const { changed, pending } = await ns.currentProject.recoverLegacy({ baseUrl, account, includeUnknown, details: true });
       if (!env.isCurrent(scope)) return;
       await showLegacyRecovery();
+      if (!env.isCurrent(scope)) return;
       const labels = {
         adminToken: 'Token', adminCredentials: '账号', adminLoginHistory: '登录历史',
         quickLoginQueryState: '查询', quickLoginRecent: '最近使用', quickLoginPreferences: '卡片偏好',
@@ -11613,7 +12691,7 @@ IDT_COMPONENT_SETUP
       };
       const restored = new Set(changed.map(key => labels[key.split(':')[0]]).filter(Boolean));
       if (!restored.size) {
-        setLoginStatus(pending.join('。') || '没有可合并的记录，请核对原地址、账号和环境', 'err');
+        notify(pending.join('。') || '没有可合并的记录，请核对原地址、账号和环境', 'err');
         return;
       }
       $('legacyUnknown').checked = false;
@@ -11630,9 +12708,9 @@ IDT_COMPONENT_SETUP
       const summary = ['已恢复' + (items.startsWith('Token') ? ' ' : '') + items];
       if (restored.has('登录历史') && !restored.has('Token')) summary.push('可在登录历史中应用原账号');
       if (pending.length && !$('legacyRecovery').hidden) $('legacyRecovery').open = true;
-      setLoginStatus([...summary, ...pending].join('。'), pending.length ? 'err' : 'ok');
+      notify([...summary, ...pending].join('。'), pending.length ? 'err' : 'ok');
     } catch (error) {
-      setLoginStatus('恢复失败。' + error.message, 'err');
+      if (env.isCurrent(scope)) notify('恢复失败。' + error.message, 'err');
     } finally {
       resume?.();
       button.disabled = false;
@@ -11644,11 +12722,13 @@ IDT_COMPONENT_SETUP
     adminInitialized = true;
     bindCredentials();
     bindAdminPanelToggle();
+    ns.ui.bindDetails($('legacyRecovery'), '.section-content');
     $('recoverLegacyBtn').addEventListener('click', recoverLegacy);
     for (const field of ['legacyAddress', 'legacyAccount']) {
       $(field).addEventListener('input', () => { $('legacyUnknown').checked = false; });
     }
-    showLegacyRecovery().catch(error => setLoginStatus(error.message, 'err'));
+    const notify = adminFeedback(env.current(), { passive: true });
+    showLegacyRecovery().catch(error => notify(error.message, 'err'));
     ns.workspaceUi.registerBeforeLeave('admin-token', saveAdminSettings);
     ns.workspaceUi.registerBeforeLeave('admin-history', () => !adminLoginPending);
     const scope = env.current();
@@ -11657,7 +12737,7 @@ IDT_COMPONENT_SETUP
     } catch (error) {
       if (!env.isCurrent(scope)) return;
       publishEnvironment('failed');
-      setLoginStatus(`后台信息读取失败，请重试。${error.message}`, 'err');
+      notify(`后台信息读取失败，请重试。${error.message}`, 'err');
     }
   }
 
@@ -11675,6 +12755,7 @@ IDT_COMPONENT_SETUP
     $('adminVerificationDialog').close();
     $('password').type = 'password';
     $('pwdToggle').textContent = '显示';
+    $('pwdToggle').setAttribute('aria-pressed', 'false');
     adminInjectionPending = false;
     setAdminLoginPending(false);
     publishEnvironment('pending');
@@ -11693,7 +12774,7 @@ IDT_COMPONENT_SETUP
     } catch (error) {
       if (request !== revision) return;
       publishEnvironment('failed');
-      setLoginStatus(`环境同步失败，请重试。${error.message}`, 'err');
+      ns.ui.toast(`环境同步失败，请重试。${error.message}`, 'err');
     }
   }
 
@@ -11720,7 +12801,7 @@ IDT_COMPONENT_SETUP
       if (request !== revision) return;
       switching = false;
       publishEnvironment(environmentState);
-      setLoginStatus(`切换失败，请重试。${error.message}`, 'err');
+      ns.ui.toast(`切换失败，请重试。${error.message}`, 'err');
     } finally {
       resume?.();
     }
@@ -11742,8 +12823,9 @@ IDT_COMPONENT_SETUP
         return;
       }
       if (!adminInitialized || !changes[env.key('adminSession', scope)]) return;
+      const notify = adminFeedback(scope, { passive: true });
       refreshAdminSession(scope).catch((error) => {
-        if (env.isCurrent(scope)) setLoginStatus(`账号信息刷新失败，请重试。${error.message}`, 'err');
+        if (env.isCurrent(scope)) notify(`账号信息刷新失败，请重试。${error.message}`, 'err');
       });
     });
   }
@@ -11787,6 +12869,7 @@ IDT_COMPONENT_SETUP
   init().catch((err) => {
     $('startupStatus').textContent = `启动失败。可在设置中重新加载扩展。${err.message}`;
     $('startupStatus').hidden = false;
+    ns.workspaceUi?.syncHeader();
     console.error('[内部开发工具箱] 初始化失败:', err);
   });
 })();

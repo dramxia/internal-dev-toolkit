@@ -2,6 +2,7 @@ const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { readPopupHtml, readPopupCss } = require('./helpers/popup-fixture');
 
 const storage = {};
 const requests = [];
@@ -332,35 +333,33 @@ require(modulePath);
     path.resolve(__dirname, '../src/popup/app-login-ui.js'),
     'utf8',
   );
-  const popupHtml = fs.readFileSync(
-    path.resolve(__dirname, '../popup.html'),
-    'utf8',
-  );
+  const popupHtml = readPopupHtml();
+  const popupCss = readPopupCss();
   const loginHandler = popupUi.match(/async function handleLogin\([\s\S]*?\n  \}\n\n  \/\/ ── 历史记录/);
   assert.ok(loginHandler, '应能提取 App 一键登录处理器');
   assert.doesNotMatch(loginHandler[0], /登录成功|正在获取 token/, '成功过程不应显示提示');
   assert.match(loginHandler[0], /setStatus\('', ''\);[\s\S]*?type: 'APP_LOGIN'/, '重试登录前应清理旧提示');
   assert.match(loginHandler[0], /setStatus\(formatLoginError\(err\), 'err'\)/, '登录错误应使用统一格式和自动关闭策略');
   assert.match(loginHandler[0], /tenantName: state\.selectedSchool\?\.tenantName \|\| ''/, '登录时应记录所选学校名称');
-  assert.match(popupUi, /gradeName: res\.gradeName \|\| ''[\s\S]*className: res\.className \|\| ''/, '顶部学生信息应读取 Token 中的年级班级');
+  assert.match(popupUi, /show: showToken,[\s\S]*getType: 'APP_GET_TOKEN'[\s\S]*apply: showToken/, '顶部学生信息应读取 Token 中的年级班级');
   assert.match(popupUi, /`年级：\$\{tokenState\.gradeName\}`[\s\S]*`班级：\$\{tokenState\.className\}`/, '顶部学生信息应展示年级班级标签');
   assert.match(popupUi, /r\.gradeName \? `年级：\$\{r\.gradeName\}`[\s\S]*r\.className \? `班级：\$\{r\.className\}`/, '历史记录应展示年级班级标签');
   assert.match(popupUi, /escapeHtml\(metaParts\.join\(' · '\)\)/, '历史记录元信息应安全输出年级班级');
   assert.doesNotMatch(popupUi, /data-password=/, '历史记录 DOM 不应暴露密码');
-  assert.match(popupUi, /findHistoryRecord\(siteUrl, account, tenantId\)[\s\S]*record\?\.password[\s\S]*await handleLogin\(form, \{[\s\S]*recordHistory: false,[\s\S]*\}\)/, '历史一键登录应读取存储凭据并显式禁止重复记录');
+  assert.match(popupUi, /findHistoryRecord\(siteUrl, account, tenantId\)[\s\S]*record === undefined[\s\S]*!record\.password[\s\S]*await handleLogin\(form, \{[\s\S]*recordHistory: false,[\s\S]*\}\)/, '历史一键登录应读取存储凭据并显式禁止重复记录');
   const historyClickHandler = popupUi.match(/async function onHistoryClick\(e\)[\s\S]*?\n  \}\n\n  \/\/ ── 事件绑定/);
   assert.ok(historyClickHandler, '应能提取 App 历史记录点击处理器');
   assert.doesNotMatch(historyClickHandler[0], /groupBtns|querySelectorAll\('\.recent-action-btn'\)/, '历史重登不得批量修改同一行按钮');
   assert.match(historyClickHandler[0], /btn\.classList\.add\('is-loading'\);[\s\S]*btn\.setAttribute\('aria-busy', 'true'\);[\s\S]*<span class="spinner" aria-hidden="true"><\/span>/, '历史重登应为当前按钮设置可见 loading 和忙碌状态');
   assert.match(historyClickHandler[0], /btn\.classList\.remove\('is-loading'\);[\s\S]*btn\.removeAttribute\('aria-busy'\);[\s\S]*btn\.innerHTML = originalHtml;/, '历史重登完成后应恢复当前按钮');
   assert.match(historyClickHandler[0], /updateMainButton: false,[\s\S]*refreshHistory: false,[\s\S]*recordHistory: false,/, '历史重登不得修改顶部按钮、重绘历史或重复记录');
-  assert.match(popupHtml, /\.recent-action-btn\.is-loading:disabled \{[\s\S]*opacity: 1;[\s\S]*cursor: wait;/, 'loading 按钮不得套用不可见的禁用透明度');
-  assert.match(popupHtml, /\.spinner \{[\s\S]*width: 14px;[\s\S]*height: 14px;[\s\S]*animation: spinner-rotate \.65s linear infinite;/, 'spinner 应有稳定尺寸和旋转动画');
-  assert.match(popupHtml, /@keyframes spinner-rotate \{[\s\S]*transform: rotate\(360deg\);/, 'spinner 旋转关键帧必须存在');
+  assert.match(popupCss, /\.recent-action-btn\.is-loading:disabled \{[^}]*opacity: 1;[^}]*cursor: wait;/, 'loading 按钮不得套用不可见的禁用透明度');
+  assert.match(popupCss, /\.spinner \{[^}]*width: 12px;[^}]*height: 12px;[^}]*animation: c4-spin 720ms linear infinite;/, 'spinner 应有稳定尺寸和旋转动画');
+  assert.match(popupCss, /@keyframes c4-spin \{[^}]*transform: rotate\(360deg\);/, 'spinner 旋转关键帧必须存在');
   assert.match(popupUi, /let eventsBound = false;/, 'App UI 应维护事件绑定状态');
   assert.match(popupUi, /let initialized = false;/, 'App UI 初始化必须幂等');
   assert.match(popupUi, /function bindEvents\(\) \{\s*if \(eventsBound\) return;\s*eventsBound = true;/, 'App UI 重复初始化时不得叠加事件监听器');
-  assert.match(popupUi, /function activate\(\)[\s\S]*if \(siteUrl\) await loadSchools\(\)/, '学校列表只在 APP 首次激活时预加载');
+  assert.match(popupUi, /function activate\(workspace, feedback\)[\s\S]*if \(activationPromise\) return activationPromise;[\s\S]*if \(siteUrl\) await loadSchools\(feedback\)/, '学校列表只在 APP 首次激活时预加载');
   assert.doesNotMatch(
     popupUi.match(/async function init\(\) \{([\s\S]*?)\n  \}\n\n  function activate/)?.[1] || '',
     /loadSchools\(/,
@@ -375,7 +374,7 @@ require(modulePath);
   assert.match(historyRenderer[0], /filterHistoryRecords\(records, \{[\s\S]*tenantKey: state\.historyTenantKey,[\s\S]*className: state\.historyClassName,/, '历史列表应同时应用租户和班级筛选');
   assert.match(popupHtml, /id="appHistoryFilters"[\s\S]*id="appHistoryTenantFilter"[\s\S]*id="appHistoryClassFilter"/, 'APP 历史区域应包含租户和班级筛选控件');
   assert.match(popupHtml, /id="appHistoryPager"[^>]*aria-label="APP 登录历史分页"/, 'APP 历史区域应包含独立分页容器');
-  assert.match(popupHtml, /\.app-history-filters \{[\s\S]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/, '历史筛选应保持稳定的双列布局');
+  assert.match(popupCss, /\.app-history-filters \{[^}]*grid-template-columns: repeat\(2,\s*minmax\(0,\s*1fr\)\)/, '历史筛选应保持稳定的双列布局');
 
   const appUiModulePath = require.resolve('../src/popup/app-login-ui.js');
   delete require.cache[appUiModulePath];
@@ -463,7 +462,9 @@ require(modulePath);
   const cappedHistory = await appLogin.getHistory();
   assert.equal(cappedHistory.length, 50, '新增历史后缓存仍不得超过 50 条');
   assert.equal(cappedHistory[0].account, 'cached-newest', '最新历史记录应保持置顶');
-  assert.match(popupUi, /ns\.ui\.toast\(text, kind\)/, 'APP 使用公共的自动关闭提示');
+  assert.match(loginHandler[0], /const setStatus = options\.feedback \|\| ns\.ui\.feedback\('appLogin'\)/,
+    'APP 登录继续使用公共提示，并沿用历史登录的提示来源');
+  assert.match(popupUi, /ns\.ui\.toast\('请选择学校', 'err'\)/, 'APP 表单校验使用公共的自动关闭提示');
 
   const independent = structuredClone(storage);
   let scope = { projectId: 'p', environment: 'test', storageId: 'p:test', revision: 1 };

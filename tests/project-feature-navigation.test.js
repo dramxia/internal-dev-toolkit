@@ -40,16 +40,17 @@ assert.deepEqual(
 );
 assert.deepEqual(workspaces.filter((item) => item.usesProjectContext).map((item) => item.id), ['admin', 'relations']);
 assert.equal(workspaces[1].utilities.history, 'quick-history');
-assert.equal(workspaces[1].utilities.token, 'admin-token');
+assert.equal(workspaces[1].utilities.token, undefined, '关系页仅保留最近使用和设置');
 assert.equal(workspaces[2].utilities.token, 'other-token');
 assert.equal(workspaces[3].utilities.history, 'app-history');
 
-const popupHtml = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
+const { readPopupHtml } = require('./helpers/popup-fixture');
+const popupHtml = readPopupHtml();
 const popupIndex = fs.readFileSync(path.join(root, 'src/popup/index.js'), 'utf8');
 const workspaceUi = fs.readFileSync(path.join(root, 'src/popup/workspace-ui.js'), 'utf8');
 const buildScript = fs.readFileSync(path.join(root, 'scripts/build.js'), 'utf8');
 
-assert.match(popupHtml, /class="workspace-header"/);
+assert.match(popupHtml, /class="workspace-header c-head"/);
 assert.match(popupHtml, /id="workspaceDock"[^>]*aria-label="工具任务"/);
 assert.match(popupHtml, /id="workspaceMain"/);
 assert.match(popupHtml, /id="utilityHost"/);
@@ -57,6 +58,7 @@ assert.doesNotMatch(popupHtml, /id="projectPills"|class="project-pill|class="tab
 assert.doesNotMatch(popupHtml, /<header class="app-header"/);
 
 for (const sourceId of [
+  'adminHistorySection',
   'adminTokenSection',
   'adminDomainSection',
   'quickHistorySection',
@@ -73,8 +75,8 @@ assert.match(workspaceUi, /contextProjectId: meta\.usesProjectContext \? project
 assert.match(workspaceUi, /type: 'SET_PROJECT_CONTEXT'/, '后台项目上下文应通过消息同步而非刷新文档');
 assert.doesNotMatch(workspaceUi, /location\.reload\(\)/, '底部模块切换不得刷新侧栏文档');
 assert.match(workspaceUi, /registerFeatureLifecycle/);
-assert.match(workspaceUi, /workspaceScroll\.set\(activeWorkspace\.workspaceId, main\.scrollTop\)/);
-assert.match(workspaceUi, /event\.key === 'Escape' && activeUtility/);
+assert.match(workspaceUi, /workspaceScroll\.set\(activeWorkspace\.workspaceId, panelScroll\(\)\)/);
+assert.match(workspaceUi, /event\.key !== 'Escape'[\s\S]*if \(activeUtility\)/);
 assert.match(popupIndex, /registerFeatureLifecycle\('adminPanel'/);
 assert.match(popupIndex, /registerFeatureLifecycle\('quickLogin'/);
 assert.match(popupIndex, /registerFeatureLifecycle\('otherLogin'/);
@@ -109,6 +111,7 @@ for (const messageType of [
   'OTHER_ENTER',
   'OTHER_ZHIQUE_ENTER',
   'OTHER_GET_CREDENTIALS',
+  'OTHER_SAVE_CREDENTIALS',
   'OTHER_GET_TOKEN',
   'OTHER_SAVE_TOKEN',
   'OTHER_CLEAR_TOKEN',
@@ -120,7 +123,7 @@ for (const messageType of [
   assert.ok(backgroundIndex.includes(messageType), `后台应继续处理 ${messageType}`);
 }
 assert.match(popupModule, /let initialized = false;/, '高校模块初始化必须幂等');
-assert.match(popupModule, /function activate\(\)[\s\S]*loadTeachers\(true\)/, '高校教师列表只在首次激活时加载');
+assert.match(popupModule, /function activate\(workspace, feedback\)[\s\S]*if \(!activationPromise\) activationPromise = loadTeachers\(true, feedback\)/, '高校教师列表只在首次激活时加载');
 assert.doesNotMatch(
   popupModule.match(/async function init\(\) \{([\s\S]*?)\n  \}\n\n  function activate/)?.[1] || '',
   /loadTeachers\(/,

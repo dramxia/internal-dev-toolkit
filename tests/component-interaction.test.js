@@ -13,7 +13,7 @@ const repo = path.join(__dirname, '..');
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.route('http://localhost:5173/**', (route) => route.fulfill({ contentType: 'text/html', body: `<!doctype html>
-      <html style="overflow:auto!important"><head><meta charset="utf-8"></head><body style="font:16px system-ui;min-height:1800px;overflow:scroll;padding-right:7px">
+      <html style="overflow:auto!important"><head><meta charset="utf-8"><style>:root { color-scheme: light dark; }</style></head><body style="font:16px system-ui;min-height:1800px;overflow:scroll;padding-right:7px">
       <input id="previous" aria-label="原输入框"><button id="target" style="position:fixed;left:48px;top:100px;padding:16px 24px;border-radius:16px"><span id="label" style="pointer-events:none">保存</span></button>
       <button id="outside" style="position:fixed;left:48px;top:300px">业务按钮</button><div id="shadow-host"></div>
       </body></html>` }));
@@ -97,10 +97,14 @@ const repo = path.join(__dirname, '..');
     assert.deepEqual(await target.evaluate((element) => {
       const style = getComputedStyle(element);
       return [style.outlineColor, style.outlineStyle, style.outlineWidth, style.cursor, style.borderRadius];
-    }), ['rgb(54, 139, 87)', 'auto', '1px', 'context-menu', '16px']);
+    }), ['rgb(226, 122, 158)', 'solid', '1px', 'context-menu', '16px']);
+    // Chromium 把轮廓计算为整像素，另检查注入规则保留 1.5px。
+    assert.equal(await page.evaluate(() => [...document.styleSheets].flatMap(sheet => [...sheet.cssRules])
+      .find(rule => rule.selectorText === '[data-idt-component-target]').style.outlineWidth), '1.5px');
+    assert.equal(await target.evaluate(el => getComputedStyle(el).boxShadow), 'rgba(247, 148, 180, 0.2) 0px 0px 0px 3px');
     assert.equal(await page.locator('[data-idt-component-overlay] .badge, [data-idt-component-overlay] .outline').count(), 0);
-    fs.mkdirSync(path.join(repo, 'test-results'), { recursive: true });
-    await page.screenshot({ path: path.join(repo, 'test-results/component-inspector-hover.png') });
+    fs.mkdirSync(path.join(repo, 'test-results/c4/D'), { recursive: true });
+    await page.screenshot({ path: path.join(repo, 'test-results/c4/D/component-inspector-hover.png') });
     await page.keyboard.up('Meta'); await assertClean();
 
     // 停在同一元素内连续移动、长按快捷键，均不应重复写入高亮属性。
@@ -154,7 +158,7 @@ const repo = path.join(__dirname, '..');
     await items.first().waitFor();
     assert.equal(await page.evaluate(() => fixture.frames.size), 0, '点击应立即确定目标并取消旧的绘制任务');
     assert.equal(await page.locator('#shadow-host #nested').getAttribute('data-idt-component-target'), 'SELECT');
-    assert.equal(await page.locator('#shadow-host #nested').evaluate((element) => getComputedStyle(element).outlineColor), 'rgb(54, 139, 87)');
+    assert.equal(await page.locator('#shadow-host #nested').evaluate((element) => getComputedStyle(element).outlineColor), 'rgb(226, 122, 158)');
     await page.keyboard.press('Escape'); await assertClean();
     await page.evaluate(() => fixture.restoreFrames());
 
@@ -166,11 +170,17 @@ const repo = path.join(__dirname, '..');
     assert.equal(await items.first().locator('data').getAttribute('value'), '12:8');
     assert.equal(await page.locator('[data-idt-component-overlay] .head, [data-idt-component-overlay] .foot, [data-idt-component-overlay] .details').count(), 0);
     assert.equal(await menu.getAttribute('data-placement'), 'right');
-    assert.deepEqual(await menu.evaluate((element) => [getComputedStyle(element).padding, getComputedStyle(element).borderRadius, getComputedStyle(element).borderWidth]), ['5px', '6px', '0px']);
+    assert.deepEqual(await menu.evaluate((element) => [getComputedStyle(element).padding, getComputedStyle(element).borderRadius, getComputedStyle(element).borderWidth]), ['6px', '14px', '1px']);
     assert.equal(await page.evaluate(() => document.body.style.overflow), 'hidden');
     assert.equal(await menu.evaluate((element) => element.getRootNode().activeElement === element), true);
     await items.first().hover();
-    assert.deepEqual(await items.first().evaluate((element) => [getComputedStyle(element).backgroundColor, getComputedStyle(element.querySelector('code')).color]), ['rgb(54, 139, 87)', 'rgb(255, 255, 255)']);
+    const itemColors = item => item.evaluate(async element => {
+      await Promise.all(element.getAnimations().map(animation => animation.finished));
+      return [getComputedStyle(element).backgroundColor, getComputedStyle(element.querySelector('code')).color,
+        getComputedStyle(element.querySelector('.path')).color];
+    });
+    const focused = ['rgb(27, 26, 25)', 'rgb(253, 187, 140)', 'rgb(255, 255, 255)'];
+    assert.deepEqual(await itemColors(items.first()), focused);
     await page.evaluate(() => {
       fixture.menuScrolls = 0;
       const scroll = Element.prototype.scrollIntoView;
@@ -182,9 +192,12 @@ const repo = path.join(__dirname, '..');
     assert.equal(await page.evaluate(() => fixture.menuScrolls), 0, '鼠标在菜单项内移动应保持滚动位置稳定');
     await items.nth(1).hover(); await items.first().hover();
     assert.equal(await page.evaluate(() => fixture.menuScrolls), 0, '鼠标切换菜单项时也无需自动滚动');
-    await page.screenshot({ path: path.join(repo, 'test-results/component-inspector-menu.png') });
+    assert.deepEqual(await itemColors(items.first()), focused);
+    await page.screenshot({ path: path.join(repo, 'test-results/c4/D/component-inspector-menu.png') });
     await page.keyboard.press('ArrowDown');
     assert.equal(await items.nth(1).evaluate((element) => element.getRootNode().activeElement === element), true);
+    assert.deepEqual(await itemColors(items.nth(1)), focused);
+    assert.equal((await itemColors(items.first()))[1], 'rgb(84, 81, 78)');
     assert.equal(await page.evaluate(() => fixture.menuScrolls), 1, '方向键仍应将所选项滚动到可见位置');
     await page.evaluate(() => fixture.restoreMenuScroll());
     await page.keyboard.press('Enter'); await menu.waitFor({ state: 'detached' });
@@ -212,7 +225,12 @@ const repo = path.join(__dirname, '..');
     }
     await page.setViewportSize({ width: 320, height: 480 }); await openMenu();
     const narrow = await menu.boundingBox();
-    assert.ok(narrow.x >= 0 && narrow.x + narrow.width <= 321 && narrow.y + narrow.height <= 481);
+    assert.equal(narrow.width, 304);
+    assert.ok(narrow.x >= 8 && narrow.x + narrow.width <= 312 && narrow.y >= 8 && narrow.y + narrow.height <= 472);
+    for (const [key, index] of [['End', 1], ['ArrowUp', 0], ['Tab', 1], ['Home', 0], ['Shift+Tab', 1]]) {
+      await page.keyboard.press(key);
+      assert.equal(await items.nth(index).evaluate(el => el.getRootNode().activeElement === el), true, key);
+    }
     await page.keyboard.press('Escape'); await page.setViewportSize({ width: 1000, height: 720 });
 
     await openMenu(); await mouseClick(page.locator('#outside')); await assertClean();
@@ -296,7 +314,7 @@ const repo = path.join(__dirname, '..');
     await start();
     const nested = page.locator('#shadow-host #nested');
     await nested.hover(); await page.keyboard.down('Meta');
-    assert.equal(await nested.evaluate((element) => getComputedStyle(element).outlineColor), 'rgb(54, 139, 87)');
+    assert.equal(await nested.evaluate((element) => getComputedStyle(element).outlineColor), 'rgb(226, 122, 158)');
     await mouseClick(nested, 'right'); await page.keyboard.up('Meta'); await items.first().waitFor();
     await page.evaluate(() => __IDT_COMPONENT_INSPECTOR__.destroy()); await assertClean();
     assert.equal(await nested.getAttribute('data-idt-component-target'), null);
@@ -311,6 +329,11 @@ const repo = path.join(__dirname, '..');
     };
     await openDraft();
     assert.equal(await draft.evaluate((element) => element.getRootNode().activeElement === element), true);
+    assert.equal(await menu.locator('.draft-component').textContent(), '<SaveButton>');
+    assert.deepEqual(await menu.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.width, style.borderRadius, style.borderWidth, getComputedStyle(el.querySelector('textarea')).caretColor];
+    }), ['406px', '20px', '1px', 'rgb(226, 122, 158)']);
     const source = menu.locator('.draft-source');
     const copyButton = menu.getByRole('button', { name: '复制完整组件地址' });
     const copyFeedback = menu.locator('.draft-copy-feedback');
@@ -320,12 +343,13 @@ const repo = path.join(__dirname, '..');
       assert.deepEqual(await element.evaluate((el) => {
         const style = getComputedStyle(el);
         return [style.outlineColor, style.outlineStyle, style.outlineWidth, style.outlineOffset];
-      }), ['rgb(54, 139, 87)', 'solid', '2px', '2px'], '输入和操作浮框时，组件保持清晰的绿色轮廓');
+      }), ['rgb(200, 87, 130)', 'solid', '2px', '2px'], '输入和操作浮框时，组件保持草稿轮廓');
+      assert.match(await element.evaluate(el => getComputedStyle(el).boxShadow), /253, 187, 140/);
     };
     const assertDraftBounds = async () => {
       const rect = await menu.boundingBox();
       const viewport = page.viewportSize();
-      assert.ok(rect.x >= 11 && rect.y >= 11 && rect.x + rect.width <= viewport.width - 11 && rect.y + rect.height <= viewport.height - 11,
+      assert.ok(rect.x >= 12 && rect.y >= 12 && rect.x + rect.width <= viewport.width - 12 && rect.y + rect.height <= viewport.height - 12,
         `浮框应完整留在页面内：${JSON.stringify({ rect, viewport })}`);
       return rect;
     };
@@ -384,6 +408,14 @@ const repo = path.join(__dirname, '..');
       return rect.right <= innerWidth - 11 && rect.bottom <= innerHeight - 11;
     });
     await assertDraftBounds(); await assertDraftHighlight();
+    await page.keyboard.press('Tab');
+    assert.equal(await sendButton.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return el.getRootNode().activeElement === el && box.bottom <= innerHeight - 12;
+    }), true, '短窗口中用 Tab 移到发送按钮时，浮框内应滚动到按钮处');
+    await page.keyboard.press('Tab');
+    assert.equal(await menu.locator('.draft-close').evaluate(el =>
+      el.getRootNode().activeElement === el && el.getBoundingClientRect().top >= 12), true);
     await page.setViewportSize({ width: 1000, height: 720 });
     await page.keyboard.press('Escape'); await assertClean();
 
@@ -394,6 +426,11 @@ const repo = path.join(__dirname, '..');
     await dragDraftTo(450, 70, false);
     await page.keyboard.press('Escape'); await page.mouse.up(); await assertClean();
     await openDraft();
+    await draft.fill('字'.repeat(9000));
+    assert.equal(await menu.locator('.draft-length').isHidden(), true);
+    await draft.fill('字'.repeat(9001));
+    assert.equal(await menu.locator('.draft-length').innerText(), '9,001 / 10,000');
+    assert.equal(await menu.locator('.draft-length').isVisible(), true);
     await draft.fill('拖选这里的文字');
     const inputRect = await draft.boundingBox();
     const beforeSelection = await menu.boundingBox();
@@ -415,11 +452,13 @@ const repo = path.join(__dirname, '..');
     await cdp.send('Input.insertText', { text: '测试' });
     await draft.fill('调整按钮'); await page.keyboard.press('Shift+Enter'); await page.keyboard.type('second line');
     assert.equal(await draft.inputValue(), '调整按钮\nsecond line');
-    await page.screenshot({ path: path.join(repo, 'test-results/component-chatgpt-draft.png') });
+    await page.screenshot({ path: path.join(repo, 'test-results/c4/D/component-chatgpt-draft.png') });
     await page.evaluate(() => { fixture.holdChat = true; });
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => !!fixture.releaseChat);
     assert.equal(await sendButton.isDisabled(), true);
+    assert.equal(await sendButton.textContent(), '发送中…');
+    assert.equal(await menu.locator('.draft-status').textContent(), '正在打开编辑器…');
     assert.equal(await draft.getAttribute('readonly'), '');
     await assertDraftHighlight();
     await page.keyboard.press('Enter');
@@ -470,12 +509,12 @@ const repo = path.join(__dirname, '..');
       await page.emulateMedia({ colorScheme: scheme });
       await page.setViewportSize({ width: 320, height: 480 });
       await openDraft();
-      const bounds = await menu.boundingBox();
-      assert.ok(bounds.x >= 8 && bounds.x + bounds.width <= 312 && bounds.y >= 8 && bounds.y + bounds.height <= 472);
+      const bounds = await assertDraftBounds();
+      assert.equal(bounds.width, 296);
       assert.equal(await source.textContent(), await page.evaluate(() => fixture.sourceLocation));
       assert.equal(await source.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true, '长地址完整换行');
       assert.equal(await menu.locator('.arrow').isVisible(), false, '轻量便签保持完整圆角轮廓');
-      await page.screenshot({ path: path.join(repo, `test-results/component-task-${scheme}-narrow.png`) });
+      await page.screenshot({ path: path.join(repo, `test-results/c4/D/component-task-${scheme}-narrow.png`) });
       await menu.getByRole('button', { name: '关闭发送任务' }).click(); await assertClean();
     }
     await page.emulateMedia({ colorScheme: 'light' });
@@ -497,6 +536,6 @@ const repo = path.join(__dirname, '..');
     await assertDraftHighlight(page.locator('#label'));
     await page.keyboard.press('Escape'); await assertClean();
     assert.deepEqual(errors, []);
-    console.log('component interaction tests passed (green reference styles, props, source indices, mouse/keyboard, viewport edges, restoration and Shadow DOM)');
+    console.log('component interaction tests passed (C4 styles, props, source indices, mouse/keyboard, viewport edges, restoration and Shadow DOM)');
   } finally { await browser.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

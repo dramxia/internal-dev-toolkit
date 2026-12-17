@@ -95,8 +95,9 @@ async function fixtures() {
       assert.equal(await page.locator('#studentClassFilter').inputValue(), classId);
       assert.equal(await page.locator('#studentStageFilter').inputValue(), classId ? 'stage' : '');
       assert.equal(await page.locator('#studentGradeFilter').inputValue(), classId ? 'grade' : '');
-      const selected = page.locator('#teacherDuties button[aria-pressed="true"]');
+      const selected = page.locator('#teacherDuties button:not(.all-classes)[aria-pressed="true"]');
       await expect(selected).toHaveCount(classId ? 1 : 0);
+      await expect(page.locator('#teacherDuties .all-classes')).toHaveAttribute('aria-pressed', String(!classId));
       if (classId) assert.equal(await selected.textContent(), subject + ' · 小学三年级' + classId.slice(1) + '班');
       assert.equal(await page.evaluate(() => scopeUi.state.teacher.selectedTeacher.id), teacher);
       assert.equal(await page.locator('#studentSectionTitle').textContent(), (teacher === 'a' ? '甲老师' : '乙老师') + ' 的相关学生');
@@ -115,14 +116,14 @@ async function fixtures() {
       t.teacherPage = { current: 1, size: 10, total: 2, records: [{ id: 'a', name: '甲老师' }, { id: 'b', name: '乙老师' }] };
       await scopeUi.selectTeacher(t.teacherPage.records[0]);
     });
-    await page.locator('#teacherDuties button').first().click();
+    await page.locator('#teacherDuties button:not(.all-classes)').first().click();
     await check(page, { teacher: 'a', subject: '数学', classId: 'c1', student: '学生甲' });
     await switchTeacher(page, '乙老师');
     await check(page, { teacher: 'b', student: '学生丙' });
-    await expect(page.locator('#teacherDuties button')).toHaveText(['英语 · 小学三年级3班']);
+    await expect(page.locator('#teacherDuties button:not(.all-classes)')).toHaveText(['英语 · 小学三年级3班']);
     await switchTeacher(page, '甲老师');
     await expect(page.locator('#studentList .student-item-name')).toHaveText(['学生甲', '学生乙']);
-    await page.locator('#teacherDuties button').nth(1).click();
+    await page.locator('#teacherDuties button:not(.all-classes)').nth(1).click();
     await check(page, { teacher: 'a', subject: '语文', classId: 'c2', student: '学生乙' });
     // pagehide 保存后销毁整个文档，新页面从 chrome.storage.local 恢复。
     await page.close();
@@ -139,17 +140,17 @@ async function fixtures() {
     assert.equal(await page.locator('#studentCodeSearch').inputValue(), '2026');
 
     await page.evaluate(() => { window.holdStudents = true; });
-    await page.locator('#teacherDuties button').first().click();
+    await page.locator('#teacherDuties button:not(.all-classes)').first().click();
     await page.waitForFunction(() => Boolean(window.releaseStudents));
     await page.close();
     page = await openPanel();
     await check(page, { teacher: 'a', subject: '数学', classId: 'c1', student: '学生甲' });
-    await page.locator('#teacherDuties button').first().click();
+    await page.locator('#teacherDuties button:not(.all-classes)').first().click();
     await expect(page.locator('#studentList .student-item-name')).toHaveText(['学生甲', '学生乙']);
     await page.close();
     page = await openPanel();
     await expect(page.locator('#studentList .student-item-name')).toHaveText(['学生甲', '学生乙']);
-    await expect(page.locator('#teacherDuties button[aria-pressed="true"]')).toHaveCount(0);
+    await expect(page.locator('#teacherDuties button:not(.all-classes)[aria-pressed="true"]')).toHaveCount(0);
     assert.equal(await page.locator('#studentClassFilter').inputValue(), '');
     assert.equal(await page.locator('#studentSubjectFilter').inputValue(), '');
 
@@ -159,18 +160,18 @@ async function fixtures() {
     await page.close();
     page = await openPanel();
     await check(page, { teacher: 'b', student: '学生丙' });
-    await expect(page.locator('#teacherDuties button')).toHaveText(['英语 · 小学三年级3班']);
-    await page.locator('#teacherDuties button').click();
+    await expect(page.locator('#teacherDuties button:not(.all-classes)')).toHaveText(['英语 · 小学三年级3班']);
+    await page.locator('#teacherDuties button:not(.all-classes)').click();
     await check(page, { teacher: 'b', subject: '英语', classId: 'c3', student: '学生丙' });
     await page.close();
     page = await openPanel();
     await check(page, { teacher: 'b', subject: '英语', classId: 'c3', student: '学生丙' });
-    await page.locator('#teacherDuties button').click();
+    await page.locator('#teacherDuties button:not(.all-classes)').click();
     await check(page, { teacher: 'b', student: '学生丙' });
 
     // 关闭时位于“学生查教师”，回到“教师查学生”后补查未完成的标签筛选。
     await page.evaluate(() => { window.holdStudents = true; });
-    await page.locator('#teacherDuties button').click();
+    await page.locator('#teacherDuties button:not(.all-classes)').click();
     await page.waitForFunction(() => Boolean(window.releaseStudents));
     await page.locator('#modeStudentBtn').click();
     await page.close();

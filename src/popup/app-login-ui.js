@@ -23,11 +23,11 @@
     historyTenantFilter: 'appHistoryTenantFilter',
     historyClassFilter: 'appHistoryClassFilter',
     historyPager: 'appHistoryPager',
+    historyCount: 'appHistoryCount',
     history: 'appHistoryList',
   };
 
   const icons = {
-    login: '<svg class="icon-svg" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>',
     delete: '<svg class="icon-svg" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
   };
 
@@ -60,19 +60,7 @@
       .replace(/'/g, '&#39;');
   }
 
-  function debounce(fn, ms) {
-    let t = 0;
-    return (...args) => {
-      clearTimeout(t);
-      t = setTimeout(() => fn(...args), ms);
-    };
-  }
-
   const HISTORY_PAGE_SIZE = 5;
-
-  function setStatus(text, kind) {
-    ns.ui.toast(text, kind);
-  }
 
   function formatLoginError(error) {
     const message = String(error?.message || '').trim();
@@ -81,7 +69,7 @@
   }
 
   function getEditableText(el) {
-    return (el.textContent || '').replace(/ /g, ' ');
+    return (el.textContent || '').replace(/\u00a0/g, ' ');
   }
 
   function setEditableText(el, text) {
@@ -110,16 +98,16 @@
 
   function validateForm() {
     const form = readForm();
-    if (!form.siteUrl) {
-      setStatus('请输入站点地址', 'err');
+    if (!credentials.origin()) {
+      ns.ui.toast('请输入站点地址', 'err');
       return null;
     }
     if (!form.account || !form.password) {
-      setStatus('请输入账号和密码', 'err');
+      ns.ui.toast('请输入账号和密码', 'err');
       return null;
     }
     if (!state.selectedSchool) {
-      setStatus('请选择学校', 'err');
+      ns.ui.toast('请选择学校', 'err');
       return null;
     }
     return form;
@@ -127,6 +115,7 @@
 
   function setButtonsLoading(active, updateButton = true) {
     state.loading = active;
+    $('schoolSearch').disabled = active;
     if (!updateButton) return;
     const loginBtn = $('loginBtn');
     const labels = { login: '一键登录' };
@@ -138,52 +127,21 @@
   }
 
   // ── 凭据 ──
-  async function renderCredentials() {
-    try {
-      const res = await messages.sendToBackground({ type: 'APP_GET_CREDENTIALS' });
-      if (!res || !res.ok) return;
-      if ($('siteUrl')) $('siteUrl').value = res.siteUrl || '';
-      if ($('account')) $('account').value = res.account || '';
-      if ($('password')) $('password').value = res.password || '';
-    } catch (_) {}
+  let credentials;
+  function renderCredentials() {
+    return credentials.render();
   }
 
-  // ── Token ──
   let tokenEditor;
-  async function renderToken() {
-    const version = tokenEditor?.revision;
-    const tokenEl = $('tokenValue');
-    const tokenWrap = $('tokenWrap');
-    if (!tokenEl || !tokenWrap) return;
-
-    let tokenState = {
-      token: '',
-      updatedAt: 0,
-      user: null,
-      gradeName: '',
-      className: '',
-    };
-    try {
-      const res = await messages.sendToBackground({ type: 'APP_GET_TOKEN' });
-      if (res && res.ok) {
-        tokenState = {
-          token: res.token || '',
-          updatedAt: res.updatedAt || 0,
-          user: res.user || null,
-          gradeName: res.gradeName || '',
-          className: res.className || '',
-        };
-      }
-    } catch (_) {}
-
-    if (version === tokenEditor?.revision && !tokenEditor?.dirty) showToken(tokenState);
+  function renderToken() {
+    return tokenEditor.render();
   }
 
   function showToken(tokenState) {
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     lastSavedToken = tokenState.token || '';
-    if (document.activeElement !== tokenEl) {
+    if (tokenEl.textContent !== lastSavedToken) {
       setEditableText(tokenEl, lastSavedToken);
     }
     syncEditableState(tokenEl, tokenWrap, lastSavedToken);
@@ -194,7 +152,7 @@
       const updatedAt = tokenState.updatedAt
         ? new Date(tokenState.updatedAt).toLocaleString()
         : '未知';
-      if (updatedEl) updatedEl.textContent = `获取时间: ${updatedAt}`;
+      if (updatedEl) updatedEl.textContent = `更新于 ${updatedAt}`;
       if (copyBtn) copyBtn.disabled = false;
     } else {
       if (updatedEl) updatedEl.textContent = '';
@@ -212,7 +170,7 @@
         Array.isArray(u.roleNames) && u.roleNames.length ? u.roleNames.join('/') : '',
       ].filter(Boolean);
       if (parts.length) {
-        metaEl.textContent = parts.join(' · ');
+        metaEl.textContent = '当前学生 · ' + parts.join(' · ');
         metaEl.classList.remove('hidden');
       } else {
         metaEl.textContent = '';
@@ -234,77 +192,101 @@
     });
   }
 
+  let activeSchool = -1;
+  let loadingSchools = false;
+
   function renderSchoolList(records) {
     const list = $('schoolList');
     const empty = $('schoolEmpty');
-    if (!list || !empty) return;
-    list.innerHTML = '';
-    if (!records || !records.length) {
-      list.classList.add('hidden');
-      empty.classList.remove('hidden');
-      return;
-    }
-    empty.classList.add('hidden');
-    list.classList.remove('hidden');
-    for (const s of records) {
+    activeSchool = -1;
+    $('schoolSearch').removeAttribute('aria-activedescendant');
+    list.replaceChildren();
+    list.classList.toggle('hidden', !records.length);
+    empty.classList.toggle('hidden', Boolean(records.length));
+    empty.textContent = loadingSchools ? '正在加载学校…' : '未找到学校';
+    const options = document.createDocumentFragment();
+    for (const [index, school] of records.entries()) {
       const row = document.createElement('div');
-      row.className = 'list-item' + (state.selectedSchool?.tenantId === s.tenantId ? ' active' : '');
+      const selected = state.selectedSchool?.tenantId === school.tenantId;
+      row.id = 'appSchoolOption-' + index;
+      row.className = 'list-item' + (selected ? ' active' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(selected));
       row.innerHTML =
-        `<div class="list-item-content">` +
-        `<div class="list-item-title">${escapeHtml(s.tenantName || '(未命名)')}</div>` +
-        `<div class="list-item-meta">${escapeHtml(s.tenantId)}</div>` +
-        `</div>`;
-      row.addEventListener('mousedown', (e) => e.preventDefault()); // 防止失焦收起
-      row.addEventListener('click', () => selectSchool(s));
-      list.appendChild(row);
+        `<span class="list-item-title">${escapeHtml(school.tenantName || '(未命名)')}</span>` +
+        `<span class="list-item-meta">${escapeHtml(school.tenantId)}</span>`;
+      row.addEventListener('click', () => selectSchool(school));
+      options.appendChild(row);
     }
+    list.appendChild(options);
   }
 
+  let selectionRevision = 0;
   function selectSchool(school) {
+    if (!state.schools.includes(school)) return;
+    selectionRevision++;
     state.selectedSchool = school;
-    const search = $('schoolSearch');
-    if (search) search.value = school.tenantName || '';
+    $('schoolSearch').value = school.tenantName || '';
     collapseSchoolList();
   }
 
   function expandSchoolList() {
+    const search = $('schoolSearch');
     state.listOpen = true;
-    renderSchoolList(matchSchools($('schoolSearch')?.value || ''));
+    search.setAttribute('aria-expanded', 'true');
+    // 已选学校是回填值，重新展开时仍可看到其他学校。
+    renderSchoolList(matchSchools(search.value === state.selectedSchool?.tenantName ? '' : search.value));
   }
 
   function collapseSchoolList() {
     state.listOpen = false;
-    const list = $('schoolList');
-    const empty = $('schoolEmpty');
-    if (list) {
-      list.innerHTML = '';
-      list.classList.add('hidden');
-    }
-    if (empty) empty.classList.add('hidden');
+    const search = $('schoolSearch');
+    search.setAttribute('aria-expanded', 'false');
+    search.removeAttribute('aria-activedescendant');
+    $('schoolList').replaceChildren();
+    $('schoolList').classList.add('hidden');
+    $('schoolEmpty').classList.add('hidden');
+    search.value = state.selectedSchool?.tenantName || '';
   }
 
-  function onSchoolSearchBlur() {
-    // 延迟收起，留出点击事件触发时间
-    setTimeout(() => {
-      if (state.listOpen) collapseSchoolList();
-      // 若搜索框内容与已选学校不一致，回填已选学校名
-      const search = $('schoolSearch');
-      if (search && state.selectedSchool && search.value.trim() !== state.selectedSchool.tenantName) {
-        search.value = state.selectedSchool.tenantName || '';
-      }
-    }, 150);
+  function onSchoolKeyDown(event) {
+    if (event.isComposing) return;
+    const rows = $('schoolList').children;
+    if (event.key === 'Escape' && state.listOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      collapseSchoolList();
+    } else if (event.key === 'Enter' && rows[activeSchool]) {
+      event.preventDefault();
+      rows[activeSchool].click();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!state.listOpen) expandSchoolList();
+      if (!rows.length) return;
+      rows[activeSchool]?.classList.remove('highlighted');
+      const down = event.key === 'ArrowDown';
+      activeSchool = down ? (activeSchool + 1) % rows.length :
+        (activeSchool <= 0 ? rows.length - 1 : activeSchool - 1);
+      const option = rows[activeSchool];
+      option.classList.add('highlighted');
+      $('schoolSearch').setAttribute('aria-activedescendant', option.id);
+      option.scrollIntoView({ block: 'nearest' });
+    }
   }
 
   let schoolRevision = 0;
-  async function loadSchools() {
+  async function loadSchools(setStatus = ns.ui.feedback('appLogin')) {
     const revision = ++schoolRevision;
-    const siteUrl = ($('siteUrl')?.value || '').trim();
+    const siteUrl = credentials.origin();
     if (!siteUrl) {
+      loadingSchools = false;
       state.schools = [];
       state.selectedSchool = null;
       state.schoolsLoaded = false;
       return;
     }
+    loadingSchools = true;
+    if (state.listOpen) renderSchoolList([]);
     setStatus('加载学校列表...', '');
     try {
       const res = await messages.sendToBackground({
@@ -313,17 +295,19 @@
       });
       if (revision !== schoolRevision) return;
       if (!res || !res.ok) throw new Error(res?.error || '获取学校列表失败');
+      if (res.siteUrl && credentials.origin(res.siteUrl) !== siteUrl) throw new Error('学校列表站点已变更');
       state.schools = Array.isArray(res.schools) ? res.schools : [];
       state.schoolsLoaded = true;
-      // 默认选中「未来智慧学校AI平台」，无则选首条
+      // 从历史登录回填的学校优先，其次使用站点默认学校。
       const defaultName = res.defaultSchoolName;
       const target =
+        state.schools.find(s => s.tenantId === state.selectedSchool?.tenantId) ||
         state.schools.find((s) => s.tenantName === defaultName) ||
         state.schools[0] ||
         null;
       state.selectedSchool = target;
       const search = $('schoolSearch');
-      if (search && target) search.value = target.tenantName || '';
+      if (!state.listOpen || !search.value) search.value = target?.tenantName || '';
       setStatus('', '');
     } catch (err) {
       if (revision !== schoolRevision) return;
@@ -331,6 +315,11 @@
       state.selectedSchool = null;
       state.schoolsLoaded = false;
       setStatus(err.message, 'err');
+    } finally {
+      if (revision === schoolRevision) {
+        loadingSchools = false;
+        if (state.listOpen) expandSchoolList();
+      }
     }
   }
 
@@ -339,6 +328,13 @@
     if (state.loading) return;
     const form = formOverride || validateForm();
     if (!form) return;
+    if (!options.current) historyActions.cancel();
+    tokenEditor.cancelCopy();
+    const setStatus = options.feedback || ns.ui.feedback('appLogin');
+    const edit = ns.appLoginUi.editVersion;
+    const selected = selectionRevision;
+    const current = () => edit === ns.appLoginUi.editVersion && selected === selectionRevision &&
+      (!options.current || options.current());
     const updateMainButton = options.updateMainButton !== false;
     const refreshHistory = options.refreshHistory !== false;
     const shouldRecordHistory = options.recordHistory !== false;
@@ -346,9 +342,11 @@
     setStatus('', '');
     setButtonsLoading(true, updateMainButton);
     try {
+      if (!await credentials.save({ current, notify: setStatus }) || !current()) return;
       const res = await messages.sendToBackground({
         type: 'APP_LOGIN',
         payload: {
+          editedAt: ns.ui.editTime(),
           siteUrl: form.siteUrl,
           account: form.account,
           password: form.password,
@@ -357,15 +355,19 @@
           recordHistory: shouldRecordHistory,
         },
       });
+      if (!current()) return;
       if (!res || !res.ok) throw new Error(res?.error || '登录失败');
+      credentials.accept();
       await renderToken();
+      if (!current()) return;
       if (refreshHistory) {
         if (shouldRecordHistory) state.historyPage = 1;
         await renderHistory();
       }
     } catch (err) {
+      if (!current()) return;
       await renderToken();
-      setStatus(formatLoginError(err), 'err');
+      if (current()) setStatus(formatLoginError(err), 'err');
     } finally {
       setButtonsLoading(false, updateMainButton);
     }
@@ -430,40 +432,38 @@
   function renderHistoryPager(page) {
     const pager = $('historyPager');
     if (!pager) return;
-    pager.innerHTML = '';
-    if (!page || page.totalPages <= 1) {
-      pager.classList.add('hidden');
-      return;
-    }
-    pager.classList.remove('hidden');
-    const addButton = (label, targetPage, disabled, active, ariaLabel) => {
+    $('historyCount').textContent = `APP 登录历史（${page?.total || 0} 条）`;
+    pager.replaceChildren();
+    pager.classList.toggle('hidden', !page?.totalPages);
+    if (!page?.totalPages) return;
+    const { current, totalPages } = page;
+    const go = target => {
+      state.historyPage = target;
+      renderHistory();
+    };
+    const addButton = (label, target) => {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'pager-btn' + (active ? ' active' : '');
+      button.className = 'pager-btn';
       button.textContent = label;
-      button.disabled = disabled;
-      button.setAttribute('aria-label', ariaLabel);
-      if (active) button.setAttribute('aria-current', 'page');
-      if (!disabled && !active) {
-        button.addEventListener('click', () => {
-          state.historyPage = targetPage;
-          renderHistory();
-        });
-      }
+      button.disabled = target < 1 || target > totalPages;
+      button.addEventListener('click', () => go(target));
       pager.appendChild(button);
     };
-
-    addButton('‹', page.current - 1, page.current <= 1, false, '上一页');
-    const start = Math.max(1, Math.min(page.current - 2, page.totalPages - 4));
-    const end = Math.min(page.totalPages, start + 4);
-    for (let pageNumber = start; pageNumber <= end; pageNumber += 1) {
-      addButton(String(pageNumber), pageNumber, false, pageNumber === page.current, `第 ${pageNumber} 页`);
-    }
-    addButton('›', page.current + 1, page.current >= page.totalPages, false, '下一页');
-    const info = document.createElement('span');
+    addButton('上一页', current - 1);
+    const info = document.createElement(totalPages > 1 ? 'select' : 'span');
     info.className = 'pager-info';
-    info.textContent = `共 ${page.total} 条`;
+    if (totalPages > 1) {
+      info.setAttribute('aria-label', '选择历史页码');
+      for (let i = 1; i <= totalPages; i++) {
+        info.add(new Option(`第 ${i} / ${totalPages} 页`, String(i), false, i === current));
+      }
+      info.addEventListener('change', () => go(Number(info.value)));
+    } else {
+      info.textContent = '第 1 / 1 页';
+    }
     pager.appendChild(info);
+    addButton('下一页', current + 1);
   }
 
   function setHistoryFilterOptions(select, allLabel, options, selectedValue) {
@@ -515,16 +515,25 @@
     if (classSelect) classSelect.disabled = !scopedOptions.classes.length;
   }
 
+  let historyActions;
+  let historyRevision = 0;
   async function renderHistory() {
+    const revision = ++historyRevision;
     const wrap = $('history');
     if (!wrap) return;
 
-    let records = [];
-    try {
-      const res = await messages.sendToBackground({ type: 'APP_GET_HISTORY' });
-      if (res && res.ok && Array.isArray(res.records)) records = res.records;
-    } catch (_) {}
-
+    if (wrap.querySelector('.history-retry')) {
+      wrap.innerHTML = '<div class="recent-empty" role="status">正在读取历史记录…</div>';
+    }
+    const records = await ns.ui.readHistory('APP_GET_HISTORY');
+    if (revision !== historyRevision) return;
+    if (!records) {
+      $('historyCount').textContent = 'APP 登录历史';
+      $('historyFilters').classList.add('hidden');
+      $('historyPager').classList.add('hidden');
+      ns.ui.showHistoryError(wrap, renderHistory);
+      return;
+    }
     renderHistoryFilters(records);
     const filteredRecords = filterHistoryRecords(records, {
       tenantKey: state.historyTenantKey,
@@ -549,6 +558,8 @@
     for (const r of page.records) {
       const row = document.createElement('div');
       row.className = 'recent-item fade-in';
+      row.dataset.revision = revision;
+      row.dataset.at = r.at || 0;
       const time = r.at ? new Date(r.at).toLocaleString() : '';
       const titleName = r.username || r.account || '(未知账号)';
       const tenant = r.tenantName || '';
@@ -570,7 +581,7 @@
         `<div class="recent-item-time">${escapeHtml(metaParts.join(' · '))}</div>` +
         `</div>` +
         `<div class="recent-item-actions">` +
-        `<button class="recent-action-btn" data-action="login" ${dataAttrs} title="一键登录">${icons.login}</button>` +
+        `<button class="recent-action-btn" data-action="login" ${dataAttrs} title="一键登录">登录</button>` +
         `<button class="recent-action-btn danger" data-action="delete" ${dataAttrs} title="删除记录">${icons.delete}</button>` +
         `</div>`;
       wrap.appendChild(row);
@@ -578,17 +589,13 @@
   }
 
   async function findHistoryRecord(siteUrl, account, tenantId) {
-    try {
-      const res = await messages.sendToBackground({ type: 'APP_GET_HISTORY' });
-      const records = res && res.ok && Array.isArray(res.records) ? res.records : [];
-      return records.find((r) =>
-        (r.siteUrl || '') === siteUrl &&
-        (r.account || '') === account &&
-        (r.tenantId || '') === tenantId
-      ) || null;
-    } catch (_) {
-      return null;
-    }
+    const records = await ns.ui.readHistory('APP_GET_HISTORY');
+    if (!records) return undefined;
+    return records.find((r) =>
+      (r.siteUrl || '') === siteUrl &&
+      (r.account || '') === account &&
+      (r.tenantId || '') === tenantId
+    ) || null;
   }
 
   async function onHistoryClick(e) {
@@ -602,27 +609,22 @@
     const tenantName = btn.dataset.tenantName || '';
     if (!action) return;
 
+    if (state.loading) return;
+    const key = JSON.stringify([siteUrl, account, tenantId]);
     if (action === 'delete') {
-      if (state.loading) return;
-      try {
-        await messages.sendToBackground({
-          type: 'APP_DELETE_HISTORY',
-          payload: { siteUrl, account, tenantId },
-        });
-        setStatus('已删除历史记录', 'ok');
-        await renderHistory();
-      } catch (err) {
-        setStatus(`删除失败: ${err.message}`, 'err');
-      }
-      return;
+      return historyActions.remove(btn, key, {
+        type: 'APP_DELETE_HISTORY', payload: { siteUrl, account, tenantId },
+      });
     }
 
     if (action !== 'login') return;
     if (!account || !tenantId) {
-      setStatus('历史记录缺少账号或学校', 'err');
+      ns.ui.toast('历史记录缺少账号或学校', 'err');
       return;
     }
-    if (state.loading) return;
+    const request = historyActions.begin(btn, key);
+    if (!request) return;
+    const setStatus = ns.ui.feedback('appLogin');
 
     const originalHtml = btn.innerHTML;
     const originalAriaLabel = btn.getAttribute('aria-label');
@@ -632,34 +634,7 @@
     btn.setAttribute('aria-label', '登录中');
     btn.innerHTML = '<span class="spinner" aria-hidden="true"></span>';
 
-    try {
-      const revision = schoolRevision;
-      const view = ns.workspaceUi?.viewVersion;
-      const record = await findHistoryRecord(siteUrl, account, tenantId);
-      if (state.loading || revision !== schoolRevision || view !== ns.workspaceUi?.viewVersion) return;
-      if (!record?.password) {
-        setStatus('历史记录缺少密码，请重新填写后登录', 'err');
-        return;
-      }
-
-      const form = {
-        siteUrl: record.siteUrl || siteUrl,
-        account: record.account || account,
-        password: record.password,
-      };
-      fillForm(form);
-      state.selectedSchool = {
-        tenantId: record.tenantId || tenantId,
-        tenantName: record.tenantName || tenantName,
-      };
-      const search = $('schoolSearch');
-      if (search) search.value = state.selectedSchool.tenantName || '';
-      await handleLogin(form, {
-        updateMainButton: false,
-        refreshHistory: false,
-        recordHistory: false,
-      });
-    } finally {
+    request.restore = () => {
       btn.disabled = false;
       btn.classList.remove('is-loading');
       btn.removeAttribute('aria-busy');
@@ -669,6 +644,52 @@
         btn.setAttribute('aria-label', originalAriaLabel);
       }
       btn.innerHTML = originalHtml;
+    };
+    try {
+      const revision = schoolRevision;
+      const edit = ns.appLoginUi.editVersion;
+      const selected = selectionRevision;
+      const record = await findHistoryRecord(siteUrl, account, tenantId);
+      if (state.loading || edit !== ns.appLoginUi.editVersion || selected !== selectionRevision ||
+          revision !== schoolRevision || !request.current()) return;
+      if (record === undefined) return setStatus('历史记录读取失败，请重试', 'err');
+      if (!record || Number(btn.closest('.recent-item').dataset.at) !== (record.at || 0)) {
+        setStatus(record ? '历史记录已变更，请重新选择' : '历史记录已删除，请重新选择', 'err');
+        return renderHistory();
+      }
+      if (!record.password) {
+        setStatus('历史记录缺少密码，请重新填写后登录', 'err');
+        return;
+      }
+
+      const form = {
+        siteUrl: record.siteUrl || siteUrl,
+        account: record.account || account,
+        password: record.password,
+      };
+      // 历史账号可属于其他站点，正在请求的旧学校列表应随之失效。
+      schoolRevision++;
+      loadingSchools = false;
+      if (form.siteUrl !== $('siteUrl').value.trim()) {
+        state.schools = [];
+        state.schoolsLoaded = false;
+      }
+      credentials.replace(form);
+      state.selectedSchool = {
+        tenantId: record.tenantId || tenantId,
+        tenantName: record.tenantName || tenantName,
+      };
+      const search = $('schoolSearch');
+      if (search) search.value = state.selectedSchool.tenantName || '';
+      await handleLogin(form, {
+        current: request.current,
+        feedback: setStatus,
+        updateMainButton: false,
+        refreshHistory: false,
+        recordHistory: false,
+      });
+    } finally {
+      request.finish();
     }
   }
 
@@ -684,40 +705,64 @@
         const showing = passwordEl.type === 'text';
         passwordEl.type = showing ? 'password' : 'text';
         pwdToggle.textContent = showing ? '显示' : '隐藏';
+        pwdToggle.setAttribute('aria-pressed', String(!showing));
       });
     }
 
-    // 站点地址变更：清空学校缓存，重新加载
-    const siteUrlEl = $('siteUrl');
-    if (siteUrlEl) {
-      siteUrlEl.addEventListener('change', () => {
-        state.schools = [];
-        state.selectedSchool = null;
-        state.schoolsLoaded = false;
-        const search = $('schoolSearch');
-        if (search) search.value = '';
-        loadSchools();
-      });
-    }
+    $('siteUrl').addEventListener('change', () => {
+      if (!state.schoolsLoaded && !loadingSchools) loadSchools();
+    });
 
     // 学校搜索框
     const schoolSearch = $('schoolSearch');
     if (schoolSearch) {
+      schoolSearch.setAttribute('role', 'combobox');
+      schoolSearch.setAttribute('aria-autocomplete', 'list');
+      schoolSearch.setAttribute('aria-controls', 'appSchoolList');
+      schoolSearch.setAttribute('aria-expanded', 'false');
+      $('schoolList').setAttribute('role', 'listbox');
+      $('schoolList').addEventListener('mousedown', event => event.preventDefault());
+      $('schoolEmpty').setAttribute('role', 'status');
       schoolSearch.addEventListener('focus', () => {
-        if (!state.schools.length) {
-          loadSchools();
-          return;
-        }
+        expandSchoolList();
+        if (!state.schoolsLoaded && !loadingSchools) loadSchools();
+      });
+      schoolSearch.addEventListener('click', () => {
+        if (!state.listOpen) expandSchoolList();
+      });
+      schoolSearch.addEventListener('input', () => {
+        selectionRevision++;
         expandSchoolList();
       });
-      schoolSearch.addEventListener('input', debounce(() => {
-        if (!state.schools.length) return;
-        renderSchoolList(matchSchools(schoolSearch.value || ''));
-      }, 300));
-      schoolSearch.addEventListener('blur', onSchoolSearchBlur);
+      schoolSearch.addEventListener('keydown', onSchoolKeyDown);
+      // 鼠标和触摸生成的兼容 mousedown 均先于失焦。让浏览器先确定点击目标，
+      // 再移除占位列表。拖出松开或控件停用时可能没有 click。
+      let outsidePress;
+      function finishPress() {
+        if (!outsidePress) return;
+        outsidePress = null;
+        if (state.listOpen) collapseSchoolList();
+      }
+      document.addEventListener('mousedown', event => {
+        if (!state.listOpen || event.target === schoolSearch || $('schoolList').contains(event.target)) return;
+        outsidePress = event;
+      }, true);
+      document.addEventListener('mouseup', () => {
+        const press = outsidePress;
+        if (press) requestAnimationFrame(() => {
+          if (press === outsidePress) finishPress();
+        });
+      }, true);
+      document.addEventListener('click', finishPress, true);
+      document.addEventListener('pointercancel', finishPress, true);
+      window.addEventListener('blur', finishPress);
+      schoolSearch.addEventListener('blur', () => {
+        if (!outsidePress) collapseSchoolList();
+      });
     }
 
     $('loginBtn')?.addEventListener('click', () => handleLogin());
+    historyActions = ns.ui.createHistoryActions($('history'), () => historyRevision, 'appLoginHistory', renderHistory);
     $('history')?.addEventListener('click', onHistoryClick);
     $('historyTenantFilter')?.addEventListener('change', (event) => {
       state.historyTenantKey = event.target.value || '';
@@ -731,20 +776,6 @@
       renderHistory();
     });
 
-    $('copyTokenBtn')?.addEventListener('click', async () => {
-      try {
-        const res = await messages.sendToBackground({ type: 'APP_GET_TOKEN' });
-        const token = res?.token || '';
-        if (!token) {
-          setStatus('暂无 Token', 'err');
-          return;
-        }
-        await navigator.clipboard.writeText(token);
-        setStatus('Token 已复制', 'ok');
-      } catch (err) {
-        setStatus(`复制失败: ${err.message}`, 'err');
-      }
-    });
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     if (tokenEl && tokenWrap) {
@@ -752,15 +783,23 @@
         syncEditableState(tokenEl, tokenWrap, getEditableText(tokenEl).trim());
       });
       tokenEditor = ns.ui.bindTokenEditor({
-        input: tokenEl, saved: () => lastSavedToken, apply: showToken,
+        clearButton: $('appClearTokenToolBtn'), show: showToken,
+        copyButton: $('copyTokenBtn'), getType: 'APP_GET_TOKEN', storageKey: 'appLoginToken',
+        credentials, input: tokenEl, saved: () => lastSavedToken, apply: showToken,
         saveType: 'APP_SAVE_TOKEN', clearType: 'APP_CLEAR_TOKEN',
       });
-      $('appClearTokenToolBtn')?.addEventListener('click', async () => {
-        setEditableText(tokenEl, '');
-        tokenEl.dispatchEvent(new Event('input'));
-        await tokenEditor.save();
-      });
     }
+  }
+
+  function resetSchools() {
+    schoolRevision++;
+    loadingSchools = false;
+    activationPromise = null;
+    state.schools = [];
+    state.selectedSchool = null;
+    state.schoolsLoaded = false;
+    $('schoolSearch').value = '';
+    collapseSchoolList();
   }
 
   async function init() {
@@ -768,25 +807,29 @@
     initialized = true;
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || !changes.pluginListRevision) return;
-      schoolRevision++;
-      activationPromise = null;
-      state.schools = [];
-      state.selectedSchool = null;
-      state.schoolsLoaded = false;
-      $('schoolSearch').value = '';
-      $('schoolList').replaceChildren();
-      collapseSchoolList();
+      resetSchools();
+    });
+    credentials = ns.ui.bindCredentialEditor({
+      $, readForm, fillForm, getType: 'APP_GET_CREDENTIALS', saveType: 'APP_SAVE_CREDENTIALS',
+      busy: () => state.loading,
+      invalidate(siteChanged) {
+        tokenEditor?.reset();
+        showToken({});
+        if (siteChanged) resetSchools();
+      },
     });
     bindEvents();
+    ns.workspaceUi?.registerBeforeLeave('app-history', historyActions.cancel);
     ns.workspaceUi?.registerBeforeLeave('app-token', () => tokenEditor?.leave());
-    await Promise.all([renderCredentials(), renderToken(), renderHistory()]);
+    await Promise.all([renderCredentials().then(renderToken), renderHistory()]);
   }
 
-  function activate() {
+  function activate(workspace, feedback) {
     if (activationPromise) return activationPromise;
     activationPromise = (async () => {
-      const siteUrl = ($('siteUrl')?.value || '').trim();
-      if (siteUrl) await loadSchools();
+      const siteUrl = credentials.origin();
+      if (state.schoolsLoaded || loadingSchools) return;
+      if (siteUrl) await loadSchools(feedback);
     })();
     return activationPromise;
   }
@@ -794,8 +837,8 @@
   ns.appLoginUi = {
     init,
     activate,
-    flushPersistedState: () => tokenEditor?.flush(),
-    get editVersion() { return tokenEditor?.revision || 0; },
+    flushPersistedState: () => credentials?.flush(tokenEditor),
+    get editVersion() { return (credentials?.revision || 0) + (tokenEditor?.revision || 0); },
     renderToken,
     renderCredentials,
     renderHistory,

@@ -4,2949 +4,67 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>内部开发工具箱</title>
-  <style>
-
-    /* ─────────────────────────────────────────
-       TOKENS — organic meadow / morning light
-       晨野草地：低饱和、高漫射、带光合清爽感
-    ───────────────────────────────────────── */
-    :root {
-      /* 草地主视觉：早晨柔光下的青草 */
-      --sage-50:  #F0F5EE;
-      --sage-100: #EAF2E8;
-      --sage-200: #D8E5D4;
-      --sage-300: #B5CCAF;
-      --sage-400: #8AB291;
-      --sage-500: #4A7C59;
-      --sage-600: #3F6B4E;
-      --sage-700: #2F5340;
-      /* 露水青：次级强调 */
-      --mint-50:  #F2F7F3;
-      --mint-100: #E2EBE0;
-      --mint-300: #B7D2BF;
-      --mint-400: #6E8C7F;
-      /* 晨光金：克制的暖强调 */
-      --gold-300: #EBD9A8;
-      --gold-400: #D9BC7A;
-      --gold-500: #C0A05E;
-
-      /* 晨露画布底色 */
-      --surface:  #F7F9F5;
-      --panel:    #FDFEFC;
-      --border:   rgba(74, 124, 89, 0.12);
-      --border-strong: rgba(74, 124, 89, 0.28);
-
-      /* 墨色文字：取自树影与湿润泥土 */
-      --text-1:   #1C2E20;
-      --text-2:   #46584B;
-      --text-3:   #72826F;
-      --text-inv: #FAFCF8;
-
-      --success:  #4A7C59;
-      --success-bg: rgba(104, 159, 119, 0.15);
-      --error:    #B0552F;
-      --error-bg: rgba(176, 85, 47, 0.08);
-      --warn:     #96702B;
-      --warn-bg:  rgba(217, 188, 122, 0.16);
-
-      --radius-sm: 10px;
-      --radius-md: 16px;
-      --radius-lg: 22px;
-      --radius-xl: 28px;
-
-      /* 自然光晕：半径 >24px、扩散极低、带草绿漫射 */
-      --shadow-sm:  0 1px 2px rgba(28, 46, 32, .04), 0 8px 24px rgba(74, 124, 89, .07);
-      --shadow-md:  0 2px 6px rgba(28, 46, 32, .04), 0 18px 40px rgba(74, 124, 89, .10);
-      --shadow-lg:  0 4px 10px rgba(28, 46, 32, .05), 0 28px 64px rgba(63, 107, 78, .14);
-
-      --tab-h: 44px;
-      --icon-action: 14px;
-      --icon-stroke: 1.5;
-
-      /* 物理动效：Apple 级缓动 */
-      --ease-spring: cubic-bezier(.16, 1, .3, 1);
-      --ease-breathe: cubic-bezier(.37, .01, .22, 1);
-      --dur-fast: .16s;
-      --dur-med: .28s;
-    }
-
-    /* ─── Reset ─── */
-    *, *::before, *::after { margin:0; padding:0; box-sizing:border-box; }
-
-    /* 隐藏弹窗外层滚动条（内部 .list 的细滚动条不受影响） */
-    html, body {
-      width: 100%;
-      min-height: 100%;
-      scrollbar-width: none;
-      -ms-overflow-style: none;
-    }
-    html::-webkit-scrollbar,
-    body::-webkit-scrollbar { width: 0; height: 0; display: none; }
-
-    body {
-      width: 100%;
-      min-width: 0;
-      min-height: 100dvh;
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-      /* 晨雾草地：左上破晓冷绿，右下斜阳暖金 */
-      background:
-        radial-gradient(140% 100% at -10% -20%, rgba(104, 159, 119, .18) 0%, rgba(104, 159, 119, 0) 55%),
-        radial-gradient(120% 90% at 110% 115%, rgba(217, 188, 122, .14) 0%, rgba(217, 188, 122, 0) 52%),
-        var(--surface);
-      color: var(--text-1);
-      font-size: 13px;
-      line-height: 1.5;
-      -webkit-font-smoothing: antialiased;
-      overflow-x: hidden;
-    }
-    /* 纸纤维噪点：极低透明度，近看可见的细腻颗粒 */
-    body::before {
-      content: '';
-      position: fixed;
-      inset: 0;
-      z-index: 0;
-      pointer-events: none;
-      opacity: .05;
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
-    }
-    /* 透过树冠的一线晨光：页面右上斜照的暖金光束 */
-    body::after {
-      content: '';
-      position: fixed;
-      top: -18%;
-      right: -32%;
-      width: 88%;
-      height: 46%;
-      z-index: 0;
-      pointer-events: none;
-      background: radial-gradient(closest-side, rgba(235, 217, 168, .3), rgba(235, 217, 168, 0) 72%);
-      transform: rotate(-8deg);
-    }
-    body > * { position: relative; z-index: 1; }
-
-    .icon-svg {
-      display: block;
-      width: var(--icon-action);
-      height: var(--icon-action);
-      flex-shrink: 0;
-      fill: none;
-      stroke: currentColor;
-      stroke-width: var(--icon-stroke);
-      stroke-linecap: round;
-      stroke-linejoin: round;
-    }
-
-    /* ────────────────────────────────────────
-       WORKSPACE SHELL — 杂志刊头 + 不对称任务坞
-    ──────────────────────────────────────── */
-    /* 内容由 workspace-main 滚动；外层裁切装饰，避免聚焦卡片时整页横向偏移。 */
-    html, body { height: 100%; min-height: 100%; overflow: clip; }
-    body {
-      display: grid;
-      grid-template-rows: auto minmax(0, 1fr) auto;
-      background:
-        radial-gradient(140% 100% at -10% -20%, rgba(104, 159, 119, .18) 0%, rgba(104, 159, 119, 0) 55%),
-        radial-gradient(120% 90% at 110% 115%, rgba(217, 188, 122, .14) 0%, rgba(217, 188, 122, 0) 52%),
-        var(--surface);
-    }
-    body.utility-open { grid-template-rows: auto minmax(0, 1fr); }
-
-    /* 刊头：大号衬线标题 + 虚线附注章，右上一缕斜阳 */
-    .workspace-header {
-      position: relative;
-      z-index: 30;
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr) auto;
-      grid-template-rows: 40px 24px;
-      align-items: center;
-      column-gap: 12px;
-      padding: 13px 16px 11px;
-      border-bottom: 1px solid var(--border);
-      background: rgba(247, 249, 245, .82);
-      backdrop-filter: blur(12px) saturate(1.05);
-    }
-    .workspace-header::after {
-      content: '';
-      position: absolute;
-      top: -34px;
-      right: -56px;
-      width: 200px;
-      height: 120px;
-      pointer-events: none;
-      background: radial-gradient(closest-side, rgba(235, 217, 168, .42), rgba(235, 217, 168, 0) 70%);
-      transform: rotate(-10deg);
-    }
-    .workspace-brand {
-      grid-row: 1 / 3;
-      position: relative;
-      display: grid;
-      place-items: center;
-      width: 44px;
-      height: 44px;
-      border-radius: 14px;
-      background: linear-gradient(150deg, var(--sage-500), var(--sage-600));
-      color: var(--text-inv);
-      font-family: 'Fraunces', Georgia, serif;
-      font-size: 13px;
-      font-weight: 600;
-      letter-spacing: .04em;
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .2), 0 12px 28px rgba(63, 107, 78, .26);
-    }
-    /* 品牌印章外的细描金环 */
-    .workspace-brand::after {
-      content: '';
-      position: absolute;
-      inset: -4px;
-      border: 1px solid var(--border-strong);
-      border-radius: 17px;
-      opacity: .55;
-      pointer-events: none;
-    }
-    .workspace-back {
-      grid-row: 1 / 3;
-      width: 44px;
-      height: 44px;
-      border: 1px solid var(--border);
-      border-radius: 50%;
-      background: var(--panel);
-      color: var(--sage-700);
-      font: inherit;
-      font-size: 20px;
-      cursor: pointer;
-      transition: background var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
-    }
-    .workspace-back:hover {
-      background: var(--sage-50);
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow-sm);
-    }
-    .workspace-back[hidden] { display: none; }
-    .utility-open .workspace-brand { display: none; }
-    .workspace-heading { min-width: 0; align-self: end; }
-    .workspace-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-    .workspace-title {
-      overflow: hidden;
-      color: var(--text-1);
-      font-family: 'Fraunces', 'Inter', Georgia, serif;
-      font-size: 21px;
-      font-weight: 600;
-      letter-spacing: -.01em;
-      line-height: 1.1;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    /* 项目附注：虚线小章，与状态药丸拉开材质层级 */
-    .workspace-project {
-      flex-shrink: 0;
-      padding: 3px 9px;
-      border: 1px dashed var(--border-strong);
-      border-radius: 999px;
-      background: transparent;
-      color: var(--sage-600);
-      font-size: 9.5px;
-      font-weight: 600;
-      letter-spacing: .06em;
-      line-height: 1.4;
-    }
-    .workspace-status {
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 3px 8px;
-      border-radius: 999px;
-      background: var(--success-bg);
-      color: var(--success);
-      font-size: 9.5px;
-      font-weight: 600;
-      line-height: 1.4;
-    }
-    .workspace-status::before {
-      content: '';
-      width: 4px;
-      height: 4px;
-      border-radius: 50%;
-      background: currentColor;
-    }
-    .workspace-status:empty { display: none; }
-    .workspace-path {
-      grid-column: 2;
-      align-self: start;
-      overflow: hidden;
-      color: var(--text-3);
-      font-size: 10.5px;
-      letter-spacing: .05em;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .workspace-header-actions {
-      grid-column: 3;
-      grid-row: 1 / 3;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .workspace-icon-btn {
-      display: grid;
-      place-items: center;
-      width: 34px;
-      height: 34px;
-      padding: 0;
-      border: 1px solid transparent;
-      border-radius: 50%;
-      background: transparent;
-      color: var(--text-2);
-      cursor: pointer;
-      transition: background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
-    }
-    .workspace-icon-btn:hover {
-      border-color: var(--border);
-      background: var(--panel);
-      color: var(--sage-700);
-      box-shadow: var(--shadow-sm), 0 0 0 4px var(--success-bg);
-    }
-    .workspace-icon-btn[hidden] { display: none; }
-    .workspace-icon-btn svg,
-    .workspace-dock-icon svg {
-      width: 17px;
-      height: 17px;
-      fill: none;
-      stroke: currentColor;
-      stroke-width: var(--icon-stroke);
-      stroke-linecap: round;
-      stroke-linejoin: round;
-    }
-
-    .workspace-main {
-      min-height: 0;
-      overflow-x: hidden;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      scrollbar-width: none;
-      -ms-overflow-style: none;
-    }
-    .workspace-main::-webkit-scrollbar {
-      width: 0;
-      height: 0;
-      display: none;
-    }
-
-    /* 不对称任务坞：首项高栏图标 + 余项横向索引编号，打破均分网格 */
-    .workspace-dock {
-      position: relative;
-      z-index: 35;
-      display: grid;
-      grid-template-columns: 1.5fr 1fr 1fr;
-      grid-template-rows: repeat(2, 34px);
-      gap: 6px;
-      min-width: 0;
-      padding: 8px 12px 12px;
-      overflow-x: auto;
-      border-top: 1px solid var(--border);
-      background: rgba(247, 249, 245, .86);
-      backdrop-filter: blur(12px) saturate(1.05);
-      scrollbar-width: none;
-      counter-reset: dock-index;
-    }
-    .workspace-dock.is-scrollable {
-      grid-auto-flow: column;
-      grid-auto-columns: 88px;
-      grid-template-columns: none;
-      grid-template-rows: 56px;
-    }
-    .workspace-dock.is-scrollable .workspace-dock-item:first-child {
-      grid-row: auto;
-      flex-direction: row;
-      padding: 0 10px;
-    }
-    .workspace-dock::-webkit-scrollbar { display: none; }
-    .utility-open .workspace-dock { display: none; }
-    .workspace-dock-item {
-      counter-increment: dock-index;
-      position: relative;
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      min-width: 0;
-      padding: 0 10px;
-      border: 1px solid transparent;
-      border-radius: var(--radius-sm);
-      background: transparent;
-      color: var(--text-3);
-      font-family: inherit;
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: .02em;
-      cursor: pointer;
-      transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
-    }
-    .workspace-dock-item:first-child {
-      grid-row: 1 / 3;
-      flex-direction: column;
-      justify-content: center;
-      gap: 4px;
-      padding: 6px;
-    }
-    .workspace-dock-item:first-child .workspace-dock-icon svg {
-      width: 21px;
-      height: 21px;
-    }
-    .workspace-dock-item::after {
-      content: counter(dock-index, decimal-leading-zero);
-      margin-left: auto;
-      font-family: 'Fraunces', Georgia, serif;
-      font-size: 10px;
-      font-weight: 500;
-      letter-spacing: .08em;
-      color: var(--text-3);
-      opacity: .75;
-      transition: color var(--dur-fast), opacity var(--dur-fast);
-    }
-    .workspace-dock-item:first-child::after { margin-left: 0; }
-    .workspace-dock-item:hover {
-      background: var(--sage-50);
-      color: var(--sage-700);
-    }
-    .workspace-dock-item.active {
-      border-color: var(--border);
-      background: var(--panel);
-      color: var(--sage-700);
-      box-shadow: var(--shadow-sm), 0 0 0 4px var(--success-bg);
-    }
-    .workspace-dock-item.active::after { color: var(--sage-500); opacity: 1; }
-    .workspace-dock-icon { display: grid; place-items: center; }
-    .workspace-dock-item.active .workspace-dock-icon svg { color: var(--sage-600); }
-
-    /* ────────────────────────────────────────
-       PANELS — 杂志式面板切换
-    ──────────────────────────────────────── */
-    .panels {
-      padding: 20px 16px 26px;
-    }
-
-    .panel { display: none; }
-    .panel.active { display: block; }
-
-    /* 主内容动画留在滚动容器内，不能进入覆盖任务坞的浏览器 top layer。 */
-    .workspace-main {
-      position: relative;
-      z-index: 1;
-      isolation: isolate;
-    }
-
-    @keyframes panelFadeIn {
-      from { opacity: 0; transform: translateY(10px); }
-      to   { opacity: 1; transform: translateY(0); }
-    }
-
-    /* ────────────────────────────────────────
-       SECTION BLOCKS — 轻盈分区卡（无侧边强调条）
-    ──────────────────────────────────────── */
-    .section-block {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      overflow: hidden;
-      margin-bottom: 14px;
-      box-shadow: var(--shadow-sm);
-      transition: box-shadow var(--dur-med) var(--ease-breathe);
-    }
-    .section-block:last-child { margin-bottom: 0; }
-    .section-block:hover { box-shadow: var(--shadow-md); }
-
-    .section-header {
-      padding: 14px 18px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      cursor: pointer;
-      user-select: none;
-      transition: background var(--dur-fast) var(--ease-breathe);
-    }
-    .section-header:hover { background: var(--sage-50); }
-
-    .section-header-left {
-      display: flex;
-      align-items: center;
-      gap: 11px;
-    }
-    .section-icon {
-      width: 32px; height: 32px;
-      border-radius: 50%;
-      display: flex; align-items: center; justify-content: center;
-      font-size: 16px;
-      flex-shrink: 0;
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6);
-    }
-    .section-icon svg {
-      width: 16px; height: 16px;
-      fill: none;
-      stroke: currentColor;
-      stroke-width: var(--icon-stroke);
-      stroke-linecap: round;
-      stroke-linejoin: round;
-    }
-    .section-icon.green  { background: var(--sage-100); color: var(--sage-600); }
-    .section-icon.mint   { background: var(--mint-100); color: var(--mint-400); }
-
-    .section-header-title {
-      font-size: 13px;
-      font-weight: 600;
-      color: var(--text-1);
-      letter-spacing: .02em;
-    }
-
-    .section-header-right {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .chevron {
-      width: 18px; height: 18px;
-      color: var(--text-3);
-      transition: transform var(--dur-med) var(--ease-spring), color var(--dur-fast);
-      display: flex; align-items: center; justify-content: center;
-      font-size: 10px;
-    }
-    .section-header:hover .chevron { color: var(--sage-600); }
-    .section-block.expanded .chevron { transform: rotate(180deg); }
-
-    .collapsible-body {
-      max-height: 0;
-      overflow: hidden;
-      transition: max-height .38s var(--ease-breathe);
-    }
-    .section-block.expanded .collapsible-body { max-height: 4000px; }
-
-    .section-content {
-      padding: 6px 18px 18px;
-      border-top: 1px solid var(--border);
-    }
-
-    /* ────────────────────────────────────────
-       FORM ELEMENTS — 晨露输入
-    ──────────────────────────────────────── */
-    .field { margin-bottom: 14px; }
-    .field:last-child { margin-bottom: 0; }
-
-    .field-label {
-      display: block;
-      font-size: 10.5px;
-      font-weight: 600;
-      color: var(--text-3);
-      text-transform: uppercase;
-      letter-spacing: .08em;
-      margin-bottom: 7px;
-      margin-top: 14px;
-    }
-
-    .field-input {
-      width: 100%;
-      padding: 10px 14px;
-      background: var(--sage-50);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      color: var(--text-1);
-      font-size: 13px;
-      font-weight: 400;
-      outline: none;
-      transition: border-color var(--dur-fast), box-shadow var(--dur-fast), background var(--dur-fast);
-      font-family: inherit;
-      box-shadow: inset 0 1px 2px rgba(28, 46, 32, .03);
-    }
-    .field-input::placeholder { color: var(--text-3); }
-    .field-input:focus {
-      background: var(--panel);
-      border-color: var(--sage-400);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .7), 0 0 0 4px var(--success-bg);
-    }
-    .field-input[aria-invalid="true"] {
-      border-color: var(--error);
-      box-shadow: 0 0 0 3px var(--error-bg);
-    }
-
-    .pw-wrap { position: relative; }
-    .pw-toggle {
-      position: absolute;
-      right: 12px; top: 50%;
-      transform: translateY(-50%);
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--sage-500);
-      cursor: pointer;
-      user-select: none;
-      transition: color var(--dur-fast);
-    }
-    .pw-toggle:hover { color: var(--sage-700); }
-
-    select.field-input { cursor: pointer; }
-
-    /* ────────────────────────────────────────
-       BUTTON ROW — 杂志按钮
-    ──────────────────────────────────────── */
-    .btn-row {
-      display: flex;
-      gap: 8px;
-      margin-top: 14px;
-    }
-    .btn-row .btn { flex: 1; }
-
-    .btn {
-      padding: 10px 16px;
-      border: none;
-      border-radius: var(--radius-sm);
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: box-shadow var(--dur-fast) var(--ease-breathe),
-        background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), opacity var(--dur-fast);
-      font-family: inherit;
-      letter-spacing: .02em;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 5px;
-    }
-    .btn:disabled { opacity: .4; cursor: not-allowed; }
-
-    .btn-primary {
-      background: var(--sage-500);
-      color: var(--text-inv);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16), 0 12px 26px rgba(74, 124, 89, .26);
-    }
-    .btn-primary:hover:not(:disabled) {
-      background: var(--sage-600);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16), 0 18px 36px rgba(74, 124, 89, .3), 0 0 0 5px var(--success-bg);
-    }
-
-    .btn-ghost {
-      background: var(--panel);
-      color: var(--text-2);
-      border: 1px solid var(--border);
-    }
-    .btn-ghost:hover:not(:disabled) {
-      background: var(--sage-50);
-      border-color: var(--border-strong);
-      color: var(--sage-700);
-    }
-
-    .btn-danger {
-      background: var(--error-bg);
-      color: var(--error);
-      border: 1px solid rgba(176, 85, 47, .2);
-    }
-    .btn-danger:hover:not(:disabled) {
-      background: var(--error);
-      color: var(--text-inv);
-      border-color: var(--error);
-    }
-
-    /* full-width single btn */
-    .btn-full { width: 100%; margin-top: 10px; }
-
-    /* ────────────────────────────────────────
-       TOKEN BOX — 晨露凭证卡
-    ──────────────────────────────────────── */
-    .token-shell {
-      margin-top: 10px;
-      border-radius: var(--radius-md);
-      overflow: hidden;
-      border: 1px solid var(--border);
-      box-shadow: var(--shadow-sm);
-      transition: border-color var(--dur-med) var(--ease-breathe), box-shadow var(--dur-med) var(--ease-breathe);
-    }
-    .token-shell:hover {
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow-md);
-    }
-    .token-shell.empty {
-      border-color: var(--border);
-      border-style: dashed;
-    }
-
-    #domainWrap { position: relative; }
-    #domainWrap .domain-copy-btn {
-      position: absolute;
-      top: 3px;
-      right: 7px;
-      width: 26px;
-      height: 26px;
-      background: var(--sage-100);
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity var(--dur-fast);
-    }
-    #domainWrap:hover .domain-copy-btn,
-    #domainWrap:focus-within .domain-copy-btn {
-      opacity: 1;
-      pointer-events: auto;
-    }
-    @media (hover: none) {
-      #domainWrap .domain-copy-btn { opacity: 1; pointer-events: auto; }
-    }
-
-    .token-shell-bar {
-      background: var(--sage-100);
-      padding: 9px 15px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      border-bottom: 1px solid var(--border);
-    }
-    .token-shell-bar-label {
-      font-size: 10.5px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: .1em;
-      color: var(--sage-600);
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .token-shell-bar-label::before {
-      content: '';
-      width: 8px;
-      height: 8px;
-      flex: 0 0 8px;
-      border: 1.5px solid currentColor;
-      border-radius: 50%;
-      opacity: .75;
-    }
-    .token-shell-bar-dot {
-      width: 8px; height: 8px;
-      border-radius: 50%;
-      background: var(--border-strong);
-      flex-shrink: 0;
-      transition: all .3s var(--ease-breathe);
-      border: 1.5px solid var(--panel);
-      box-shadow: 0 0 0 1px var(--border);
-    }
-    .token-shell-bar-dot.active {
-      background: var(--success);
-      box-shadow: 0 0 0 3px var(--success-bg), 0 0 12px rgba(104, 159, 119, .55);
-      animation: pulse 2.4s ease-in-out infinite;
-    }
-
-    @keyframes pulse {
-      0%, 100% { transform: scale(1); opacity: 1; }
-      50% { transform: scale(1.12); opacity: .85; }
-    }
-
-    .token-box {
-      display: block;
-      width: 100%;
-      padding: 14px 16px;
-      background: var(--sage-50);
-      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
-      font-size: 11.5px;
-      color: var(--sage-700);
-      word-break: break-all;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      line-height: 1.8;
-      min-height: 64px;
-      border: none;
-      border-radius: 0;
-      cursor: text;
-      outline: none;
-      transition: background var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
-    }
-    .token-box:empty::before {
-      content: attr(data-placeholder);
-      color: var(--text-3);
-      opacity: .75;
-      font-style: italic;
-      pointer-events: none;
-    }
-    .token-box.empty {
-      color: var(--text-3);
-      font-style: italic;
-      min-height: 56px;
-    }
-    /* 聚焦编辑态：强化边框，提示当前可编辑 */
-    .token-box:focus {
-      background: var(--panel);
-      color: var(--text-1);
-      font-style: normal;
-      box-shadow: inset 0 0 0 1.5px var(--sage-400), 0 0 0 4px var(--success-bg);
-    }
-    .token-box.empty:focus {
-      color: var(--text-1);
-      font-style: normal;
-    }
-    /* 无内容时隐藏底部状态行 */
-    .token-box.empty + .token-meta { display: none; }
-
-    .token-meta {
-      padding: 8px 16px;
-      background: var(--sage-100);
-      font-size: 10.5px;
-      color: var(--sage-600);
-      font-family: 'SF Mono', monospace;
-      border-top: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .token-meta::before {
-      content: '';
-      width: 9px;
-      height: 9px;
-      flex: 0 0 9px;
-      border: 1.5px solid currentColor;
-      border-radius: 50%;
-      background:
-        linear-gradient(to top, currentColor, currentColor) center 2.6px / 1.5px 3.4px no-repeat;
-      opacity: .7;
-    }
-
-    /* ────────────────────────────────────────
-       HINT CALLOUT — 晨露提示（无左侧色条）
-    ──────────────────────────────────────── */
-    .callout {
-      margin-top: 14px;
-      padding: 11px 14px;
-      background: var(--mint-50);
-      border: 1px solid var(--mint-100);
-      border-radius: var(--radius-sm);
-      font-size: 11.5px;
-      line-height: 1.6;
-      color: var(--text-2);
-    }
-    .callout svg {
-      display: inline-block;
-      width: 13px;
-      height: 13px;
-      margin: -2px 2px 0 0;
-      vertical-align: middle;
-      fill: none;
-      stroke: var(--mint-400);
-      stroke-width: var(--icon-stroke);
-      stroke-linecap: round;
-      stroke-linejoin: round;
-    }
-    .callout code {
-      background: var(--mint-100);
-      color: var(--sage-700);
-      padding: 2px 6px;
-      border-radius: 4px;
-      font-size: 10.5px;
-      font-family: 'SF Mono', 'Consolas', monospace;
-    }
-
-    /* ────────────────────────────────────────
-       DIVIDER
-    ──────────────────────────────────────── */
-    .divider {
-      height: 1px;
-      background: var(--border);
-      margin: 14px 0;
-    }
-
-    /* ────────────────────────────────────────
-       LISTS — 晨露清单
-    ──────────────────────────────────────── */
-    .list {
-      max-height: 200px;
-      overflow-y: auto;
-      margin-top: 8px;
-      border-radius: var(--radius-sm);
-      background: var(--sage-50);
-      border: 1px solid var(--border);
-      scrollbar-width: thin;
-      scrollbar-color: var(--border-strong) transparent;
-    }
-    .list::-webkit-scrollbar { width: 5px; }
-    .list::-webkit-scrollbar-track { background: transparent; }
-    .list::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
-    .list::-webkit-scrollbar-thumb:hover { background: var(--sage-400); }
-
-    .list.hidden { display: none; }
-
-    .list-item {
-      padding: 10px 13px;
-      border-bottom: 1px solid var(--border);
-      cursor: pointer;
-      transition: background var(--dur-fast);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-    .list-item:last-child { border-bottom: none; }
-    .list-item:hover { background: var(--sage-100); }
-    /* 选中态：卡片式描边 + 外光晕。inset 环在列表圆角处会被容器裁掉四角，改为
-       border + outline 配合负 margin 抵消边框宽度，布局不跳动且完整可见。 */
-    .list-item.active {
-      position: relative;
-      z-index: 1;
-      margin: 3px;
-      padding: calc(10px - 1px) calc(13px - 1px);
-      border: 1px solid var(--sage-400);
-      border-radius: var(--radius-sm);
-      background: var(--panel);
-      outline: 3px solid var(--success-bg);
-      box-shadow: var(--shadow-sm);
-    }
-    /* 卡片选中态浮于分隔线之上，隐藏相邻兄弟行的顶部分隔线避免穿帮 */
-    .list-item.active + .list-item { border-top-color: transparent; }
-
-    .list-item-content { flex: 1; min-width: 0; }
-    .list-item-title {
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--text-1);
-      margin-bottom: 2px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .list-item-meta { font-size: 10.5px; color: var(--text-3); }
-
-    .list-item-role {
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: var(--sage-100);
-      color: var(--sage-600);
-      font-size: 9.5px;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: .04em;
-      margin-left: 5px;
-    }
-
-    .list-item-btn {
-      padding: 6px 14px;
-      background: var(--sage-500);
-      border: none;
-      border-radius: var(--radius-sm);
-      color: var(--text-inv);
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background var(--dur-fast), box-shadow var(--dur-fast);
-      flex-shrink: 0;
-      font-family: inherit;
-    }
-    .list-item-btn:hover:not(:disabled) {
-      background: var(--sage-600);
-      box-shadow: 0 8px 18px rgba(74, 124, 89, .28);
-    }
-    .list-item-btn:disabled { opacity: .45; cursor: not-allowed; }
-
-    .list-item-actions { display: flex; gap: 5px; flex-shrink: 0; }
-
-    .action-btn {
-      width: 32px; height: 32px;
-      padding: 0;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      color: var(--text-2);
-      font-size: 13px;
-      line-height: 1;
-      cursor: pointer;
-      transition: background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
-      font-family: inherit;
-      display: flex; align-items: center; justify-content: center;
-    }
-    .action-btn:hover:not(:disabled) {
-      background: var(--sage-50);
-      border-color: var(--sage-400);
-      color: var(--sage-700);
-      box-shadow: var(--shadow-sm);
-    }
-    .action-btn.primary {
-      background: var(--sage-500);
-      border-color: var(--sage-500);
-      color: var(--text-inv);
-    }
-    .action-btn.primary:hover:not(:disabled) {
-      background: var(--sage-600);
-      border-color: var(--sage-600);
-      color: var(--text-inv);
-      box-shadow: 0 8px 18px rgba(74, 124, 89, .28);
-    }
-    .action-btn:disabled { opacity: .4; cursor: not-allowed; }
-    .student-app-login-btn.is-loading:disabled {
-      opacity: 1;
-      color: var(--sage-600);
-      cursor: wait;
-    }
-
-    .list-empty {
-      padding: 28px 16px;
-      text-align: center;
-      font-size: 12px;
-      color: var(--text-3);
-    }
-    .list-empty.hidden { display: none; }
-
-    .load-more {
-      width: 100%;
-      margin-top: 8px;
-      padding: 9px;
-      background: transparent;
-      border: 1px dashed var(--border-strong);
-      border-radius: var(--radius-sm);
-      color: var(--sage-500);
-      font-size: 11px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), transform var(--dur-fast) var(--ease-spring), box-shadow var(--dur-fast);
-      font-family: inherit;
-    }
-    .load-more:hover {
-      background: var(--sage-50);
-      border-color: var(--sage-400);
-    }
-    .load-more.hidden { display: none; }
-
-    /* 用户列表分页 */
-    .pager {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 4px;
-      margin-top: 8px;
-    }
-    .pager.hidden { display: none; }
-    .pager-btn {
-      min-width: 24px;
-      height: 24px;
-      padding: 0 6px;
-      background: transparent;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      color: var(--text-2);
-      font-size: 11px;
-      font-weight: 500;
-      font-family: inherit;
-      cursor: pointer;
-      transition: background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
-    }
-    .pager-btn:hover:not(:disabled):not(.active) {
-      background: var(--sage-50);
-      border-color: var(--sage-400);
-      color: var(--sage-600);
-    }
-    .pager-btn.active {
-      background: var(--sage-500);
-      border-color: var(--sage-500);
-      color: var(--text-inv);
-      cursor: default;
-    }
-    .pager-btn:disabled {
-      opacity: .4;
-      cursor: not-allowed;
-    }
-    .pager-ellipsis {
-      padding: 0 2px;
-      color: var(--text-3);
-      font-size: 11px;
-    }
-    .pager-info {
-      margin-left: auto;
-      font-size: 10px;
-      color: var(--text-3);
-      white-space: nowrap;
-    }
-
-    /* ────────────────────────────────────────
-       RECENT LIST — 晨露历史
-    ──────────────────────────────────────── */
-    .recent-list {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      margin-top: 8px;
-    }
-
-    .recent-item {
-      padding: 9px 12px;
-      background: var(--panel);
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--border);
-      transition: background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-    }
-    .recent-item:hover {
-      background: var(--sage-50);
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow-sm);
-    }
-
-    .recent-item-info { flex: 1; min-width: 0; }
-
-    .recent-item-text {
-      font-size: 12px;
-      color: var(--text-1);
-      font-weight: 500;
-      margin-bottom: 3px;
-      display: flex;
-      align-items: center;
-      gap: 5px;
-    }
-
-    .recent-env-badge {
-      padding: 2px 7px;
-      border-radius: 999px;
-      font-size: 9.5px;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: .04em;
-      flex-shrink: 0;
-    }
-    .recent-env-badge.local  { background: var(--success-bg); color: var(--success); }
-    .recent-env-badge.online { background: var(--sage-100);   color: var(--sage-600); }
-
-    .recent-item-time { font-size: 10.5px; color: var(--text-3); }
-
-    .app-history-filters {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
-      margin-bottom: 8px;
-    }
-    .app-history-filters .field-input {
-      min-width: 0;
-      min-height: 36px;
-      padding: 8px 10px;
-      font-size: 11.5px;
-    }
-    .app-history-pager { margin-top: 8px; }
-
-    .recent-item-actions { display: flex; gap: 4px; flex-shrink: 0; }
-
-    .recent-action-btn {
-      width: 28px; height: 28px;
-      padding: 0;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      color: var(--text-2);
-      font-size: 12px;
-      line-height: 1;
-      cursor: pointer;
-      transition: background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
-      font-family: inherit;
-      display: flex; align-items: center; justify-content: center;
-    }
-    .recent-action-btn:hover:not(:disabled) {
-      background: var(--sage-100);
-      border-color: var(--sage-400);
-      color: var(--sage-700);
-    }
-    .recent-action-btn.danger { color: var(--error); }
-    .recent-action-btn.danger:hover:not(:disabled) {
-      background: var(--error-bg);
-      border-color: var(--error);
-    }
-    .recent-action-btn:disabled { opacity: .4; cursor: not-allowed; }
-    .recent-action-btn.is-loading:disabled {
-      opacity: 1;
-      color: var(--sage-600);
-      cursor: wait;
-    }
-    .spinner {
-      display: inline-block;
-      width: 14px;
-      height: 14px;
-      box-sizing: border-box;
-      flex: 0 0 auto;
-      border: 2px solid currentColor;
-      border-right-color: transparent;
-      border-radius: 50%;
-      animation: spinner-rotate .65s linear infinite;
-    }
-    @keyframes spinner-rotate {
-      to { transform: rotate(360deg); }
-    }
-
-    .recent-empty {
-      padding: 20px;
-      text-align: center;
-      font-size: 12px;
-      color: var(--text-3);
-    }
-
-    /* ────────────────────────────────────────
-       ENV BADGE
-    ──────────────────────────────────────── */
-    .badge {
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: .05em;
-      text-transform: uppercase;
-    }
-    .badge.success { background: var(--success-bg); color: var(--success); }
-    .badge.error   { background: var(--error-bg);   color: var(--error);   }
-    .badge.warning { background: var(--warn-bg);     color: var(--warn);    }
-
-    /* ────────────────────────────────────────
-       ENV SWITCHER — 露珠分段控件
-    ──────────────────────────────────────── */
-    .env-switcher {
-      display: flex;
-      gap: 5px;
-      background: var(--sage-100);
-      border-radius: 999px;
-      padding: 3px;
-    }
-    .env-btn {
-      flex: 1;
-      padding: 7px 0;
-      border: none;
-      border-radius: 999px;
-      background: transparent;
-      color: var(--text-2);
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background var(--dur-med) var(--ease-breathe), border-color var(--dur-med), color var(--dur-med), box-shadow var(--dur-med) var(--ease-breathe);
-      font-family: inherit;
-    }
-    .env-btn:hover { color: var(--sage-600); }
-    .env-btn.active {
-      background: var(--panel);
-      color: var(--sage-600);
-      font-weight: 600;
-      box-shadow: var(--shadow-sm);
-    }
-
-    /* ────────────────────────────────────────
-       TEACHER / STUDENT LIST — 师生查询
-    ──────────────────────────────────────── */
-    .teacher-search-row {
-      display: flex;
-      gap: 8px;
-    }
-    .teacher-search-row .field-input {
-      flex: 1;
-      min-width: 0;
-    }
-    .teacher-item {
-      padding: 10px 13px;
-      border-bottom: 1px solid var(--border);
-      cursor: pointer;
-      transition: background var(--dur-fast);
-    }
-    .teacher-item:last-child { border-bottom: none; }
-    .teacher-item:hover { background: var(--sage-50); }
-    /* 选中态：卡片式描边 + 外光晕，负 margin 抵消边框宽度避免布局跳动。
-       不再用 inset 环——它在列表圆角容器里会被裁掉四角。 */
-    .teacher-item.selected {
-      position: relative;
-      z-index: 1;
-      margin: 3px;
-      padding: calc(10px - 1px) calc(13px - 1px);
-      border: 1px solid var(--sage-400);
-      border-radius: var(--radius-sm);
-      background: var(--panel);
-      outline: 3px solid var(--success-bg);
-      box-shadow: var(--shadow-sm);
-      transition: background var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
-    }
-    .teacher-item.selected:hover { background: var(--sage-50); }
-    .teacher-item.selected .teacher-item-name { color: var(--sage-700); font-weight: 600; }
-    .teacher-item.selected + .teacher-item { border-top-color: transparent; }
-
-    .teacher-item-header {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      margin-bottom: 2px;
-    }
-    .teacher-item-name {
-      font-size: 12.5px;
-      font-weight: 600;
-      color: var(--text-1);
-    }
-    .teacher-item-account {
-      font-size: 10.5px;
-      color: var(--text-3);
-    }
-    .teacher-item-badges {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px;
-      margin-top: 4px;
-    }
-    .teacher-badge {
-      padding: 2px 7px;
-      border-radius: 999px;
-      font-size: 9.5px;
-      font-weight: 600;
-      letter-spacing: .04em;
-    }
-    .teacher-badge.status-on  { background: var(--success-bg); color: var(--success); }
-    .teacher-badge.status-off { background: var(--error-bg); color: var(--error); }
-    .teacher-badge.teach      { background: var(--sage-100); color: var(--sage-600); }
-    .teacher-duty-filter {
-      appearance: none;
-      border: 1px solid transparent;
-      font-family: inherit;
-      line-height: 1.5;
-      cursor: pointer;
-      transition: background-color .15s, border-color .15s;
-    }
-    .teacher-duty-filter:hover { border-color: var(--sage-400); }
-    .teacher-duty-filter[aria-pressed="true"] {
-      background: var(--sage-600);
-      border-color: var(--sage-600);
-      color: #fff;
-    }
-    .teacher-duty-filter:focus-visible {
-      outline: 2px solid var(--sage-500);
-      outline-offset: 2px;
-    }
-    .teacher-duty-filter:disabled { cursor: default; opacity: .6; }
-
-    .teacher-duties {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 4px;
-      margin-top: 6px;
-    }
-    .teacher-duties.muted,
-    .teacher-duties .muted-text {
-      font-size: 10.5px;
-      color: var(--text-3);
-    }
-    .teacher-duties-label {
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: .04em;
-      color: var(--text-3);
-      margin-right: 2px;
-      flex-shrink: 0;
-    }
-
-    .student-section.hidden { display: none; }
-
-    .student-item {
-      padding: 8px 13px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .student-item:last-child { border-bottom: none; }
-    .student-item-info { flex: 1; min-width: 0; }
-    .student-item-actions {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-    }
-    .student-item-name {
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--text-1);
-      margin-bottom: 2px;
-    }
-    .student-item-meta {
-      font-size: 10.5px;
-      color: var(--text-3);
-      display: flex;
-      gap: 8px;
-    }
-    .student-item-badge {
-      padding: 2px 7px;
-      border-radius: 999px;
-      font-size: 9.5px;
-      font-weight: 600;
-      letter-spacing: .04em;
-      flex-shrink: 0;
-    }
-    .student-item-badge.status-on  { background: var(--success-bg); color: var(--success); }
-    .student-item-badge.status-off { background: var(--error-bg); color: var(--error); }
-
-    .teacher-lookup-toolbar {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(150px, .9fr);
-      gap: 8px;
-      margin-bottom: 8px;
-    }
-    .teacher-lookup-toolbar .env-switcher { height: 36px; }
-    .teacher-lookup-toolbar .field-input { height: 36px; }
-    .teacher-lookup-result-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-top: 10px;
-      color: var(--text-3);
-      font-size: 10.5px;
-    }
-    .teacher-lookup-result-count {
-      flex-shrink: 0;
-      color: var(--sage-600);
-      font-weight: 600;
-    }
-    /* 师生查询：高频侧边栏任务工作区 */
-    .quick-section-toggle:focus-visible {
-      outline: 2px solid var(--sage-600);
-      outline-offset: -2px;
-    }
-    .quick-context {
-      display: grid;
-      padding: 0;
-    }
-    .quick-section-title,
-    .quick-stage-title,
-    .quick-label {
-      color: var(--text-2);
-      font-weight: 700;
-    }
-    .quick-label { font-size: 11px; }
-    .quick-context .field-input::placeholder,
-    .quick-mode-panel .field-input::placeholder,
-    .quick-mode-panel .list-item-meta,
-    .quick-mode-panel .teacher-item-account,
-    .quick-mode-panel .student-item-meta { color: var(--text-2); }
-    .quick-mode-panel .teacher-badge.status-on,
-    .quick-mode-panel .student-item-badge.status-on { color: var(--sage-700); }
-    .quick-mode-panel .teacher-badge.status-off,
-    .quick-mode-panel .student-item-badge.status-off { color: var(--error); }
-    .quick-auth-notice,
-    .quick-action-status,
-    .quick-inline-status,
-    .quick-session-note {
-      font-size: 10.5px;
-      line-height: 1.45;
-    }
-    /* Token 是整个查询区的前置状态，放在标题栏并降低成功态的视觉权重。 */
-    .quick-auth-notice {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      max-width: 132px;
-      min-height: 0;
-      overflow: hidden;
-      color: var(--text-3);
-      font-weight: 500;
-      white-space: nowrap;
-      text-overflow: ellipsis;
-    }
-    .quick-auth-notice::before {
-      content: '';
-      width: 5px;
-      height: 5px;
-      flex: 0 0 5px;
-      border-radius: 50%;
-      background: currentColor;
-    }
-    .quick-auth-notice[data-kind="warning"] { color: var(--warn); }
-    .quick-auth-notice[data-kind="ready"] { color: var(--sage-600); }
-    .quick-auth-notice[data-kind="loading"] { color: var(--text-3); }
-    .quick-action-status {
-      min-height: 18px;
-      margin-top: 10px;
-      padding: 3px 8px;
-      border-radius: var(--radius-sm);
-      background: var(--sage-50);
-      color: var(--text-2);
-    }
-    .quick-action-status:empty { display: none; }
-    .quick-action-status[data-kind="error"],
-    .quick-inline-status[data-kind="error"],
-    .quick-session-note[data-kind="error"] { color: var(--error); }
-    .quick-action-status[data-kind="success"] { color: var(--sage-700); }
-    .quick-recent-section {
-      padding: 11px 0 13px;
-      border-bottom: 1px solid var(--border);
-    }
-    .quick-section-heading,
-    .quick-stage-header,
-    .quick-subhead-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .quick-section-title,
-    .quick-stage-title {
-      font-size: 12px;
-      letter-spacing: 0;
-    }
-    /* 任务模式：主标签 + 副标题，与普通环境切换器拉开层级 */
-    .quick-mode-switcher {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      gap: 6px;
-      margin: 12px 0 0;
-      padding: 3px;
-      border-radius: 999px;
-      background: var(--sage-100);
-    }
-    .quick-mode-switcher .env-btn {
-      display: grid;
-      align-content: center;
-      gap: 1px;
-      min-height: 46px;
-      padding: 5px 10px;
-      border: 1px solid transparent;
-    }
-    .quick-mode-switcher .env-btn.active { border-color: var(--border); }
-    .quick-mode-name { font-size: 12.5px; font-weight: 600; line-height: 1.2; }
-    .quick-mode-desc { font-size: 10px; font-weight: 400; color: var(--text-3); line-height: 1.3; }
-    .quick-mode-switcher .env-btn.active .quick-mode-desc { color: var(--sage-600); }
-    .quick-mode-panel { counter-reset: quick-step; }
-    /* 步骤 timeline：衬线编号 + 连接竖线；隐藏步骤不计数，完成态圆点变对勾 */
-    .quick-stage {
-      counter-increment: quick-step;
-      position: relative;
-      padding: 11px 0 12px 34px;
-      border-top: 1px solid var(--border);
-    }
-    .quick-mode-panel .quick-stage:first-child { border-top: 0; }
-    .quick-stage::after {
-      content: '';
-      position: absolute;
-      left: 13px;
-      top: 38px;
-      bottom: 6px;
-      width: 1px;
-      background: var(--sage-200);
-    }
-    .quick-stage:last-child::after { display: none; }
-    .quick-stage-header { position: relative; min-height: 26px; }
-    .quick-stage-header::before {
-      content: counter(quick-step, decimal-leading-zero);
-      position: absolute;
-      left: -34px;
-      top: 50%;
-      transform: translateY(-50%);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      width: 26px;
-      height: 26px;
-      border: 1px solid var(--sage-400);
-      border-radius: 50%;
-      background: var(--panel);
-      color: var(--sage-600);
-      font-family: 'Fraunces', Georgia, serif;
-      font-size: 11px;
-      font-weight: 600;
-      line-height: 1;
-      z-index: 1;
-    }
-    .quick-stage.is-complete .quick-stage-header::before {
-      content: '✓';
-      background: var(--sage-500);
-      border-color: var(--sage-500);
-      color: var(--text-inv);
-      font-family: inherit;
-    }
-    .quick-stage-status {
-      flex-shrink: 0;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--sage-100);
-      color: var(--text-2);
-      font-size: 10px;
-      font-weight: 600;
-      text-align: center;
-    }
-    .quick-stage.is-complete .quick-stage-status {
-      background: var(--success-bg);
-      color: var(--success);
-    }
-    /* 汇总条：呼吸感微光晕，不使用左侧强调条 */
-    .quick-stage-summary {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 6px 12px;
-      align-items: center;
-      margin-top: 8px;
-      padding: 8px 10px;
-      border: 1px solid var(--border);
-      box-shadow: inset 0 0 0 1px var(--sage-200), 0 0 0 3px var(--success-bg);
-      border-radius: var(--radius-sm);
-      background: var(--sage-50);
-    }
-    .quick-summary-copy { min-width: 0; }
-    .quick-summary-title,
-    .quick-summary-meta {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .quick-summary-title {
-      color: var(--text-1);
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .quick-summary-meta {
-      margin-top: 2px;
-      color: var(--text-2);
-      font-size: 10.5px;
-    }
-    .quick-stage-body {
-      display: grid;
-      gap: 8px;
-      margin-top: 8px;
-    }
-    /* 步骤体与汇总条靠 .hidden(display:none) 切换，是硬跳。元素重新显示时 CSS 动画会自动
-       重放，所以在这里补一段短促的进入动画，让步骤导航读起来是「过渡」而不是「闪现」。 */
-    @keyframes quickStageIn {
-      from { opacity: 0; transform: translate3d(0, 6px, 0); }
-      to   { opacity: 1; transform: translate3d(0, 0, 0); }
-    }
-    .quick-stage.is-current > .quick-stage-body,
-    .quick-stage > .quick-stage-summary {
-      animation: quickStageIn var(--dur-med) var(--ease-spring) both;
-    }
-    /* APP 站点属于该步骤的前置配置，压缩为单行配置条而非表单字段 */
-    .quick-app-site-field {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr);
-      gap: 8px;
-      align-items: center;
-      padding: 5px 8px;
-      border-radius: var(--radius-sm);
-      background: var(--sage-50);
-    }
-    .quick-app-site-field .quick-label { margin: 0; }
-    .quick-app-site-field .field-input {
-      min-height: 30px;
-      padding: 4px 10px;
-      font-size: 11.5px;
-    }
-    .quick-stage-body .list,
-    .quick-stage-body .pager,
-    .quick-stage-body .list-empty { margin-top: 0; }
-    .quick-label {
-      display: block;
-      margin: 0;
-    }
-    .quick-field-grid {
-      display: grid;
-      grid-template-columns: minmax(0, .75fr) minmax(0, 1.25fr);
-      gap: 8px;
-    }
-    .quick-field-grid.equal { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .quick-inline-status {
-      min-height: 15px;
-      color: var(--text-2);
-    }
-    .quick-inline-status:empty { display: none; }
-    .quick-secondary-btn {
-      min-height: 32px;
-      padding: 5px 9px;
-      font-size: 11px;
-    }
-    .quick-mode-panel .list-item-meta,
-    .quick-mode-panel .student-item-meta,
-    .quick-mode-panel .teacher-item-account,
-    .quick-mode-panel .teacher-lookup-result-head > span:first-child {
-      min-width: 0;
-      overflow-wrap: anywhere;
-    }
-    .quick-mode-panel .student-item-meta,
-    .quick-mode-panel .teacher-item-header { flex-wrap: wrap; }
-    .quick-mode-panel .teacher-lookup-result-head > span:first-child { flex: 1; }
-    .quick-row-select .list-item-content,
-    .quick-row-select .list-item-title,
-    .quick-row-select .list-item-meta,
-    .quick-list-button .list-item-content,
-    .quick-list-button .list-item-title,
-    .quick-list-button .list-item-meta,
-    .quick-student-select .student-item-info,
-    .quick-student-select .student-item-name { display: block; }
-    .quick-row-select .list-item-title,
-    .quick-row-select .list-item-meta,
-    .quick-list-button .list-item-title,
-    .quick-list-button .list-item-meta { width: 100%; }
-    .quick-row-select,
-    .quick-list-button,
-    .quick-student-select {
-      min-width: 0;
-      border: 0;
-      background: transparent;
-      color: inherit;
-      font: inherit;
-      text-align: left;
-      cursor: pointer;
-    }
-    .quick-row-select {
-      flex: 1 1 150px;
-      padding: 0;
-    }
-    .quick-list-button,
-    .quick-student-select { width: 100%; }
-    .quick-list-button:focus-visible,
-    .quick-row-select:focus-visible,
-    .quick-student-select:focus-visible,
-    .quick-secondary-btn:focus-visible,
-    .quick-action-btn:focus-visible {
-      outline: 2px solid var(--sage-600);
-      outline-offset: 2px;
-    }
-    .quick-row-select:disabled {
-      cursor: wait;
-      opacity: .65;
-    }
-    #userList {
-      max-height: 340px;
-      background: var(--sage-50);
-    }
-    .quick-action-btn {
-      width: 36px;
-      height: 36px;
-      flex: 0 0 36px;
-    }
-    .quick-pager-btn {
-      min-width: 32px;
-      height: 32px;
-    }
-    .quick-recent-list { margin-top: 6px; }
-    .quick-session-note {
-      min-height: 15px;
-      color: var(--text-2);
-    }
-    .quick-relation-toolbar {
-      display: grid;
-      grid-template-columns: minmax(0, .78fr) minmax(0, 1.22fr);
-      gap: 8px;
-    }
-    /* 学期名较长，让它拿更大的份额，别被右侧按钮挤成省略号 */
-    .quick-relation-toolbar .field-input { min-width: 0; }
-    .quick-relation-toolbar .env-switcher,
-    .quick-relation-toolbar .field-input { min-height: 36px; }
-    .quick-sr-only {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      padding: 0;
-      margin: -1px;
-      overflow: hidden;
-      clip: rect(0, 0, 0, 0);
-      white-space: nowrap;
-      border: 0;
-    }
-    .relation-disabled { opacity: .72; }
-    .relation-disabled .action-btn { cursor: not-allowed; }
-    .recent-role-badge {
-      display: inline-block;
-      margin: 0 4px;
-      padding: 1px 5px;
-      border-radius: 999px;
-      background: var(--sage-100);
-      color: var(--sage-700);
-      font-size: 9px;
-      font-weight: 700;
-    }
-    .lookup-student-item { cursor: pointer; transition: background var(--dur-fast); }
-    .lookup-student-item:hover { background: var(--sage-50); }
-    /* 与教师列表选中态保持一致的卡片式描边 + 外光晕，完整可见不被容器裁切 */
-    .lookup-student-item.selected {
-      position: relative;
-      z-index: 1;
-      margin: 3px;
-      padding: calc(8px - 1px) calc(13px - 1px);
-      border: 1px solid var(--sage-400);
-      border-radius: var(--radius-sm);
-      background: var(--panel);
-      outline: 3px solid var(--success-bg);
-      box-shadow: var(--shadow-sm);
-      transition: background var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
-    }
-    .lookup-student-item.selected:hover { background: var(--sage-50); }
-    .lookup-student-item.selected .student-item-name { color: var(--sage-700); font-weight: 600; }
-    .lookup-student-item.selected + .student-item { border-top-color: transparent; }
-    @media (prefers-reduced-motion: reduce) {
-      .panel,
-      .utility-screen,
-      .quick-mode-panel,
-      .quick-user-card,
-      .quick-stage,
-      .quick-stage-body,
-      .quick-stage-summary,
-      .quick-scope-grid,
-      .quick-filter-toggle,
-      .quick-filter-toggle svg,
-      .quick-step-progress-track::after,
-      .quick-progress-step,
-      .quick-progress-step::before,
-      .quick-action-btn { animation: none; transition: none; }
-    }
-
-    /* Chrome 侧边栏可由用户拖动宽度，窄宽度下保持表单可读且不横向溢出。 */
-    @media (max-width: 380px) {
-      .panels { padding-right: 10px; padding-left: 10px; }
-      .section-header { padding-right: 12px; padding-left: 12px; }
-      .section-content { padding-right: 12px; padding-left: 12px; }
-      .quick-auth-notice { max-width: 104px; }
-      .teacher-search-row { flex-direction: column; }
-      .teacher-lookup-toolbar { grid-template-columns: minmax(0, 1fr); }
-      .quick-field-grid,
-      .quick-field-grid.equal,
-      .quick-relation-toolbar,
-      .quick-stage-summary { grid-template-columns: minmax(0, 1fr); }
-      .quick-search-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .quick-search-bar .quick-filter-toggle {
-        grid-column: 1 / -1;
-        justify-content: center;
-        min-height: 34px;
-      }
-      .quick-stage-summary .quick-secondary-btn { justify-self: start; }
-
-    }
-
-    /* ────────────────────────────────────────
-       TASK WORKSPACE OVERRIDES
-    ──────────────────────────────────────── */
-    .workspace-main {
-      min-height: 0;
-      overflow-x: hidden;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      scrollbar-width: none;
-      -ms-overflow-style: none;
-    }
-    .panels,
-    .utility-host {
-      width: min(100%, 640px);
-      margin: 0 auto;
-      padding: 20px 16px 30px;
-    }
-    .utility-host { display: none; }
-    .utility-open .panels { display: none; }
-    .utility-open .utility-host { display: block; }
-    .utility-screen[hidden] { display: none; }
-    .utility-screen { animation: panelFadeIn .16s ease; }
-    .utility-screen > .section-block {
-      margin: 0;
-      overflow: visible;
-      border: 0;
-      background: transparent;
-      box-shadow: none;
-    }
-    .utility-screen > .section-block > .section-header { display: none; }
-    .utility-screen-grouped > .section-block + .section-block { margin-top: 24px; }
-    .utility-screen-grouped > .section-block > .section-header {
-      display: flex;
-      padding: 0 0 12px;
-      cursor: default;
-    }
-    .utility-screen .section-content {
-      padding: 0;
-      border-top: 0 !important;
-    }
-    /* 工具屏内容补齐面板卡质感：与工作区主卡（登录卡）同一材质 */
-    .utility-screen > .section-block > .section-content {
-      padding: 22px 20px 24px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      background: var(--panel);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .7), var(--shadow-md);
-    }
-
-    .panel > .section-block,
-    #quickLoginSection {
-      margin: 0;
-      overflow: visible;
-      border: 0;
-      border-radius: 0;
-      background: transparent;
-      box-shadow: none;
-    }
-    .panel > .section-block > .section-header,
-    #quickLoginSection > .section-header { display: none; }
-    .panel .collapsible-body { max-height: none !important; overflow: visible; }
-    .panel > .section-block .section-content,
-    #quickLoginSection .section-content {
-      padding: 0;
-      border-top: 0;
-    }
-    #panel-admin #adminPanelSection,
-    #panel-other #otherLoginSection,
-    #panel-app #appLoginSection {
-      padding: 22px 20px 24px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      background: var(--panel);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .7), var(--shadow-md);
-    }
-    .panel .callout { display: none; }
-    #adminPanelSection .btn-row,
-    #otherLoginSection .btn-row {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    }
-    #adminPanelSection #apiLoginBtn,
-    #otherLoginSection #otherEnterBtn {
-      grid-column: 1 / -1;
-      grid-row: 1;
-      min-height: 42px;
-    }
-    #adminPanelSection #clearBtn { grid-column: 1 / -1; grid-row: 2; }
-    #otherLoginSection #otherLoginBtn,
-    #otherLoginSection #otherZhiqueBtn { grid-row: 2; }
-    #adminPanelSection #injectAdminTokenBtn { grid-column: 1 / -1; grid-row: 3; }
-    #injectAdminTokenToolBtn { flex-basis: 100%; }
-    #appLoginSection #appLoginBtn { min-height: 42px; }
-    .workspace-note {
-      margin-top: 12px;
-      color: var(--text-3);
-      font-size: 10.5px;
-      text-align: center;
-    }
-    #panel-admin #adminPanelSection::before,
-    #panel-app #appLoginSection::before {
-      content: '登录';
-      display: block;
-      margin-bottom: 18px;
-      color: var(--text-1);
-      font-family: 'Fraunces', 'Inter', Georgia, serif;
-      font-size: 19px;
-      font-weight: 600;
-      letter-spacing: -.01em;
-    }
-    #panel-other #otherLoginSection::before {
-      content: '账号登入';
-      display: block;
-      margin-bottom: 18px;
-      color: var(--text-1);
-      font-family: 'Fraunces', 'Inter', Georgia, serif;
-      font-size: 19px;
-      font-weight: 600;
-      letter-spacing: -.01em;
-    }
-    #panel-other #otherLoginSection.show-teachers::before { content: '教师直达'; }
-    .workspace-domain-summary {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr) auto;
-      align-items: center;
-      gap: 8px;
-      margin-top: 18px;
-      padding-top: 14px;
-      border-top: 1px solid var(--border);
-      color: var(--text-2);
-      font-size: 11px;
-    }
-    .workspace-domain-summary strong {
-      overflow: hidden;
-      color: var(--text-1);
-      font-weight: 500;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .utility-section-heading {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 12px;
-      color: var(--text-1);
-    }
-    .utility-section-heading strong {
-      font-family: 'Fraunces', 'Inter', Georgia, serif;
-      font-size: 16px;
-      font-weight: 600;
-      letter-spacing: -.01em;
-    }
-    .utility-section-heading span { color: var(--text-3); font-size: 10.5px; }
-    .utility-section-heading .btn { min-height: 30px; padding: 4px 10px; }
-    .workspace-history-filters {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
-      margin: 10px 0 12px;
-    }
-    .workspace-history-filters .field-input,
-    .utility-screen .app-history-filters .field-input { min-height: 34px; }
-    #otherLoginSection.show-teachers .section-content > :not(#otherTeacherSection) { display: none; }
-    #otherLoginSection.show-teachers #otherTeacherSection { display: block !important; }
-    #otherTeacherSection { padding-top: 2px; }
-
-    .workspace-subnav {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 4px;
-      margin-bottom: 14px;
-      padding: 3px;
-      border-radius: 999px;
-      background: var(--sage-100);
-      border: 1px solid var(--border);
-    }
-    .workspace-subnav button {
-      min-height: 34px;
-      border: 1px solid transparent;
-      border-radius: 999px;
-      background: transparent;
-      color: var(--text-2);
-      font: inherit;
-      font-size: 11.5px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
-    }
-    .workspace-subnav button.active {
-      border-color: var(--border);
-      background: var(--panel);
-      color: var(--sage-700);
-      box-shadow: var(--shadow-sm);
-    }
-
-    #quickLoginBody > .section-content { padding: 0; }
-    .quick-context { padding: 0; }
-
-    /* ── 指令轨 ──
-       模式切换与步骤进度原本是两条等重的控件条，叠在一起像两层导航。这里合成一个
-       双层壳：外层是 sticky 毛玻璃托盘，内层放段控与步骤轨，同心圆角做出硬件质感。
-       backdrop-filter 只加在 sticky 元素上，不会让滚动内容反复重绘。 */
-    .quick-command-rail {
-      position: sticky;
-      top: 0;
-      z-index: 10;
-      display: grid;
-      gap: 8px;
-      margin: 0 0 14px;
-      padding: 5px 5px 10px;
-      border: 1px solid rgba(74, 124, 89, .10);
-      border-radius: var(--radius-xl);
-      background: linear-gradient(180deg, rgba(247, 249, 245, .94), rgba(240, 245, 238, .88));
-      backdrop-filter: blur(16px) saturate(1.3);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), 0 10px 30px rgba(74, 124, 89, .10);
-    }
-    .quick-mode-switcher {
-      margin: 0;
-      padding: 3px;
-      gap: 3px;
-      border-radius: calc(var(--radius-xl) - 5px);
-      background: rgba(216, 229, 212, .58);
-      box-shadow: inset 0 1px 2px rgba(28, 46, 32, .05);
-    }
-    .quick-mode-switcher .quick-mode-desc { display: none; }
-    .quick-mode-switcher .env-btn {
-      min-height: 34px;
-      padding: 4px 8px;
-      border: 0;
-      border-radius: calc(var(--radius-xl) - 8px);
-      transition: background var(--dur-med) var(--ease-breathe), color var(--dur-fast),
-        box-shadow var(--dur-med) var(--ease-breathe);
-    }
-    .quick-mode-switcher .env-btn.active {
-      border: 0;
-      background: var(--panel);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 1px 2px rgba(28, 46, 32, .05),
-        0 6px 16px rgba(74, 124, 89, .14);
-    }
-    .quick-mode-name { font-size: 12px; letter-spacing: .01em; }
-
-    /* 步骤轨：连线 + 圆点，不再是 4 个各自带边框的按钮 */
-    .quick-step-progress {
-      display: grid;
-      gap: 0;
-      margin: 0;
-      padding: 0 6px;
-      border: 0;
-      border-radius: 0;
-      background: transparent;
-    }
-    .quick-step-progress-track {
-      position: relative;
-      display: grid;
-      grid-template-columns: repeat(var(--step-count, 4), minmax(0, 1fr));
-      gap: 0;
-    }
-    /* 底轨与已完成段：已完成段用 scaleX 过渡，避免动画 width 触发重排 */
-    .quick-step-progress-track::before,
-    .quick-step-progress-track::after {
-      content: '';
-      position: absolute;
-      top: 6.25px;
-      left: calc(50% / var(--step-count, 4));
-      right: calc(50% / var(--step-count, 4));
-      height: 1.5px;
-      border-radius: 2px;
-    }
-    .quick-step-progress-track::before { background: var(--sage-200); }
-    .quick-step-progress-track::after {
-      background: linear-gradient(90deg, var(--sage-400), var(--sage-500));
-      transform: scaleX(var(--step-progress, 0));
-      transform-origin: left center;
-      transition: transform .62s var(--ease-spring);
-    }
-    .quick-progress-step {
-      position: relative;
-      z-index: 1;
-      display: grid;
-      justify-items: center;
-      align-content: start;
-      gap: 6px;
-      min-width: 0;
-      height: auto;
-      padding: 0 2px;
-      overflow: visible;
-      border: 0;
-      border-radius: var(--radius-sm);
-      background: transparent;
-      color: var(--text-3);
-      font: inherit;
-      font-size: 10px;
-      font-weight: 600;
-      white-space: nowrap;
-      transition: color var(--dur-med) var(--ease-breathe);
-    }
-    .quick-progress-step::before {
-      content: '';
-      width: 14px;
-      height: 14px;
-      border: 1.5px solid var(--sage-200);
-      border-radius: 50%;
-      background: var(--panel);
-      transition: background var(--dur-med) var(--ease-breathe),
-        border-color var(--dur-med), box-shadow var(--dur-med) var(--ease-breathe);
-    }
-    .quick-progress-step.complete {
-      border-color: transparent;
-      color: var(--sage-700);
-    }
-    .quick-progress-step.complete::before {
-      border-color: var(--sage-500);
-      background: var(--sage-500)
-        url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23FAFCF8' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'><polyline points='4 12.5 9.5 18 20 6.5'/></svg>")
-        center / 9px 9px no-repeat;
-    }
-    .quick-progress-step:not(:disabled) { cursor: pointer; }
-    .quick-progress-step:not(:disabled):hover::before { border-color: var(--sage-400); }
-    .quick-progress-step:disabled { cursor: not-allowed; opacity: .45; }
-    .quick-progress-step.current {
-      background: transparent;
-      color: var(--sage-700);
-      box-shadow: none;
-      font-weight: 700;
-    }
-    .quick-progress-step.current::before {
-      border-color: var(--sage-600);
-      background: var(--panel);
-      box-shadow: 0 0 0 4px var(--success-bg), 0 4px 10px rgba(74, 124, 89, .22);
-    }
-    .quick-progress-compact { display: none; color: var(--text-2); font-size: 11px; font-weight: 600; }
-
-    /* ── 阶段卡：外托盘 + 内核 ──
-       当前步骤升为实体卡（panel 底 + 顶部内高光 + 环境光投影），已完成步骤降为
-       托盘上的低调摘要行。层级靠材质而不是靠分隔线表达。 */
-    .quick-mode-panel {
-      display: grid;
-      gap: 6px;
-      padding: 6px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-xl);
-      background: linear-gradient(180deg, rgba(240, 245, 238, .92), rgba(253, 254, 252, .78));
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .8), 0 18px 44px rgba(74, 124, 89, .09);
-    }
-    .quick-stage {
-      padding: 0;
-      border-top: 0;
-      border-radius: calc(var(--radius-xl) - 6px);
-      transition: background var(--dur-med) var(--ease-breathe), box-shadow var(--dur-med) var(--ease-breathe);
-    }
-    .quick-mode-panel .quick-stage:first-child { border-top: 0; }
-    .quick-stage::after,
-    .quick-stage-header::before { display: none; }
-    .quick-stage.is-current {
-      padding: 13px 13px 15px;
-      background: var(--panel);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 1px 2px rgba(28, 46, 32, .04),
-        0 12px 28px rgba(74, 124, 89, .10);
-    }
-    .quick-stage.is-complete { padding: 0; }
-    .quick-stage.is-complete .quick-stage-header { display: none; }
-    .quick-stage.is-complete.is-current { padding: 13px 13px 15px; }
-    .quick-stage.is-complete.is-current .quick-stage-header { display: flex; }
-    .quick-stage.is-complete .quick-stage-summary { margin: 0; }
-    .quick-stage:not(.is-complete) .quick-stage-header { margin-bottom: 10px; }
-
-    /* 摘要条：去掉原来的 border + 外光晕双层描边，单层内环即可 */
-    .quick-stage-summary {
-      margin-top: 10px;
-      padding: 10px 12px;
-      border: 0;
-      border-left: 0;
-      border-radius: calc(var(--radius-xl) - 6px);
-      background: rgba(253, 254, 252, .72);
-      box-shadow: inset 0 0 0 1px var(--border), inset 0 1px 0 rgba(255, 255, 255, .7);
-    }
-    .quick-stage.is-complete > .quick-stage-summary:not(.quick-user-card):hover {
-      background: var(--panel);
-      box-shadow: inset 0 0 0 1px var(--border-strong), 0 6px 18px rgba(74, 124, 89, .10);
-    }
-    /* 已完成摘要挂一枚勾选徽标，接住步骤轨上的完成语义 */
-    .quick-stage.is-complete > .quick-stage-summary .quick-summary-title::before {
-      content: '';
-      display: inline-block;
-      width: 14px;
-      height: 14px;
-      margin-right: 6px;
-      vertical-align: -2px;
-      border-radius: 50%;
-      background: var(--sage-500)
-        url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23FAFCF8' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'><polyline points='4 12.5 9.5 18 20 6.5'/></svg>")
-        center / 9px 9px no-repeat;
-    }
-    /* 状态 chip：进行中是空心点标，已完成才填色，避免两种状态同样抢眼 */
-    .quick-stage-status {
-      border-radius: 999px;
-      background: transparent;
-      box-shadow: inset 0 0 0 1px var(--border);
-      color: var(--text-3);
-      font-weight: 600;
-    }
-    .quick-stage.is-complete .quick-stage-status {
-      background: var(--success-bg);
-      box-shadow: none;
-      color: var(--success);
-    }
-    .quick-recent-section { border-bottom: 0; }
-
-    /* ── 主检索条 ──
-       姓名/学号是每次都要用的主检索，常驻；学科→学段→年级→班级四级 scope 收进
-       右侧披露按钮，收起时用计数徽标回述已生效的条件，不让表单墙挡住结果。 */
-    .quick-search-bar {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-      gap: 8px;
-      align-items: stretch;
-    }
-    .quick-search-bar .field-input { min-width: 0; }
-    .quick-filter-toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 0 13px;
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      background: var(--sage-50);
-      color: var(--text-2);
-      font: inherit;
-      font-size: 11.5px;
-      font-weight: 600;
-      white-space: nowrap;
-      cursor: pointer;
-      box-shadow: inset 0 1px 2px rgba(28, 46, 32, .03);
-      transition: background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast),
-        box-shadow var(--dur-med) var(--ease-breathe);
-    }
-    .quick-filter-toggle svg {
-      width: 13px;
-      height: 13px;
-      flex-shrink: 0;
-      fill: none;
-      stroke: currentColor;
-      stroke-width: var(--icon-stroke);
-      stroke-linecap: round;
-    }
-    .quick-filter-toggle:hover {
-      border-color: var(--sage-400);
-      background: var(--panel);
-      color: var(--sage-700);
-      box-shadow: var(--shadow-sm);
-    }
-    .quick-filter-toggle:focus-visible { outline: 2px solid var(--sage-600); outline-offset: 2px; }
-    .quick-filter-toggle.has-filters { border-color: var(--sage-400); color: var(--sage-700); }
-    .quick-filter-toggle.is-open {
-      border-color: var(--sage-400);
-      background: var(--panel);
-      color: var(--sage-700);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), 0 6px 16px rgba(74, 124, 89, .14);
-    }
-    /* 展开态靠底色与描边表达，不旋转漏斗图标（180° 后只是个倒过来的字形，读作错位而非状态） */
-    /* 计数徽标嵌在按钮内的独立圆里，和按钮本体分层 */
-    .quick-filter-count {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-width: 17px;
-      height: 17px;
-      padding: 0 5px;
-      border-radius: 999px;
-      background: var(--sage-500);
-      color: var(--text-inv);
-      font-size: 9.5px;
-      font-weight: 700;
-      font-variant-numeric: tabular-nums;
-      line-height: 1;
-    }
-    .quick-filter-count[hidden] { display: none; }
-    .quick-scope-grid { animation: quickStageIn var(--dur-med) var(--ease-spring) both; }
-
-    /* 结果区让位：筛选收起后一屏能多看到几行 */
-    .quick-mode-panel .list,
-    #userList { max-height: min(46vh, 380px); }
-
-    /* 与上一步的租户用户行同构，减少跨步骤的重新学习成本。
-       原先是 name / account 用 space-between 分居两端，中间一大片死区，
-       姓名一长又会顶到账号，状态徽标再占第三行把行高撑到 60px。 */
-    .quick-mode-panel .teacher-item {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr);
-      align-items: center;
-      gap: 10px;
-      padding: 8px 10px;
-      background: transparent;
-      transition: background var(--dur-fast) var(--ease-breathe), box-shadow var(--dur-med) var(--ease-breathe);
-    }
-    .quick-mode-panel .teacher-item .quick-user-avatar { width: 28px; height: 28px; flex-basis: 28px; font-size: 11.5px; }
-    .quick-mode-panel .teacher-item.selected .quick-user-avatar {
-      border-color: var(--sage-600);
-      background: var(--sage-600);
-      color: var(--text-inv);
-      box-shadow: none;
-    }
-    .teacher-item-body { min-width: 0; display: grid; }
-    .quick-mode-panel .teacher-item-header {
-      min-width: 0;
-      margin-bottom: 3px;
-      flex-wrap: nowrap;
-    }
-    /* 姓名截断，状态徽标固定不被压缩——姓名可以省略，状态不能 */
-    .quick-mode-panel .teacher-item-name {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .quick-mode-panel .teacher-item-header .teacher-badge { flex: 0 0 auto; }
-    .quick-mode-panel .teacher-item-account {
-      min-width: 0;
-      overflow: hidden;
-      font-family: 'SF Mono', 'Consolas', monospace;
-      font-size: 10.5px;
-      font-variant-numeric: tabular-nums;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    /* 选中态：边框常驻为透明，避免选中时因 border 出现而挤动内宽导致文字重排 */
-    .quick-mode-panel .list-item.active,
-    .quick-mode-panel .teacher-item.selected,
-    .quick-mode-panel .lookup-student-item.selected {
-      margin: 3px 0;
-      border: 0;
-      outline: 0;
-      border-radius: 13px;
-      background: var(--panel);
-      box-shadow: 0 0 0 1.5px var(--sage-400), 0 6px 16px rgba(74, 124, 89, .16);
-    }
-    .quick-mode-panel .list-item.active,
-    .quick-mode-panel .teacher-item.selected { padding: 8px 10px; }
-    .quick-mode-panel .lookup-student-item.selected { padding: 8px 13px; }
-
-    /* 选中态需要左右留白才能让高亮环完整可见。留白放在列表容器上（padding），
-       而不是行的左右 margin —— 后者会让行比容器宽出 8px，撑出一条横向滚动条。 */
-    .quick-mode-panel .list { padding: 0 4px; overflow-x: hidden; }
-
-    /* 学生行：学号与班级保持同一行，操作压一档给数据让位 */
-    .quick-mode-panel .student-item-meta { gap: 2px 10px; font-variant-numeric: tabular-nums; }
-    .quick-mode-panel .student-item-actions { gap: 4px; }
-    .quick-mode-panel .student-item-actions .quick-action-btn {
-      width: 28px;
-      height: 28px;
-      flex: 0 0 28px;
-    }
-    .quick-mode-panel .student-item-actions .quick-action-btn svg { width: 13px; height: 13px; }
-
-    /* 任教徽标不能在词中间折行 */
-    .teacher-badge { white-space: nowrap; }
-
-    /* 教师列表里绝大多数是「在职」，每行都挂一枚绿徽标就成了糖果条纹。
-       常态压成安静的点标，只有「已停用」这种需要注意的例外保留实心底色。 */
-    .quick-mode-panel .teacher-item-header .teacher-badge.status-on {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 0;
-      background: transparent;
-      color: var(--text-3);
-      font-weight: 500;
-    }
-    .quick-mode-panel .teacher-item-header .teacher-badge.status-on::before {
-      content: '';
-      width: 5px;
-      height: 5px;
-      border-radius: 50%;
-      background: var(--sage-400);
-    }
-    .quick-mode-panel .teacher-item.selected .teacher-badge.status-on { color: var(--sage-600); }
-    .quick-mode-panel .teacher-item.selected .teacher-badge.status-on::before { background: var(--sage-500); }
-
-    /* 租户步骤收起后，组织架构不能裸露在托盘上，给它与摘要条同款的卡片 */
-    .quick-stage.is-complete:not(.is-current) > .quick-dept-field {
-      margin-top: 6px;
-      padding: 10px 12px;
-      border-radius: calc(var(--radius-xl) - 6px);
-      background: rgba(253, 254, 252, .72);
-      box-shadow: inset 0 0 0 1px var(--border), inset 0 1px 0 rgba(255, 255, 255, .7);
-    }
-
-    /* 次级按钮使用统一圆角和颜色反馈。 */
-    .quick-secondary-btn {
-      min-height: 30px;
-      padding: 0 13px;
-      border-radius: 999px;
-      font-size: 11px;
-    }
-    .quick-secondary-btn:hover:not(:disabled) {  box-shadow: var(--shadow-sm); }
-
-    .quick-stage-title { color: var(--text-1); font-size: 12.5px; letter-spacing: .01em; }
-    .quick-summary-title { font-size: 12.5px; }
-
-    .quick-step-hint { margin: 0; color: var(--text-2); font-size: 12px; line-height: 1.6; }
-    #teacherModePanel .quick-stage-summary:not(.quick-user-card) { grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: 8px 10px; }
-    .quick-result-count { margin-left: 8px; color: var(--text-3); font-size: 11px; font-weight: 500; white-space: nowrap; }
-    .quick-app-settings { min-width: 0; color: var(--text-2); font-size: 11px; }
-    .quick-app-settings > summary { display: flex; align-items: center; gap: 8px; min-height: 30px; cursor: pointer; list-style: none; }
-    .quick-app-settings > summary::-webkit-details-marker { display: none; }
-    .quick-app-settings > summary:focus-visible { outline: 2px solid var(--sage-500); outline-offset: 2px; border-radius: 6px; }
-    #studentAppSiteSummary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .quick-app-settings-edit { color: var(--sage-700); }
-    .quick-app-settings[open] .quick-app-settings-edit { font-size: 0; }
-    .quick-app-settings[open] .quick-app-settings-edit::after { content: '收起'; font-size: 11px; }
-    .quick-app-settings .quick-app-site-field { margin-bottom: 6px; grid-template-columns: minmax(0, 1fr) auto; }
-    #studentSection .student-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; }
-    #studentSection .student-item-info { display: contents; }
-    #studentSection .student-item-name { grid-column: 1; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #studentSection .student-item-meta { grid-column: 1 / -1; grid-row: 2; }
-    #studentSection .student-item-actions { grid-column: 2; grid-row: 1; }
-    .quick-mode-panel .student-item-actions .student-app-login-btn { flex: 0 0 auto; width: auto; min-width: 82px; gap: 4px; padding-inline: 8px; white-space: nowrap; color: var(--sage-700); background: var(--success-bg); font-size: 11px; font-weight: 600; }
-    .quick-mode-panel .student-item-actions .student-app-login-btn:hover:not(:disabled) { background: var(--sage-200); }
-    .token-shell { margin-top: 0; }
-    .utility-screen .callout {
-      display: block;
-      margin-top: 12px;
-      background: var(--sage-50);
-      border-color: var(--border);
-    }
-    .utility-screen .callout svg { stroke: var(--sage-600); }
-    .utility-screen .btn-full { min-height: 38px; margin-top: 10px; }
-    .utility-actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 12px;
-    }
-    .utility-actions .btn { flex: 1 1 0; min-height: 38px; white-space: nowrap; }
-    .admin-history-list { display: grid; gap: 0; }
-    .admin-history-item { display: flex; align-items: center; gap: 12px; padding: 16px 0; }
-    .admin-history-item + .admin-history-item { border-top: 1px solid var(--border); }
-    .admin-history-info { flex: 1; min-width: 0; }
-    .admin-history-account { font-size: 14px; color: var(--text-1); overflow-wrap: anywhere; }
-    .admin-history-domain { margin-top: 5px; font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
-    .admin-history-meta { margin-top: 7px; font-size: 11px; line-height: 1.7; color: var(--text-3); }
-    .admin-history-item .btn { flex-shrink: 0; }
-    .quick-dept-field { margin-top: 10px; }
-    .quick-dept-status-row { display: flex; align-items: center; gap: 8px; }
-    .quick-dept-status-row .quick-inline-status { flex: 1; min-width: 0; }
-    .utility-screen .workspace-subview {
-      padding: 14px 16px 18px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      background: var(--panel);
-      box-shadow: var(--shadow-sm);
-    }
-    .utility-screen .workspace-subview + .workspace-subview { margin-top: 10px; }
-    .utility-screen .recent-list { gap: 8px; }
-    /* 公共用户卡片：按已选定的「细线列表」预览实现。 */
-    .quick-user-card.list-item {
-      --user-card-surface: #fdfefc;
-      --user-card-ink: #243a2a;
-      --user-card-muted: #6a7b6d;
-      --user-card-line: #dce5d8;
-      --user-card-green: #4a7c59;
-      --user-card-green-dark: #386045;
-      --user-card-soft: #edf4e9;
-      --user-card-danger: #b34f45;
-      position: relative;
-      z-index: auto;
-      display: block;
-      gap: normal;
-      min-width: 0;
-      margin: 0;
-      padding: 8px 10px 6px;
-      border: 1px solid var(--user-card-line);
-      border-radius: 8px;
-      outline: 0;
-      background: var(--user-card-surface);
-      color: var(--user-card-ink);
-      box-shadow: none;
-      cursor: default;
-      font: 400 13px/1.5 -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
-      text-align: left;
-      transition: none;
-    }
-    .quick-user-card.list-item.active {
-      z-index: auto;
-      margin: 0;
-      padding: 8px 10px 6px;
-      border: 1px solid var(--user-card-green);
-      border-radius: 8px;
-      outline: 0;
-      background: var(--user-card-soft);
-      box-shadow: none;
-    }
-    .quick-user-card.list-item:hover { background: var(--user-card-surface); }
-    .quick-user-card.list-item.active:hover { background: var(--user-card-soft); }
-    .quick-user-card.list-item:has(.quick-row-select:not(:disabled)) { cursor: pointer; }
-    .quick-user-card.list-item.active + .quick-user-card.list-item { border-top-color: var(--user-card-line); }
-    .quick-user-card.list-item.is-menu-open { z-index: 5; }
-    .quick-user-card button,
-    .quick-user-card input,
-    .quick-user-card select { font: inherit; color: inherit; }
-    .quick-user-card button { appearance: none; margin: 0; border: 0; background: transparent; cursor: pointer; }
-    .quick-user-card button:disabled { opacity: .4; cursor: default; }
-    .quick-user-card [hidden] { display: none !important; }
-    .quick-user-card-list,
-    .quick-user-card-host,
-    .quick-stage:has(> .quick-user-card) { container: user-cards / inline-size; }
-    .quick-mode-panel .list.quick-user-card-list,
-    .recent-list.quick-user-card-list {
-      display: grid;
-      align-content: start;
-      gap: 6px;
-      padding: 0;
-      border: 0;
-      background: transparent;
-    }
-    .quick-user-card .quick-user-header { display: grid; grid-template-columns: minmax(0, 1fr) 104px; column-gap: 8px; row-gap: 1px; align-items: center; min-width: 0; }
-    .quick-user-card[data-env="local"] .quick-user-header { row-gap: 3px; }
-    .quick-user-card .quick-user-identity { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 0; text-align: left; }
-    .quick-user-avatar { display: grid; place-items: center; width: 26px; height: 26px; flex: 0 0 26px; border-radius: 50%; color: var(--user-card-green); background: var(--user-card-soft); font-weight: 500; }
-    .quick-user-card .list-item-content { display: block; flex: 0 1 auto; min-width: 0; }
-    .quick-user-card .list-item-title { color: var(--user-card-ink); display: flex; align-items: center; gap: 6px; width: auto; min-width: 0; margin: 0; overflow: visible; font-size: 13px; font-weight: 400; line-height: 18px; }
-    .quick-user-card .quick-user-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-    .quick-user-card .list-item-role { flex: 0 0 auto; padding: 0; margin: 0; border: 0; border-radius: 0; color: var(--user-card-muted); background: transparent; font-size: 12px; font-weight: 400; letter-spacing: normal; }
-    .quick-user-card .quick-user-selected { display: flex; width: 12px; height: 12px; flex: 0 0 12px; color: var(--user-card-green); }
-    .quick-user-card .list-item-meta { display: block; width: auto; margin: 0; overflow: hidden; color: var(--user-card-muted); font: 400 12px/14px -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif; text-overflow: ellipsis; white-space: nowrap; }
-    .quick-user-card .quick-user-env-field { position: relative; display: block; width: 104px; min-width: 104px; }
-    .quick-user-card .quick-user-env-select { display: block; appearance: none; -webkit-appearance: none; width: 104px; min-width: 104px; height: 28px; padding: 0 25px 0 9px; border: 1px solid var(--user-card-line); border-radius: 5px; color: inherit; background: var(--user-card-surface); font-size: 12px; white-space: nowrap; cursor: pointer; }
-    .quick-user-card .quick-user-env-chevron { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); width: 12px; height: 12px; color: var(--user-card-muted); pointer-events: none; }
-    .quick-user-card .quick-user-phone-row { grid-column: 1; grid-row: 2; display: flex; align-items: center; justify-content: flex-start; gap: 4px; min-height: 16px; margin: 0 0 0 34px; font-size: 12px; line-height: 16px; }
-    .quick-user-card .quick-user-phone { color: var(--user-card-ink); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .quick-user-card .quick-user-phone-copy { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 16px; width: 16px; height: 16px; min-height: 16px; padding: 0; color: var(--user-card-ink); line-height: 16px; }
-    .quick-user-card .quick-user-phone-copy:hover:not(:disabled),
-    .quick-user-card .quick-user-phone-copy[data-copied="true"] { color: var(--user-card-green-dark); }
-    .quick-user-card .quick-user-phone-missing { color: var(--user-card-muted); font-size: 12px; line-height: 16px; }
-    .quick-user-card .quick-user-time,
-    .quick-user-card .quick-user-duties,
-    .quick-user-card .quick-user-note { margin: 3px 0 0 34px; color: var(--user-card-muted); font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
-    .quick-user-card .quick-user-port-field { grid-column: 2; grid-row: 2; display: flex; align-items: center; gap: 4px; width: 104px; height: 26px; margin: 0; padding: 0 9px; border: 1px solid var(--user-card-line); border-radius: 5px; color: var(--user-card-muted); background: var(--user-card-surface); font-size: 12px; }
-    .quick-user-card .quick-user-port-field > span { flex: 0 0 auto; font-size: 11px; }
-    .quick-user-card .quick-user-port { width: 100%; min-width: 0; height: 24px; padding: 0; border: 0; border-radius: 0; color: var(--user-card-ink); background: transparent; font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
-    .quick-user-card .quick-user-port-error { margin-top: 4px; color: var(--user-card-danger); font-size: 12px; }
-    .quick-user-card .quick-user-toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: normal; width: auto; min-width: 0; margin: 6px 0 0; padding-top: 3px; border-top: 1px solid var(--user-card-line); }
-    .quick-user-card .quick-user-toolbar:has(.quick-user-direct-action) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    .quick-user-card .quick-user-action { position: relative; display: flex; align-items: center; justify-content: center; gap: 5px; width: 100%; height: auto; min-width: 0; min-height: 28px; padding: 3px 1px; border: 0; border-radius: 0; color: var(--user-card-muted); background: transparent; box-shadow: none; font-size: 12px; line-height: 1.5; transition: none; }
-    .quick-user-card .quick-user-action-label { font-size: 12px; line-height: 16px; white-space: nowrap; }
-    .quick-user-card .quick-user-action-mark { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: 0 0 14px; }
-    .quick-user-card .quick-user-action[data-action="open"],
-    .quick-user-card .quick-user-action[aria-expanded="true"],
-    .quick-user-card .quick-user-action:hover:not(:disabled) { color: var(--user-card-green-dark); background: transparent; box-shadow: none; }
-    .quick-user-card .quick-user-action:hover:not(:disabled) .quick-user-action-label,
-    .quick-user-card .quick-user-action[aria-expanded="true"] .quick-user-action-label { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
-    .quick-user-card .quick-user-extra-actions { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--user-card-line); }
-    .quick-user-card .quick-user-extra-btn.danger { color: var(--user-card-danger); }
-    .quick-user-card .icon-svg { display: block; width: 14px; height: 14px; max-width: 14px; max-height: 14px; margin: 0; flex: 0 0 14px; stroke-width: 1.6; }
-    .quick-user-card .quick-user-phone-copy .icon-svg { width: 11px; height: 11px; max-width: 11px; max-height: 11px; flex-basis: 11px; stroke-width: 1.5; }
-    .quick-user-card .quick-user-env-chevron .icon-svg,
-    .quick-user-card .quick-user-selected .icon-svg { width: 12px; height: 12px; max-width: 12px; max-height: 12px; flex-basis: 12px; }
-    .quick-user-card .quick-user-more-menu {
-      position: fixed;
-      inset: auto;
-      z-index: 8;
-      width: 222px;
-      margin: 0;
-      padding: 6px;
-      border: 1px solid var(--user-card-line);
-      border-radius: 7px;
-      background: var(--user-card-surface);
-      color: var(--user-card-ink);
-      overflow: auto;
-      box-shadow: 0 3px 12px rgba(36, 58, 42, .06);
-      font: inherit;
-    }
-    .quick-user-card .quick-user-menu-item { position: relative; display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; height: auto; min-width: 0; min-height: 34px; padding: 7px 8px; border: 0; border-radius: 3px; color: inherit; background: transparent; box-shadow: none; font-size: 13px; line-height: 1.5; transition: none; text-align: left; }
-    .quick-user-card .quick-user-menu-symbol { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: 0 0 14px; }
-    .quick-user-card .quick-user-menu-name { min-width: 0; overflow-wrap: anywhere; }
-    .quick-user-card .quick-user-menu-item:hover:not(:disabled) { color: var(--user-card-green-dark); background: transparent; box-shadow: none; }
-    .quick-user-card .quick-user-extra-btn.danger:hover:not(:disabled) { color: var(--user-card-danger); }
-    .quick-user-card .quick-user-menu-item::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 2px; background: transparent; }
-    .quick-user-card .quick-user-menu-item:hover:not(:disabled)::before { background: var(--user-card-green); }
-    .quick-user-card .quick-user-spin { animation: quick-user-spin .9s linear infinite; }
-    @keyframes quick-user-spin { to { transform: rotate(360deg); } }
-    @media (prefers-reduced-motion: reduce) {
-      .quick-user-card .quick-user-spin { animation: none; }
-    }
-    .quick-user-clipboard { position: absolute; width: 1px; height: 1px; padding: 0; opacity: 0; pointer-events: none; }
-    @container user-cards (max-width: 300px) {
-      .quick-user-card .quick-user-avatar { display: none; }
-      .quick-user-card .quick-user-phone-row,
-      .quick-user-card .quick-user-time,
-      .quick-user-card .quick-user-duties,
-      .quick-user-card .quick-user-note { margin-left: 0; }
-      .quick-user-card .quick-user-toolbar:has(.quick-user-direct-action) .quick-user-action:not(.quick-user-more-btn) .quick-user-action-mark { display: none; }
-    }
-    @media (max-width: 400px) {
-      .quick-user-card.list-item,
-      .quick-user-card.list-item.active { padding: 7px 9px 5px; }
-    }
-    @media (pointer: coarse) {
-      .quick-user-card button,
-      .quick-user-card input,
-      .quick-user-card select { min-height: 44px; }
-      .quick-user-card input,
-      .quick-user-card select { font-size: 16px; }
-      .quick-user-card .quick-user-phone-copy { width: 44px; min-height: 44px; flex-basis: 44px; }
-      .quick-user-card .quick-user-env-select { min-height: 44px; font-size: 16px; }
-      .quick-user-card .quick-user-port-field { height: 46px; }
-    }
-
-    .utility-screen .recent-item {
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      background: var(--panel);
-    }
-
-    [data-compacted-action="true"],
-    .recent-item-actions[hidden] { display: none !important; }
-
-    .action-overflow-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 30px;
-      height: 30px;
-      padding: 0 0 6px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--panel);
-      color: var(--text-2);
-      font: inherit;
-      font-size: 17px;
-      font-weight: 700;
-      letter-spacing: 0;
-      line-height: 1;
-      cursor: pointer;
-    }
-    .action-overflow-btn:hover {
-      border-color: var(--sage-400);
-      background: var(--sage-50);
-      color: var(--sage-700);
-    }
-    .action-menu {
-      position: fixed;
-      z-index: 100;
-      display: grid;
-      gap: 2px;
-      padding: 6px;
-      overflow: auto;
-      max-height: min(360px, calc(100dvh - 16px));
-      border: 1px solid var(--border-strong);
-      border-radius: 12px;
-      background: rgba(253, 254, 252, .95);
-      box-shadow: var(--shadow-lg);
-      backdrop-filter: blur(12px);
-    }
-    .action-menu[hidden] { display: none; }
-    .action-menu button {
-      width: 100%;
-      min-height: 36px;
-      padding: 7px 10px;
-      border: 0;
-      border-radius: 7px;
-      background: transparent;
-      color: var(--text-1);
-      font: inherit;
-      font-size: 12px;
-      text-align: left;
-      cursor: pointer;
-    }
-    .action-menu button:hover,
-    .action-menu button:focus-visible { background: var(--sage-50); outline: none; }
-    .action-menu button.danger { color: var(--error); }
-    .action-menu button.danger:hover { background: var(--error-bg); }
-    .action-menu button:disabled { opacity: .45; cursor: not-allowed; }
-
-    .workspace-icon-btn:focus-visible,
-    .workspace-back:focus-visible,
-    .workspace-dock-item:focus-visible,
-    .quick-progress-step:focus-visible {
-      outline: 2px solid var(--sage-600);
-      outline-offset: 2px;
-    }
-
-    @media (max-width: 359px) {
-      body { grid-template-rows: auto minmax(0, 1fr) auto; }
-      body.utility-open { grid-template-rows: auto minmax(0, 1fr); }
-      .workspace-header { grid-template-rows: 36px 22px; padding: 10px 10px 9px; }
-      .workspace-brand, .workspace-back { width: 38px; height: 38px; }
-      .workspace-project { display: none; }
-      .workspace-title { font-size: 18px; }
-      .workspace-icon-btn { width: 30px; height: 30px; }
-      .panels, .utility-host { padding: 14px 10px 24px; }
-      .workspace-dock {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        grid-template-rows: repeat(2, 34px);
-        padding-right: 8px;
-        padding-left: 8px;
-      }
-      .workspace-dock-item:first-child { grid-row: auto; flex-direction: row; padding: 0 10px; }
-      .workspace-dock-item:first-child .workspace-dock-icon svg { width: 17px; height: 17px; }
-      .quick-step-progress-track { display: none; }
-      .quick-progress-compact { display: block; }
-      .quick-mode-panel { padding-right: 10px; padding-left: 10px; }
-      #panel-admin #adminPanelSection,
-      #panel-other #otherLoginSection,
-      #panel-app #appLoginSection { padding-right: 12px; padding-left: 12px; }
-    }
-
-    .admin-verification-dialog {
-      width: min(360px, calc(100vw - 32px));
-      max-height: calc(100dvh - 32px);
-      margin: auto;
-      padding: 24px;
-      overflow-y: auto;
-      border: 1px solid var(--border-strong);
-      border-radius: var(--radius-lg);
-      background: var(--panel);
-      color: var(--text-1);
-      box-shadow: var(--shadow-lg);
-    }
-    .admin-verification-dialog::backdrop { background: rgba(28, 46, 32, .35); }
-    .admin-verification-dialog h2 { font-size: 18px; font-weight: 600; }
-    .admin-verification-hint { margin: 8px 0 20px; color: var(--text-2); line-height: 1.7; }
-    .admin-verification-error { margin-top: 10px; color: var(--error); overflow-wrap: anywhere; }
-    .admin-verification-dialog .btn-row { margin-top: 20px; justify-content: flex-end; }
-    .admin-verification-dialog .field-input[aria-invalid="true"] { border-color: var(--error); }
-
-    /* 组件定位：启停和使用说明在前，低频设置按需展开。 */
-    #panel-component { font-size: 14px; }
-    #panel-component [hidden] { display: none !important; }
-    #panel-component.component-loading :is(.component-page, .component-usage, .component-settings) { display: none; }
-    #panel-component.component-loading #componentToggle { visibility: hidden; }
-    .component-status { padding: 18px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--panel); }
-    .component-status[data-state="on"] { background: var(--sage-100); border-color: var(--sage-100); }
-    .component-status[data-state="setup"],
-    .component-status[data-state="paused"] { background: var(--warn-bg); border-color: transparent; }
-    .component-status-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-    .component-muted { color: var(--text-2); font-size: 13px; line-height: 1.7; }
-    .component-status-label { margin-bottom: 5px; }
-    .component-page-state { display: flex; align-items: center; gap: 9px; font-size: 26px; line-height: 1.3; font-weight: 600; }
-    .component-page-state::before { content: ''; width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: var(--text-3); }
-    .component-status[data-state="on"] .component-page-state::before { background: var(--sage-600); }
-    .component-status[data-state="setup"] .component-page-state,
-    .component-status[data-state="paused"] .component-page-state { color: var(--warn); }
-    .component-status[data-state="setup"] .component-page-state::before,
-    .component-status[data-state="paused"] .component-page-state::before { background: var(--warn); }
-    .component-switch { position: relative; width: 52px; height: 30px; flex-shrink: 0; padding: 0; border: 0; border-radius: 18px; background: var(--sage-300); cursor: pointer; }
-    .component-switch::after { content: ''; position: absolute; top: 4px; left: 4px; width: 22px; height: 22px; border-radius: 50%; background: var(--panel); }
-    .component-switch[aria-checked="true"] { background: var(--sage-500); }
-    .component-switch[aria-checked="true"]::after { left: 26px; }
-    .component-switch:disabled { opacity: .45; cursor: not-allowed; }
-    .component-status-note { min-height: 2lh; margin-top: 11px; }
-    .component-notice { margin-top: 12px; color: var(--error); font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
-    .component-refresh-error { margin-top: 12px; }
-    .component-page { margin-top: 16px; }
-    .component-page summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; list-style: none; cursor: pointer; }
-    .component-page summary::-webkit-details-marker,
-    .component-setting > summary::-webkit-details-marker { display: none; }
-    .component-page-origin { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
-    .component-page-more { display: flex; align-items: center; gap: 5px; color: var(--text-2); font-size: 13px; flex-shrink: 0; }
-    .component-chevron { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
-    .component-page[open] .component-chevron,
-    .component-setting[open] > summary .component-chevron { rotate: 90deg; }
-    .component-project-details { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
-    .component-detail-label { margin-top: 10px; }
-    .component-path { font: 12px/1.7 ui-monospace, SFMono-Regular, monospace; color: var(--text-2); overflow-wrap: anywhere; }
-    .component-usage { padding: 22px 0 18px; border-bottom: 1px solid var(--border); }
-    .component-section-title { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
-    .component-usage > .component-section-title { margin-bottom: 17px; }
-    .component-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 42px; }
-    .component-row > :first-child { min-width: 0; }
-    .component-click-trigger { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
-    .component-click-actions { display: flex; gap: 4px; padding: 4px; border-radius: 9px; background: var(--sage-100); }
-    .component-click-action { flex: 1; min-width: 0; min-height: 40px; padding: 8px 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text-2); font: inherit; font-size: 12px; cursor: pointer; }
-    .component-click-action[aria-pressed="true"] { background: var(--sage-600); color: var(--text-inv); font-weight: 500; }
-    .component-click-action:hover:not(:disabled):not([aria-pressed="true"]) { background: var(--sage-100); }
-    .component-click-action:focus-visible { outline: 2px solid var(--sage-600); outline-offset: 3px; }
-    .component-click-action:disabled { opacity: .5; cursor: not-allowed; }
-    .component-click-help { min-height: 44px; margin-top: 12px; }
-    .component-parent-action { min-height: 0; flex-wrap: wrap; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
-    @media (pointer: coarse) { .component-click-action { min-height: 44px; } }
-    .component-key-line { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; color: var(--text-2); }
-    .component-key-line kbd { padding: 3px 6px; border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 5px; background: var(--panel); color: var(--text-1); font-family: inherit; font-size: 13px; line-height: 1.4; font-weight: 500; overflow-wrap: anywhere; }
-    .component-mouse-action { white-space: nowrap; }
-    .component-settings { padding-top: 20px; }
-    .component-setting { border-bottom: 1px solid var(--border); }
-    .component-setting:last-child { border-bottom: 0; }
-    .component-setting > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 56px; list-style: none; cursor: pointer; }
-    .component-setting-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .component-setting-title .icon-svg { width: 18px; height: 18px; color: var(--text-2); }
-    .component-setting-value { display: flex; align-items: center; gap: 8px; flex-shrink: 0; color: var(--text-2); font-size: 13px; }
-    .component-auto-send { padding: 14px 0; }
-    .component-auto-send .component-muted { margin: 8px 0 0; padding-left: 28px; }
-    .component-auto-send > button { margin: 8px 0 0 28px; }
-    .component-setting-value [data-pending="true"] { color: var(--warn); }
-    .component-setting-body { padding: 0 0 16px 28px; }
-    .component-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-    #panel-component .btn { min-height: 38px; padding: 7px 12px; border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: none; font-size: 13px; letter-spacing: 0; flex: 0 0 auto; }
-    #panel-component .btn-primary { border-color: var(--sage-500); }
-    #panel-component .btn-primary:hover:not(:disabled) { box-shadow: none; }
-    #panel-component .component-pending { opacity: 1; cursor: progress; }
-    #panel-component .component-text-btn { border-color: transparent; background: transparent; padding-inline: 8px; }
-    #panel-component .btn:focus-visible,
-    .component-switch:focus-visible,
-    .component-page summary:focus-visible,
-    .component-setting summary:focus-visible { outline: 2px solid var(--sage-600); outline-offset: 3px; }
-    .component-copy-hint { margin-top: 10px; }
-    .component-install { margin-top: 12px; }
-    .component-install summary { cursor: pointer; font-size: 13px; color: var(--sage-600); }
-    .component-install code { display: block; padding: 10px; margin: 10px 0; background: var(--sage-50); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
-    .component-command-preview { display: block; width: 100%; min-height: 150px; margin-top: 10px; padding: 10px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--panel); color: var(--text-2); font: 12px/1.6 ui-monospace, monospace; resize: vertical; }
-    .component-setup { margin: 12px 0; padding-left: 20px; color: var(--text-2); font-size: 13px; line-height: 1.8; }
-    .component-setup li + li { margin-top: 5px; }
-    .component-confirm { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
-    .component-shortcut { max-width: 65%; overflow-wrap: anywhere; }
-    .component-origin-form { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-    .component-origin-form .field-input { min-width: 0; padding: 8px 10px; font-size: 14px; }
-    .component-origin-label { display: block; margin-top: 10px; }
-    .component-origins { list-style: none; padding: 0; margin: 8px 0 0; }
-    .component-origins li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; font-size: 13px; overflow-wrap: anywhere; }
-    #componentSetupMessage { margin-top: 10px; }
-    @media (max-width: 360px) {
-      .component-setting-body { padding-left: 0; }
-      .component-page-state { font-size: 24px; }
-    }
-    .workspace-dock.is-scrollable { grid-template-columns: repeat(5, minmax(0, 1fr)); grid-template-rows: auto; overflow-x: auto; }
-    .workspace-dock.is-scrollable .workspace-dock-item,
-    .workspace-dock.is-scrollable .workspace-dock-item:first-child { min-width: 0; padding: 7px 2px; gap: 4px; flex-direction: column; justify-content: center; font-size: 10px; grid-row: auto; white-space: nowrap; }
-    .workspace-dock.is-scrollable .workspace-dock-item::after { display: none; }
-    .workspace-dock.is-scrollable .workspace-dock-item:first-child .workspace-dock-icon svg { width: 17px; height: 17px; }
-    .hidden { display: none !important; }
-
-    /* 动态列表直接更新；视图级过渡由 View Transition 统一处理。 */
-    .workspace-project:empty, .utility-open #startupStatus { display: none; }
-    #globalToast:empty { position: absolute; }
-    .admin-environment:not([hidden]) {
-      grid-column: 1 / -1;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-      margin-top: 6px;
-      color: var(--sage-700);
-      font-weight: 600;
-      font-size: 12px;
-    }
-    .admin-environment[data-environment="production"] { color: #994322; }
-    .admin-environment [role="group"]:not([hidden]) { display: flex; gap: 4px; margin-left: auto; }
-    .admin-environment .btn { padding: 6px 12px; min-height: 32px; }
-    .admin-environment [aria-pressed="true"] { color: white; background: var(--sage-600); }
-    .admin-environment [aria-pressed="true"][data-environment="production"] { background: #994322; }
-    .admin-environment [hidden] { display: none; }
-    .relations-pending :is(#panel-quick, #utility-quick-history),
-    .environment-pending :is(#panel-admin, #panel-quick, #utility-admin-history, #utility-admin-token, #utility-quick-history) {
-      visibility: hidden;
-    }
-    .settings-item, #startupStatus {
-      padding: 16px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      background: var(--panel);
-    }
-    .settings-item + .settings-item { margin-top: 16px; }
-    #legacyRecovery { margin: 8px 12px; }
-    #legacyRecovery summary { cursor: pointer; padding: 10px; font-weight: 600; color: var(--sage-700); }
-    #legacyRecovery .workspace-note { display: block; margin: 8px 0; }
-    .settings-item h2 { font-size: 15px; }
-    .settings-item p, .cache-scope, #startupStatus {
-      color: var(--text-2);
-      line-height: 1.7;
-      font-size: 13px;
-      margin-top: 8px;
-      overflow-wrap: anywhere;
-    }
-    #clearCacheDialog[open] { display: flex; flex-direction: column; }
-    .cache-scope { overflow-y: auto; }
-    .cache-scope dt { margin-top: 12px; font-weight: 600; color: var(--text-1); }
-    .cache-scope dd + dd { margin-top: 6px; }
-    @media (max-width: 480px) {
-      .workspace-project { display: none; }
-      .workspace-header { column-gap: 8px; }
-      .workspace-header-actions { gap: 2px; }
-      .workspace-title-row { gap: 4px; }
-    }
-    @media (max-width: 376px) {
-      .workspace-header-actions { grid-row: 1; }
-      .workspace-heading, .workspace-title-row { display: contents; }
-      .workspace-title { grid-column: 2; grid-row: 1; font-size: 16px; }
-      .workspace-status { grid-column: 3; grid-row: 2; justify-self: end; }
-      .workspace-path { grid-row: 2; }
-    }
-  </style>
+  <link rel="stylesheet" href="src/popup/styles/base.css">
+  <link rel="stylesheet" href="src/popup/styles/accounts.css">
+  <link rel="stylesheet" href="src/popup/styles/relations.css">
+  <link rel="stylesheet" href="src/popup/styles/component.css">
 </head>
 <body>
 
   <!-- 统一悬浮提示（不占内容空间） -->
   <div class="toast" id="globalToast" role="status" aria-live="polite" aria-atomic="true"></div>
 
-  <!-- ═══════════ TASK WORKSPACE HEADER ═══════════ -->
-  <header class="workspace-header">
-    <button class="workspace-back" id="workspaceBackBtn" type="button" aria-label="返回" title="返回" hidden>‹</button>
-    <div class="workspace-brand" aria-label="内部开发工具箱">IDT</div>
-    <div class="workspace-heading">
-      <div class="workspace-title-row">
-        <h1 class="workspace-title" id="workspaceTitle">内部开发工具箱</h1>
-        <span class="workspace-project" id="workspaceProject"></span>
-        <span class="workspace-status" id="workspaceStatus" role="status"></span>
-      </div>
+  <header class="workspace-header c-head">
+    <button class="workspace-back" id="workspaceBackBtn" type="button" aria-label="返回" title="返回" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
+    </button>
+    <div class="workspace-brand c-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3"/><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M12 14v3"/></svg>
     </div>
-    <div class="workspace-path" id="workspacePath"></div>
-    <div class="workspace-header-actions">
-      <button class="workspace-icon-btn" id="workspaceHistoryBtn" type="button" title="最近使用" aria-label="最近使用" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>
-      </button>
+    <div class="workspace-heading">
+      <h1 class="workspace-title" id="workspaceTitle">内部开发工具箱</h1>
+      <div class="workspace-project" id="workspaceProject">正在连接</div>
+      <span class="workspace-status sr-only" id="workspaceStatus" role="status"></span>
+      <span class="workspace-path sr-only" id="workspacePath"></span>
+    </div>
+    <div class="workspace-header-actions c-tools">
       <button class="workspace-icon-btn" id="workspaceTokenBtn" type="button" title="Token" aria-label="Token" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l4 4M14 6l4 4"/></svg>
+        Token
+      </button>
+      <button class="workspace-icon-btn" id="workspaceHistoryBtn" type="button" title="最近使用" aria-label="最近使用" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>
       </button>
       <button class="workspace-icon-btn" id="workspaceSettingsBtn" type="button" title="设置" aria-label="设置" data-utility-id="settings">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.6 2.6 2.1 1.2 2.5-.8 2 3.5-1.9 1.9v3.2l1.9 1.9-2 3.5-2.5-.8-2.1 1.2L14 22h-4l-.6-2.6-2.1-1.2-2.5.8-2-3.5 1.9-1.9v-3.2L2.8 8.5l2-3.5 2.5.8 2.1-1.2Z"/><circle cx="12" cy="12" r="3.4"/></svg>
       </button>
     </div>
-    <div class="admin-environment" id="adminEnvironmentBar" hidden>
+  </header>
+  <div class="env-bar-wrap">
+    <div class="admin-environment env-bar" id="adminEnvironmentBar" hidden>
       <span id="adminEnvironmentLabel" role="status"></span>
+      <span id="adminEnvironmentDetail"></span>
+      <span id="adminEnvironmentReadonly" hidden>只读跟随</span>
       <div id="adminEnvironmentOptions" role="group" aria-label="切换后台环境" hidden>
         <button class="btn btn-ghost" type="button" data-environment="test" aria-pressed="false">测试</button>
         <button class="btn btn-ghost" type="button" data-environment="production" aria-pressed="false">生产</button>
       </div>
       <button class="btn btn-ghost" id="retryEnvironmentBtn" type="button" hidden>重试</button>
     </div>
-  </header>
+  </div>
 
-  <main class="workspace-main" id="workspaceMain">
-    <p id="startupStatus" role="status" hidden>正在连接后台… 如长时间没有响应，可在设置中重新加载扩展。</p>
+  <main class="workspace-main sp-scroll" id="workspaceMain">
+    <div class="c-scroll-card-wrap" inert>
+      <div class="utility-host" id="utilityHost"></div>
+    </div>
+    <p id="startupStatus" role="status" hidden>正在连接后台… 如长时间没有响应，可在右上角设置中重新加载扩展。</p>
     <div class="panels">
 
     <!-- ── PANEL A : Admin ── -->
-    <div class="panel active" id="panel-admin">
+    <div class="panel" id="panel-admin">
 
       <details class="section-block" id="legacyRecovery" hidden>
-        <summary>恢复旧版数据</summary>
+        <summary>恢复旧版数据 <span class="badge warning">有待确认记录</span></summary>
         <div class="section-content">
           <p class="workspace-note">先在上方选择原后台环境，再填写旧版使用的完整接口地址。已有账号优先保留，其他账号可从登录历史应用。</p>
           <label class="field-label" for="legacyAddress">原后台地址</label>
@@ -2961,35 +79,31 @@
 
       <!-- Section: credentials + login -->
       <div class="section-block expanded" id="adminPanelSection">
-        <div class="section-header" id="adminPanelHeader">
-          <div class="section-header-left">
-            <div class="section-icon green"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10V7a5 5 0 0 1 10 0v3"/><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M12 14v3"/></svg></div>
-            <span class="section-header-title">登录凭证</span>
-          </div>
-          <div class="section-header-right">
-            <div class="chevron">▼</div>
-          </div>
-        </div>
+        <button type="button" class="section-header" id="adminPanelHeader" aria-expanded="true" aria-controls="adminPanelBody">
+          <span class="section-header-title">登录凭证</span>
+          <span class="badge" id="adminEnvironmentBadge"></span>
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
         <div class="collapsible-body" id="adminPanelBody">
           <div class="section-content">
 
-            <label class="field-label">账号</label>
+            <label class="field-label" for="account">账号</label>
             <div class="field">
               <input class="field-input" id="account" type="text" autocomplete="off" placeholder="手机号 / 邮箱">
             </div>
 
-            <label class="field-label">密码</label>
+            <label class="field-label" for="password">密码</label>
             <div class="field">
               <div class="pw-wrap">
                 <input class="field-input" id="password" type="password" autocomplete="off" placeholder="输入密码">
-                <span class="pw-toggle" id="pwdToggle">显示</span>
+                <button type="button" class="pw-toggle" id="pwdToggle" aria-controls="password" aria-pressed="false">显示</button>
               </div>
             </div>
 
             <div class="btn-row">
-              <button class="btn btn-danger"  id="clearBtn">清除凭证</button>
               <button class="btn btn-primary" id="apiLoginBtn">登录</button>
-              <button class="btn btn-ghost" id="injectAdminTokenBtn" type="button" disabled>一键注入当前网站</button>
+              <button class="btn btn-soft" id="injectAdminTokenBtn" type="button" title="一键注入当前网站" disabled>一键注入</button>
+              <button class="btn btn-danger" id="clearBtn" title="清除凭证">清除</button>
             </div>
 
             <p class="workspace-note">当前网站与登录地址一致时，登录成功后会自动注入并跳转到网站根目录。</p>
@@ -3010,31 +124,29 @@
       <div class="section-block expanded" id="adminTokenSection">
         <div class="section-header">
           <div class="section-header-left">
-            <div class="section-icon mint"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l4 4M14 6l4 4"/></svg></div>
-            <span class="section-header-title">后台 Token</span>
+            <span class="section-header-title">后台 Token 与 API 域名</span>
           </div>
-          <!-- no toggle needed here, always open -->
         </div>
-        <div class="section-content" style="border-top:1px solid var(--border)">
+        <div class="section-content">
 
           <div class="token-shell" id="tokenWrap">
             <div class="token-shell-bar">
               <span class="token-shell-bar-label">后台 JWT / Token</span>
               <span class="token-shell-bar-dot"></span>
             </div>
-            <div class="token-box empty" id="tokenValue" contenteditable="true" role="textbox" aria-multiline="true"
+            <div class="token-box empty" id="tokenValue" aria-label="后台 JWT / Token" spellcheck="false" contenteditable="true" role="textbox" aria-multiline="true"
               data-placeholder="尚未获取 · 请先登录，或点击此处粘贴后台 Token"></div>
             <div class="token-meta"    id="tokenUpdated"></div>
           </div>
 
           <div class="utility-actions">
             <button class="btn btn-primary" id="injectAdminTokenToolBtn" type="button" disabled>一键注入当前网站</button>
-            <button class="btn btn-ghost" id="copyTokenBtn" disabled>复制后台 Token</button>
-            <button class="btn btn-danger" id="clearTokenToolBtn" type="button">清空 Token</button>
+            <button class="btn btn-ghost" id="copyTokenBtn" disabled>复制 Token</button>
+            <button class="btn btn-danger" id="clearTokenToolBtn" type="button">清空</button>
           </div>
 
           <div class="callout">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4M6.6 6.6l2.1 2.1M15.3 15.3l2.1 2.1M6.6 17.4l2.1-2.1M15.3 8.7l2.1-2.1"/></svg> 后台 Token 用于后台接口和同域名网站登录；师生查询会另行获取 AI 平台 Token，二者不会混用
+            后台 Token 用于后台登录。师生查询单独使用 AI 平台 Token。
           </div>
 
         </div>
@@ -3044,11 +156,10 @@
       <div class="section-block expanded" id="adminDomainSection">
         <div class="section-header">
           <div class="section-header-left">
-            <div class="section-icon green"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></div>
             <span class="section-header-title">API 域名</span>
           </div>
         </div>
-        <div class="section-content" style="border-top:1px solid var(--border)">
+        <div class="section-content">
 
           <div class="token-shell" id="domainWrap">
             <div class="token-shell-bar">
@@ -3057,7 +168,7 @@
             <button class="workspace-icon-btn domain-copy-btn" id="copyDomainBtn" type="button" title="复制域名" aria-label="复制域名" disabled>
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>
             </button>
-            <div class="token-box empty" id="domainValue" contenteditable="true" role="textbox" aria-multiline="true"
+            <div class="token-box empty" id="domainValue" aria-label="API 域名" spellcheck="false" contenteditable="true" role="textbox" aria-multiline="true"
               data-placeholder="输入当前环境的 API 地址"></div>
             <div class="token-meta"    id="domainUpdated"></div>
           </div>
@@ -3068,8 +179,7 @@
           </div>
 
           <div class="callout">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4M6.6 6.6l2.1 2.1M15.3 15.3l2.1 2.1M6.6 17.4l2.1-2.1M15.3 8.7l2.1-2.1"/></svg> 修改后端域名后，API 登录与师生查询都将使用该地址。
-            留空则恢复当前环境默认域名
+            后台登录和师生查询共用此地址。留空将恢复默认域名
             <code id="domainDefaultHint"></code>
           </div>
 
@@ -3082,7 +192,7 @@
             <strong>登录过的账号</strong>
             <span id="adminHistoryCount">0 条</span>
           </div>
-          <p class="admin-history-meta">账号与 API 域名一起保存。应用时会同时切换密码和 Token；Token 过期时重新登录。</p>
+          <p class="admin-history-meta">应用账号时会一并切换密码、API 域名和 Token。Token 过期后请重新登录。</p>
           <div class="admin-history-list" id="adminHistoryList" aria-live="polite">
             <div class="recent-empty">暂无登录历史，成功登录后会自动保存。</div>
           </div>
@@ -3097,11 +207,10 @@
       <div class="section-block expanded" id="quickLoginSection">
         <div class="section-header quick-section-toggle" id="quickLoginHeader" role="button" tabindex="0" aria-expanded="true" aria-controls="quickLoginBody">
           <div class="section-header-left">
-            <div class="section-icon mint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5L18.5 10H12l1-8z"/></svg></div>
             <span class="section-header-title">师生关联查询</span>
           </div>
           <div class="section-header-right">
-            <div class="quick-auth-notice" id="quickAuthNotice" data-kind="loading" role="status" aria-live="polite">正在检查后台 Token...</div>
+            <div class="quick-auth-notice" id="quickAuthNotice" data-kind="loading" role="status" aria-live="polite">正在检查后台 Token…</div>
             <div class="chevron">▼</div>
           </div>
         </div>
@@ -3115,7 +224,7 @@
 
             <section class="quick-recent-section" id="quickHistorySection" aria-labelledby="quickRecentHeading">
               <div class="quick-section-heading">
-                <h3 class="quick-section-title" id="quickRecentHeading">最近登录</h3>
+                <h3 class="quick-section-title" id="quickRecentHeading">最近使用</h3>
                 <span class="quick-stage-status" id="quickRecentCount">0 条</span>
               </div>
               <div class="workspace-history-filters" id="quickHistoryFilters">
@@ -3137,15 +246,14 @@
               </div>
             </section>
 
-            <!-- 指令轨：模式切换与步骤进度合成一个双层壳，外托盘 + 内核，避免两条等重控件条互相打架 -->
             <div class="quick-command-rail">
               <div class="quick-mode-switcher" role="tablist" aria-label="查询任务">
                 <button class="env-btn active" id="modeTeacherBtn" type="button" role="tab" aria-controls="teacherModePanel">
-                  <span class="quick-mode-name">教师 -> 学生</span>
+                  <span class="quick-mode-name">教师 → 学生</span>
                   <span class="quick-mode-desc">选老师，查他班里的学生</span>
                 </button>
                 <button class="env-btn" id="modeStudentBtn" type="button" role="tab" aria-controls="studentModePanel">
-                  <span class="quick-mode-name">学生 -> 教师</span>
+                  <span class="quick-mode-name">学生 → 教师</span>
                   <span class="quick-mode-desc">选学生，查班里的老师</span>
                 </button>
               </div>
@@ -3220,7 +328,7 @@
                 </div>
                 <div class="quick-stage-body" id="teacherIdentityStepBody">
                   <div class="quick-subhead-row">
-                    <span class="quick-label">教师筛选</span>
+                    <span class="quick-label">AI 平台教师匹配</span>
                     <button class="btn btn-ghost quick-secondary-btn" id="teacherRefreshBtn" type="button">刷新</button>
                   </div>
                   <div class="quick-field-grid equal">
@@ -3243,7 +351,6 @@
                 </div>
                 <div class="quick-stage-body">
                   <div class="teacher-duties hidden" id="teacherDuties" role="group" aria-label="按教学班级筛选学生"></div>
-                  <!-- 姓名/学号是主检索，常驻；学科～班级四级 scope 收进披露区，靠计数徽标回述已生效的条件 -->
                   <div class="quick-search-bar">
                     <label class="quick-sr-only" for="studentNameSearch">学生姓名</label>
                     <input class="field-input" id="studentNameSearch" type="text" autocomplete="off" placeholder="姓名">
@@ -3357,7 +464,7 @@
     <!-- ── PANEL C : 高校（高职校 / 知雀） ── -->
     <div class="panel" id="panel-other">
 
-      <div class="workspace-subnav" id="otherSubviewNav" aria-label="高校直达任务">
+      <div role="group" class="workspace-subnav" id="otherSubviewNav" aria-label="高校直达任务">
         <button class="active" type="button" data-other-view="account" aria-pressed="true">账号登入</button>
         <button type="button" data-other-view="teachers" aria-pressed="false">教师直达</button>
       </div>
@@ -3365,50 +472,40 @@
       <div class="section-block expanded" id="otherLoginSection">
         <div class="section-header" id="otherLoginHeader">
           <div class="section-header-left">
-            <div class="section-icon green"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></div>
             <span class="section-header-title">高校登录</span>
-          </div>
-          <div class="section-header-right">
-            <span class="badge success">high-school</span>
           </div>
         </div>
         <div class="collapsible-body" id="otherLoginBody">
           <div class="section-content">
 
-            <label class="field-label">网站地址</label>
+            <label class="field-label" for="otherSiteUrl">网站地址</label>
             <div class="field">
               <input class="field-input" id="otherSiteUrl" type="text" autocomplete="off"
                 placeholder="https://high-school.huayuntiantu.com">
             </div>
 
-            <label class="field-label">账号</label>
+            <label class="field-label" for="otherAccount">账号</label>
             <div class="field">
               <input class="field-input" id="otherAccount" type="text" autocomplete="off" placeholder="手机号">
             </div>
 
-            <label class="field-label">密码</label>
+            <label class="field-label" for="otherPassword">密码</label>
             <div class="field">
               <div class="pw-wrap">
                 <input class="field-input" id="otherPassword" type="password" autocomplete="off" placeholder="输入密码">
-                <span class="pw-toggle" id="otherPwdToggle">显示</span>
+                <button type="button" class="pw-toggle" id="otherPwdToggle" aria-controls="otherPassword" aria-pressed="false">显示</button>
               </div>
             </div>
 
             <div class="btn-row">
-              <button class="btn btn-ghost"   id="otherLoginBtn">仅获取 Token</button>
               <button class="btn btn-primary" id="otherEnterBtn">一键登入</button>
-              <button class="btn btn-primary" id="otherZhiqueBtn">知雀 SSO</button>
-            </div>
-
-            <div class="callout">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4M6.6 6.6l2.1 2.1M15.3 15.3l2.1 2.1M6.6 17.4l2.1-2.1M15.3 8.7l2.1-2.1"/></svg> 「登录」仅获取 token；「一键登入」进入高职校系统；
-              「知雀」对齐教师端 AI 数字课，SSO 进入 a.zhique.cn。
+              <button class="btn btn-soft" id="otherZhiqueBtn" title="知雀单点登录">知雀 SSO</button>
+              <button class="btn btn-ghost" id="otherLoginBtn">仅获取 Token</button>
             </div>
 
             <section id="otherHistorySection" class="workspace-utility-source">
               <div class="utility-section-heading">
-                <strong>最近登录</strong>
-                <span>复用已保存账号</span>
+                <strong id="otherHistoryCount">最近登录</strong>
               </div>
               <div class="recent-list" id="otherHistoryList">
                 <div class="recent-empty">暂无历史记录</div>
@@ -3429,30 +526,31 @@
         </div>
       </div>
 
+      <p class="callout">“一键登入”打开高职校系统。“知雀 SSO”通过单点登录打开教师端 AI 数字课。</p>
+
       <div class="section-block expanded" id="otherTokenSection">
         <div class="section-header">
           <div class="section-header-left">
-            <div class="section-icon mint"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l4 4M14 6l4 4"/></svg></div>
-            <span class="section-header-title">Access Token</span>
+            <span class="section-header-title">高校 Access Token</span>
           </div>
         </div>
-        <div class="section-content" style="border-top:1px solid var(--border)">
+        <div class="section-content">
 
           <div class="token-shell" id="otherTokenWrap">
             <div class="token-shell-bar">
               <span class="token-shell-bar-label">JWT / Token</span>
               <span class="token-shell-bar-dot"></span>
             </div>
-            <div class="token-box empty" id="otherTokenValue" contenteditable="true" role="textbox" aria-multiline="true"
+            <div class="token-box empty" id="otherTokenValue" aria-label="高校 Access Token" spellcheck="false" contenteditable="true" role="textbox" aria-multiline="true"
               data-placeholder="尚未获取 · 请先登录，或点击此处粘贴 Token"></div>
             <div class="token-meta" id="otherTokenUpdated"></div>
           </div>
 
-          <div class="list-item-meta hidden" id="otherUserMeta" style="margin:8px 0 4px;"></div>
+          <div class="list-item-meta hidden" id="otherUserMeta"></div>
 
           <div class="utility-actions">
             <button class="btn btn-ghost" id="otherCopyTokenBtn" disabled>复制 Token</button>
-            <button class="btn btn-danger" id="otherClearTokenToolBtn" type="button">清空 Token</button>
+            <button class="btn btn-danger" id="otherClearTokenToolBtn" type="button">清空</button>
           </div>
 
         </div>
@@ -3466,57 +564,46 @@
       <div class="section-block expanded" id="appLoginSection">
         <div class="section-header" id="appLoginHeader">
           <div class="section-header-left">
-            <div class="section-icon green"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 5h4M11 19h2"/></svg></div>
             <span class="section-header-title">APP 登录</span>
-          </div>
-          <div class="section-header-right">
-            <span class="badge success">APP</span>
           </div>
         </div>
         <div class="collapsible-body" id="appLoginBody">
           <div class="section-content">
 
-            <label class="field-label">站点地址</label>
+            <label class="field-label" for="appSiteUrl">站点地址</label>
             <div class="field">
               <input class="field-input" id="appSiteUrl" type="text" autocomplete="off"
                 placeholder="http://localhost:5173">
             </div>
 
-            <label class="field-label">学校</label>
+            <label class="field-label" for="appSchoolSearch">学校</label>
             <div class="field">
               <input class="field-input" id="appSchoolSearch" type="text" autocomplete="off"
                 placeholder="选择 / 搜索学校名称">
-              <div class="list hidden" id="appSchoolList"></div>
+              <div class="list hidden" id="appSchoolList" tabindex="-1"></div>
               <div class="list-empty hidden" id="appSchoolEmpty">未找到学校</div>
             </div>
 
-            <label class="field-label">账号</label>
+            <label class="field-label" for="appAccount">学生账号</label>
             <div class="field">
               <input class="field-input" id="appAccount" type="text" autocomplete="off" placeholder="学生账号">
             </div>
 
-            <label class="field-label">密码</label>
+            <label class="field-label" for="appPassword">密码</label>
             <div class="field">
               <div class="pw-wrap">
                 <input class="field-input" id="appPassword" type="password" autocomplete="off" placeholder="输入密码">
-                <span class="pw-toggle" id="appPwdToggle">显示</span>
+                <button type="button" class="pw-toggle" id="appPwdToggle" aria-controls="appPassword" aria-pressed="false">显示</button>
               </div>
             </div>
 
             <div class="btn-row">
               <button class="btn btn-primary" id="appLoginBtn">一键登录</button>
             </div>
-            <p class="workspace-note">登录态将注入到已打开的同源页面</p>
-
-            <div class="callout">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4M6.6 6.6l2.1 2.1M15.3 15.3l2.1 2.1M6.6 17.4l2.1-2.1M15.3 8.7l2.1-2.1"/></svg> 填写站点地址、选择学校并输入学生账号和密码后点击「一键登录」，插件会保存 APP Token 与登录历史。
-              请先打开与站点地址同源的页面；登录成功后将向该页面注入 token 和 userInfo，并跳转到站点首页。
-            </div>
 
             <section id="appHistorySection" class="workspace-utility-source">
               <div class="utility-section-heading">
-                <strong>最近登录</strong>
-                <span>按租户和班级筛选</span>
+                <strong id="appHistoryCount">APP 登录历史</strong>
               </div>
               <div class="app-history-filters hidden" id="appHistoryFilters">
                 <label class="quick-sr-only" for="appHistoryTenantFilter">按租户筛选历史记录</label>
@@ -3538,30 +625,31 @@
         </div>
       </div>
 
+      <p class="callout workspace-note">请先打开与站点地址同源的页面。登录后会保存 APP Token 和历史记录，将登录信息注入该页面并跳转到站点首页。</p>
+
       <div class="section-block expanded" id="appTokenSection">
         <div class="section-header">
           <div class="section-header-left">
-            <div class="section-icon mint"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l4 4M14 6l4 4"/></svg></div>
-            <span class="section-header-title">Access Token</span>
+            <span class="section-header-title">APP Access Token</span>
           </div>
         </div>
-        <div class="section-content" style="border-top:1px solid var(--border)">
+        <div class="section-content">
 
           <div class="token-shell" id="appTokenWrap">
             <div class="token-shell-bar">
               <span class="token-shell-bar-label">JWT / Token</span>
               <span class="token-shell-bar-dot"></span>
             </div>
-            <div class="token-box empty" id="appTokenValue" contenteditable="true" role="textbox" aria-multiline="true"
+            <div class="token-box empty" id="appTokenValue" aria-label="APP Access Token" spellcheck="false" contenteditable="true" role="textbox" aria-multiline="true"
               data-placeholder="尚未获取 · 请先登录，或点击此处粘贴 Token"></div>
             <div class="token-meta" id="appTokenUpdated"></div>
           </div>
 
-          <div class="list-item-meta hidden" id="appUserMeta" style="margin:8px 0 4px;"></div>
+          <div class="list-item-meta hidden" id="appUserMeta"></div>
 
           <div class="utility-actions">
             <button class="btn btn-ghost" id="appCopyTokenBtn" disabled>复制 Token</button>
-            <button class="btn btn-danger" id="appClearTokenToolBtn" type="button">清空 Token</button>
+            <button class="btn btn-danger" id="appClearTokenToolBtn" type="button">清空</button>
           </div>
 
         </div>
@@ -3585,7 +673,7 @@
       <details class="component-page" id="componentPageDetails">
         <summary aria-label="查看当前页面与项目目录"><span class="component-page-origin" id="componentPageOrigin">正在读取页面…</span><span class="component-page-more"><span id="componentFrameworkSummary">页面信息</span><svg class="component-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></span></summary>
         <div class="component-project-details">
-          <p class="component-muted">当前页面</p><p class="component-path" id="componentPageUrl">正在读取当前页面…</p>
+          <p class="component-muted">当前页面 URL</p><p class="component-path" id="componentPageUrl">正在读取当前页面…</p>
           <p class="component-muted component-detail-label">页面类型</p><p class="component-path" id="componentFramework">开启时自动识别</p>
           <p class="component-muted component-detail-label">项目目录</p><p class="component-path" id="componentProjectRoot">开启时自动识别</p>
           <p class="component-path component-detail-label" id="componentLastOpened" hidden></p>
@@ -3596,7 +684,7 @@
         <div class="component-click-trigger"><span class="component-muted">左键操作</span><span class="component-key-line"><kbd id="componentOpenShortcutLabel">⌘ Command</kbd><span class="component-mouse-action">＋ 左键</span></span></div>
         <div class="component-click-actions" id="componentClickAction" role="group" aria-label="选择左键操作" aria-describedby="componentClickActionHelp">
           <button class="component-click-action" id="componentClickActionOpen" type="button" data-click-action="open" aria-pressed="true">打开源码</button>
-          <button class="component-click-action" id="componentClickActionCopy" type="button" data-click-action="copy" aria-pressed="false">复制源码位置</button>
+          <button class="component-click-action" id="componentClickActionCopy" type="button" data-click-action="copy" aria-pressed="false">复制位置</button>
           <button class="component-click-action" id="componentClickActionAgent" type="button" data-click-action="agent" aria-pressed="false">发送任务</button>
         </div>
         <div class="component-click-help component-muted" id="componentClickActionHelp">
@@ -3607,7 +695,7 @@
         <div class="component-row component-parent-action"><span>查看父组件</span><span class="component-key-line"><kbd id="componentMenuShortcutLabel">⌘ Command</kbd><span class="component-mouse-action">＋ 右键</span></span></div>
       </section>
       <section class="component-settings" aria-label="定位设置">
-        <h2 class="component-section-title">设置</h2>
+        <h2 class="component-section-title">定位设置</h2>
         <div id="componentSettingsList">
           <details class="component-setting" id="componentEditorSection">
             <summary><span class="component-setting-title"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>编辑器</span><span class="component-setting-value"><span id="componentEditorName">待选择</span><svg class="component-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></span></summary>
@@ -3626,8 +714,8 @@
           <details class="component-setting" id="componentShortcutSection">
             <summary><span class="component-setting-title"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>快捷键</span><span class="component-setting-value">修改<svg class="component-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></span></summary>
             <div class="component-setting-body">
-              <div class="component-row"><span id="componentClickShortcutTitle">打开源码</span><button class="btn btn-ghost component-shortcut" id="componentOpenShortcut" type="button">⌘ Command</button></div>
-              <div class="component-row"><span>查看父组件</span><button class="btn btn-ghost component-shortcut" id="componentMenuShortcut" type="button">⌘ Command</button></div>
+              <div class="component-row"><span id="componentClickShortcutTitle">打开源码</span><button class="btn btn-ghost component-shortcut" id="componentOpenShortcut" aria-labelledby="componentClickShortcutTitle componentOpenShortcut" type="button">⌘ Command</button></div>
+              <div class="component-row"><span id="componentMenuShortcutTitle">查看父组件</span><button class="btn btn-ghost component-shortcut" id="componentMenuShortcut" aria-labelledby="componentMenuShortcutTitle componentMenuShortcut" type="button">⌘ Command</button></div>
               <p class="component-muted component-copy-hint" id="componentShortcutHint" role="status" hidden></p>
               <button class="btn btn-ghost component-text-btn" id="componentResetShortcuts" type="button">恢复默认</button>
             </div>
@@ -3672,7 +760,7 @@
       </section>
     </div><!-- /panel-component -->
     </div><!-- /panels -->
-    <div class="utility-host" id="utilityHost">
+    <div class="settings-page">
       <section class="utility-screen" id="utility-settings" data-utility-id="settings" aria-label="设置" hidden>
         <div class="settings-item">
           <h2>重新加载扩展</h2>
@@ -3692,7 +780,9 @@
     </div>
   </main>
 
-  <nav class="workspace-dock" id="workspaceDock" aria-label="工具任务"></nav>
+  <nav class="workspace-dock c-dock" id="workspaceDock" aria-label="工具任务" hidden inert>
+    <div class="c-dock-glider" aria-hidden="true"></div>
+  </nav>
 
   <dialog class="admin-verification-dialog" id="clearCacheDialog" aria-labelledby="clearCacheTitle" aria-describedby="cacheScope">
     <h2 id="clearCacheTitle">清除所有插件缓存？</h2>

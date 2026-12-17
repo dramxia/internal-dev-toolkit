@@ -152,6 +152,7 @@ async function loadMessagesWithRuntime(sendMessage) {
   for (const [first, second] of [
     ['COMPONENT_START', 'COMPONENT_STOP'], ['COMPONENT_STOP', 'COMPONENT_START'],
     ['COMPONENT_CHOOSE_EDITOR', 'COMPONENT_CLEAR_EDITOR'], ['COMPONENT_CLEAR_EDITOR', 'COMPONENT_CHOOSE_EDITOR'],
+    ['OTHER_SAVE_CREDENTIALS', 'OTHER_SAVE_CREDENTIALS'], ['APP_SAVE_CREDENTIALS', 'APP_SAVE_CREDENTIALS'],
     ['APP_SAVE_TOKEN', 'APP_CLEAR_TOKEN'], ['OTHER_CLEAR_TOKEN', 'OTHER_SAVE_TOKEN'],
   ]) {
     for (const lateFailure of [true, false]) {

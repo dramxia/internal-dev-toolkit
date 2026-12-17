@@ -33,7 +33,7 @@
     const input = String(raw || '').trim();
     if (!input) return '';
     const explicitScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(input);
-    if (explicitScheme && !/^https?:\/\//i.test(input)) return '';
+    if (/^(?!https?:\/\/)[a-z][a-z\d+.-]*:(?!\d+(?:[/?#]|$))/i.test(input)) return '';
     try {
       const parsed = new URL(explicitScheme ? input : `http://${input}`);
       if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password) {
@@ -116,6 +116,7 @@
       : null;
     const placement = extractStudentPlacement(userDetail);
     return {
+      ...(value.siteUrl ? { siteUrl: normalizeSiteUrl(value.siteUrl), account: value.account || '' } : {}),
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
       user: value.user && typeof value.user === 'object' ? value.user : null,
@@ -173,19 +174,15 @@
         siteAt: site.at || 0, siteDraft: Boolean(site.draft),
       };
     }
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       chrome.storage.local.get(key, (items) => {
-        if (chrome.runtime?.lastError) {
-          resolve(defaultCredentials());
-          return;
-        }
-        const stored = normalizeCreds(items[key] || {});
-        // 首次无存储或历史地址为空时回填默认值，便于一键登录
-        resolve({
-          siteUrl: stored.siteUrl || DEFAULT_SITE_URL,
-          account: stored.account || DEFAULT_ACCOUNT,
-          password: stored.password || DEFAULT_PASSWORD,
-        });
+        if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
+        const stored = items[key];
+        if (!stored) return resolve(defaultCredentials());
+        const form = normalizeCreds(stored);
+        // 旧版空地址表示尚未配置。新版明确记录用户清空地址的选择。
+        if (!stored.siteUrl && !stored.siteCleared) form.siteUrl = DEFAULT_SITE_URL;
+        resolve(form);
       });
     });
   }
@@ -193,10 +190,18 @@
   async function saveCredentials(partial, options = partial) {
     if (options?.source === 'relations') throw new Error('请在关系页验证学生登录后保存');
     const next = normalizeCreds(partial);
+    if (partial.siteUrl && !next.siteUrl) throw new Error('站点地址无效，请输入 HTTP(S) 地址');
+    if (!next.siteUrl) next.siteCleared = true;
     if (!hasChromeStorage()) return next;
     const key = await storageKey(CRED_KEY, options);
+    const previous = await getCredentials();
+    const writes = { [key]: next };
+    if (next.siteUrl !== previous.siteUrl || next.account !== previous.account) {
+      writes[TOKEN_KEY] = { token: '' };
+    }
+    options.checkEdit?.();
     return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [key]: next }, () => {
+      chrome.storage.local.set(writes, () => {
         if (chrome.runtime?.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
@@ -222,6 +227,8 @@
 
   async function saveToken(token, user = null, userDetail = null, options) {
     const next = normalizeToken({
+      siteUrl: options?.siteUrl,
+      account: options?.account,
       token: String(token || ''),
       updatedAt: Date.now(),
       user,
@@ -229,6 +236,7 @@
     });
     if (!hasChromeStorage()) return next;
     const key = await storageKey(TOKEN_KEY, options);
+    await options?.checkStored?.(key);
     options?.checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.set({ [key]: next }, () => {
@@ -244,6 +252,7 @@
   async function clearToken(options) {
     if (!hasChromeStorage()) return;
     const key = await storageKey(TOKEN_KEY, options);
+    await options?.checkStored?.(key);
     options?.checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.remove(key, () => chrome.runtime?.lastError
@@ -287,15 +296,15 @@
   async function getHistory(options) {
     if (!hasChromeStorage()) return [];
     const key = await storageKey(HISTORY_KEY, options);
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       chrome.storage.local.get(key, (items) => {
         if (chrome.runtime?.lastError) {
-          resolve([]);
+          reject(new Error(chrome.runtime.lastError.message));
           return;
         }
         const raw = Array.isArray(items[key]) ? items[key] : [];
         const records = raw
-          .map(normalizeHistoryItem)
+          .map(item => normalizeHistoryItem({ at: 0, ...item }))
           .filter((record) => record.account)
           .slice(0, MAX_HISTORY);
         if (options?.source !== 'relations' && raw.length !== records.length) {
@@ -335,6 +344,12 @@
   async function deleteHistory(options = {}) {
     const identity = historyIdentity(options);
     const records = await getHistory(options);
+    const { expectedAt } = options;
+    if (Number.isFinite(expectedAt)) {
+      const current = records.find(item => historyIdentity(item) === identity);
+      if (!current) throw new Error('历史记录已删除，请重新选择');
+      if (current.at !== expectedAt) throw new Error('历史记录已变更，请重新选择');
+    }
     const filtered = records.filter((r) => historyIdentity(r) !== identity);
     if (!hasChromeStorage()) return { ok: true, records: filtered };
     const key = await storageKey(HISTORY_KEY, options);
@@ -512,7 +527,7 @@
   // 拉取学校列表：educationList 返回全量，前端做模糊搜索
   async function listSchools({ siteUrl } = {}) {
     const creds = await getCredentials();
-    const finalSiteUrl = normalizeSiteUrl(siteUrl || creds.siteUrl);
+    const finalSiteUrl = normalizeSiteUrl(siteUrl ?? creds.siteUrl);
     if (!finalSiteUrl) throw new Error('请先填写站点地址');
 
     const res = await postJson(finalSiteUrl, '/huayun-ai/client/tenant/educationList', {});
@@ -559,13 +574,13 @@
     const creds = await getCredentials(context);
     const relation = context.source === 'relations';
     if (relation && (!account || !password || creds.siteDraft)) throw new Error('请确认站点并刷新学生列表后重试');
-    const finalSiteUrl = normalizeSiteUrl(siteUrl || creds.siteUrl);
+    const finalSiteUrl = normalizeSiteUrl(siteUrl ?? creds.siteUrl);
     if (!finalSiteUrl) {
       throw new Error('请先填写站点地址');
     }
-    // 始终优先使用本次传入的账号密码，避免切换账号后仍落到缓存旧值
-    const finalAccount = String(account != null && account !== '' ? account : (creds.account || DEFAULT_ACCOUNT)).trim();
-    const finalPassword = String(password != null && password !== '' ? password : (creds.password || DEFAULT_PASSWORD));
+    const sameSite = finalSiteUrl === creds.siteUrl;
+    const finalAccount = String(account ?? (sameSite ? creds.account : '')).trim();
+    const finalPassword = String(password ?? (sameSite && finalAccount === creds.account ? creds.password : ''));
     if (!finalAccount || !finalPassword) {
       throw new Error('请输入账号和密码');
     }
@@ -643,7 +658,7 @@
           (context.studentId && detail.id && String(detail.id) !== context.studentId)) {
         throw new Error('学生或租户信息不匹配，请刷新学生列表后重试');
       }
-    } else await saveToken(token, userInfo, userDetail, context);
+    } else await saveToken(token, userInfo, userDetail, { ...context, siteUrl: finalSiteUrl, account: finalAccount });
     return {
       token,
       user,
@@ -713,6 +728,7 @@
 
     const tab = await findSiteTab(siteUrl, context?.windowId);
     await checkRelation(context);
+    context?.checkEdit?.();
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       world: 'MAIN',
@@ -733,7 +749,7 @@
 
   async function loginAndInject(payload = {}) {
     const creds = await getCredentials(payload);
-    const finalSiteUrl = normalizeSiteUrl(payload.siteUrl || creds.siteUrl);
+    const finalSiteUrl = normalizeSiteUrl(payload.siteUrl ?? creds.siteUrl);
     if (!finalSiteUrl) {
       throw new Error('站点地址无效，请输入 HTTP(S) 地址');
     }
@@ -766,6 +782,7 @@
       };
       return common.adminEnvironment.exclusive ? common.adminEnvironment.exclusive(commit) : commit();
     }
+    payload.checkEdit?.();
     if (shouldRecordHistory) {
       // 登录和用户详情获取成功后先落历史，再注入页面并跳转。
       await recordHistory({

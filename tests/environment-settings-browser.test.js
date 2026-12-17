@@ -16,6 +16,12 @@ function backgroundFixture() {
     }
     requests.push([route.origin, route.pathname, options?.headers?.Authorization]);
     let data = { records: [], total: 0 };
+    if (route.pathname.endsWith('/university/login')) {
+      data = { account: JSON.parse(options.body).account, accessToken: 'session-' + route.hostname };
+    }
+    if (route.pathname.endsWith('/teacher/pageList')) {
+      data = { records: [{ name: route.hostname, phone: 'fixture-teacher' }], total: 1 };
+    }
     if (globalThis.adminFixture && route.pathname.endsWith('/auth/login')) {
       const body = JSON.parse(options.body);
       globalThis.loginMatches = body.mobile === 'old-one' && body.password === await bg.api.encryptPassword('dummy');
@@ -112,7 +118,9 @@ function backgroundFixture() {
     if (globalThis.holdLists) await new Promise(resolve => { globalThis.releaseApp = resolve; });
     return { schools: [{ tenantId: 'tenant', tenantName: '模拟学校' }] };
   };
-  bg.otherLogin.listTeachers = async () => {
+  const listTeachers = bg.otherLogin.listTeachers;
+  bg.otherLogin.listTeachers = async payload => {
+    if (globalThis.checkTeacherOrigin) return listTeachers(payload);
     if (globalThis.holdLists) await new Promise(resolve => { globalThis.releaseOther = resolve; });
     return { records: [{ name: '模拟教师', phone: '13000000000' }], total: 1 };
   };
@@ -286,7 +294,7 @@ async function seed() {
     }, id);
     const settings = async () => {
       await click('workspaceSettingsBtn');
-      await page.waitForFunction(() => view().document.activeElement === byId('reloadExtensionBtn'));
+      await page.waitForFunction(() => view().document.activeElement === byId('workspaceBackBtn'));
     };
     const hasLogin = () => page.evaluate(async () => {
       const ns = view().InternalDevToolkit;
@@ -308,10 +316,10 @@ async function seed() {
     await worker.evaluate(() => { globalThis.pauseRoute = '/huayun-ai/admin/tenant/page'; });
     await page.evaluate(() => byId('adminHistoryList').querySelector('button').click());
     await poll(() => worker.evaluate(() => !!globalThis.releaseLogin)).toBe(true);
-    await click('workspaceBackBtn');
+    await click('workspaceHistoryBtn');
     await page.evaluate(() => view().document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
     if (native) await new Promise(resolve => setTimeout(resolve, 5100));
-    await click('workspaceBackBtn');
+    await click('workspaceHistoryBtn');
     await settings();
     await page.evaluate(() => view().document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
     await page.waitForFunction(() => !byId('utility-admin-history').hidden &&
@@ -345,7 +353,7 @@ async function seed() {
     const dialog = page.locator('#adminVerificationDialog');
     const openSettings = async () => {
       await page.locator('#workspaceSettingsBtn').press('Enter');
-      await expect(page.locator('#reloadExtensionBtn')).toBeFocused();
+      await expect(page.locator('#workspaceBackBtn')).toBeFocused();
     };
     const leaveSettings = async () => {
       await page.keyboard.press('Escape');
@@ -386,7 +394,7 @@ async function seed() {
       await poll(() => worker.evaluate(() => requests.filter(([, path]) => path.endsWith('/tenant/page')).length)).toBe(1);
       await expect(button).toBeEnabled();
       await expect(dialog).toBeHidden();
-      await expect(page.locator('#reloadExtensionBtn')).toBeFocused();
+      await expect(page.locator('#workspaceBackBtn')).toBeFocused();
       assert.ok(await page.evaluate(() => !globalToast.textContent && !globalToast.classList.contains('show')));
       assert.equal((await storage())[key].id === original, mode !== 'resume');
       await leaveSettings();
@@ -408,11 +416,11 @@ async function seed() {
         await worker.evaluate(() => { releaseLogin(); globalThis.pauseRoute = globalThis.releaseLogin = null; });
         await expect(button).toBeEnabled();
         await expect(dialog).toBeHidden();
-        await expect(page.locator('#reloadExtensionBtn')).toBeFocused();
+        await expect(page.locator('#workspaceBackBtn')).toBeFocused();
         await leaveSettings();
       }
     }
-    await back(page);
+    await closeHistory(page);
     await page.evaluate(() => {
       const messages = InternalDevToolkit.messages;
       const send = messages.sendToBackground;
@@ -444,12 +452,12 @@ async function seed() {
       await page.waitForFunction(() => !!window.releaseHistory);
       await openSettings();
       await page.evaluate(() => { releaseHistory(); window.waitForHistory = window.releaseHistory = null; });
-      await expect(page.locator('#reloadExtensionBtn')).toBeFocused();
+      await expect(page.locator('#workspaceBackBtn')).toBeFocused();
       await leaveSettings();
       await expect(screen).toBeVisible();
       assert.equal(await page.evaluate(() => submissions), 0);
       if (!action) await expect(row).toHaveValue('teacher');
-      await back(page);
+      await closeHistory(page);
     }
     await context.close();
     console.log('后台历史恢复、迟到验证、取消、重复点击、环境往返及其他历史页键盘导航通过');
@@ -782,11 +790,12 @@ async function seed() {
     assert.deepEqual(await tabs(), beforeCopy);
     assert.deepEqual(await worker.evaluate(() => mixed.at(-1)), ['login', 'idB', 'B', '1']);
     await page.evaluate(B => {
-      for (const [field, value, event] of [['select', 'local', 'change'], ['input', '5271', 'input'], ['select', 'online', 'change']]) {
-        const input = el(B + ' ' + field);
-        input.value = value;
-        input.dispatchEvent(new (view().Event)(event, { bubbles: true }));
-      }
+      click(B + ' .env-opt[data-val="local"]');
+      const input = el(B + ' input.quick-user-port');
+      input.value = '5271';
+      input.dispatchEvent(new (view().Event)('input', { bubbles: true }));
+      input.dispatchEvent(new (view().Event)('change', { bubbles: true }));
+      click(B + ' .env-opt[data-val="online"]');
     }, B);
     const data = await storage();
     const key = Object.keys(data).find(k => k.startsWith(prefix + ':'));
@@ -809,7 +818,7 @@ async function seed() {
     await page.waitForFunction(() => el('#quickActionStatus').textContent === '已应用最近登录信息');
     assert.deepEqual(await worker.evaluate(() => mixed.filter(r => r[0] === 'teacher')),
       [['teacher', 'https://a.test', 'same'], ['teacher', 'https://b.test', 'same']]);
-    await click('#workspaceBackBtn');
+    await click('#workspaceHistoryBtn');
     await page.waitForFunction(() => el('#teacherUserSummary [data-tenant-id="B"]'));
     assert.equal((await teacher()).selectedTenant.tenantId, 'B');
     assert.deepEqual((await teacher()).userPage.records.map(r => r.tenantId), ['B']);
@@ -884,9 +893,20 @@ async function seed() {
   const relationTab = '[data-workspace-id$=":relations"]';
   const firstTeacher = page => page.locator('#userList .quick-user-card').first();
   const recentCards = page => page.locator('#recentList .quick-user-card');
-  const target = (card, value) => card.locator('select').selectOption(value);
+  const selectedTarget = card => card.locator('.env-opt[aria-pressed="true"]');
+  const chooseTarget = (card, value) => card.locator('.env-opt[data-val="' + value + '"]').click();
   const port = card => card.locator('input.quick-user-port');
   const history = page => page.locator('#workspaceHistoryBtn').click();
+  const closeHistory = async page => {
+    await expect(page.locator('[id^="utility-"][id$="-history"]:visible')).toHaveCount(1);
+    await history(page);
+    await expect(page.locator('[id^="utility-"][id$="-history"]:visible')).toHaveCount(0);
+  };
+  const closeToken = async page => {
+    await expect(page.locator('[id^="utility-"][id$="-token"]:visible')).toHaveCount(1);
+    await page.locator('#workspaceTokenBtn').click();
+    await expect(page.locator('[id^="utility-"][id$="-token"]:visible')).toHaveCount(0);
+  };
   const back = page => page.locator('#workspaceBackBtn').click();
   const prefix = 'quickLoginRecent:gpt-admin-pre:test';
   const user = JSON.stringify(['tenantA', 'teacher1', 'teacher']);
@@ -922,12 +942,13 @@ async function seed() {
       await page.locator('#workspaceTokenBtn').click();
       await page.locator('#domainValue').fill(urls[i] + '/');
       await page.locator('#applyDomainBtn').click();
+      await expect(page.locator('#domainSummaryValue')).toHaveText(urls[i]);
       await expect(page.locator('#domainValue')).toHaveText(urls[i]);
       await expect(page.locator('#tokenValue')).toHaveText('');
       await page.locator('#tokenValue').fill('manual-fixture-' + i);
       await page.locator('#tokenValue').press('Tab');
       await poll(async () => (await storage())['adminToken:gpt-admin-pre:test']?.token === 'manual-fixture-' + i).toBe(true);
-      await back(page);
+      await closeToken(page);
       await page.locator(relationTab).click();
       await history(page);
     };
@@ -935,9 +956,9 @@ async function seed() {
       await selectSite(i);
       await expect(page.locator('#recentList')).toContainText('暂无最近登录记录');
       await expect(recentCards(page)).toHaveCount(0);
-      await back(page);
+      await closeHistory(page);
       const row = await teachers(page);
-      await target(row, 'local');
+      await chooseTarget(row, 'local');
       await expect(port(row)).toHaveValue('8088');
       await port(row).fill(ports[i]);
       await openPlatform(row, ports[i]);
@@ -955,7 +976,7 @@ async function seed() {
       await page.locator('#quickHistoryEnvFilter').selectOption('local');
       await expect(recentCards(page)).toHaveCount(1);
       await expect(port(recentCards(page))).toHaveValue(ports[i]);
-      await back(page);
+      await closeHistory(page);
     }
     const all = await storage();
     assert.ok(!(prefix in all) && !JSON.stringify(Object.keys(all)).includes('manual-fixture'));
@@ -979,7 +1000,7 @@ async function seed() {
     await recentCards(page).locator('[data-action="open"]').click();
     await poll(() => worker.evaluate(() => !!globalThis.releaseLogin)).toBe(true);
     const pages = context.pages().length;
-    await back(page);
+    await closeHistory(page);
     await selectSite(0);
     await worker.evaluate(() => { releaseLogin(); globalThis.pauseRoute = null; });
     await poll(() => worker.evaluate(() => globalThis.oldLoginRejected)).toBe(true);
@@ -989,10 +1010,10 @@ async function seed() {
     await card.locator('.quick-user-more-btn').click();
     await card.locator('[data-card-action="apply"]').click();
     await expect(page.locator('#globalToast')).toHaveText('已应用并查询相关学生');
-    await back(page);
+    await closeHistory(page);
     await expect(port(page.locator('#teacherUserSummary'))).toHaveValue('5188');
     await history(page);
-    await target(card, 'online');
+    await chooseTarget(card, 'online');
     await card.locator('.quick-user-more-btn').click();
     await card.locator('[data-card-action="delete"]').click();
     await expect(card).toHaveCount(0);
@@ -1059,14 +1080,14 @@ async function seed() {
     }
     async function apply(role, env, value = env) {
       const card = await recent(role, env);
-      if (value !== env) await target(card, value);
-      await expect(card.locator('select')).toHaveValue(value);
+      if (value !== env) await chooseTarget(card, value);
+      await expect(selectedTarget(card)).toHaveAttribute('data-val', value);
       await expect(await clickApply(card, role)).toBeEnabled();
       await expect(page.locator('#quickActionStatus')).toHaveText('已应用最近登录信息');
-      await back(page);
+      await closeHistory(page);
       await check(role, value);
       const list = page.locator(role === 'teacher' ? '#userList' : '#accountList');
-      await expect(list.locator('select').first()).toHaveValue('local');
+      await expect(selectedTarget(list).first()).toHaveAttribute('data-val', 'local');
       if (role === 'student') {
         await expect(page.locator('#lookupStudentList button')).toHaveCount(1);
         await page.locator('#lookupStudentList button').click();
@@ -1089,9 +1110,9 @@ async function seed() {
       assert.doesNotMatch(JSON.stringify([all[key], all[prefsKey], all[accountKey]]), /token=demo|aiToken|loginUrl|Fixture#754/);
       assert.notEqual(item.domain, 'https://old-untrusted.test');
       assert.deepEqual([item.tenantId, item.loginId || item.id, item.localPort], ['tenantA', id(role), number]);
-      console.log(role, '快照', item.env, '摘要', await card.locator('select').inputValue());
+      console.log(role, '快照', item.env, '摘要', await selectedTarget(card).getAttribute('data-val'));
       await open(card, value);
-      await expect(card.locator('select')).toHaveValue(value);
+      await expect(selectedTarget(card)).toHaveAttribute('data-val', value);
       await expect(port(card)).toHaveValue(number);
       await expect(card.locator('[data-action="open"]')).toHaveAttribute('data-env', value);
       await expect(card.locator('[data-action="open"]')).toHaveAttribute('data-local-port', number);
@@ -1134,7 +1155,7 @@ async function seed() {
           list = page.locator('#accountList .quick-user-card');
         }
         await open(list, 'online');
-        await target(list, 'local');
+        await chooseTarget(list, 'local');
         await port(list).fill(number);
         await open(list, 'local');
       }
@@ -1150,14 +1171,14 @@ async function seed() {
         await apply(role, 'online');
         await restore('restart', role, 'online');
         await apply(role, 'local');
-        await target(summary(role), 'online');
-        await target(summary(role), 'local');
+        await chooseTarget(summary(role), 'online');
+        await chooseTarget(summary(role), 'local');
         await apply(role, 'online');
         for (const how of ['switch', 'reopen', 'reload', 'restart']) await restore(how, role, 'online');
         // 摘要改选、同账号从列表重选和历史卡片改选，分别验证最终的真实目标。
-        await target(summary(role), 'local');
+        await chooseTarget(summary(role), 'local');
         await restore('reload', role, 'local');
-        await target(summary(role), 'online');
+        await chooseTarget(summary(role), 'online');
         await page.locator(role === 'teacher' ? '#changeTeacherUserBtn' : '#changeStudentAccountBtn').click();
         await page.locator(role === 'teacher' ? '#userList .quick-row-select' : '#accountList .quick-row-select').first().click();
         await restore('reopen', role, 'local');
@@ -1180,7 +1201,7 @@ async function seed() {
       await worker.evaluate(() => { globalThis.failStudent = false; });
       await expect(await clickApply(student, 'student')).toBeEnabled();
       await expect(page.locator('#quickActionStatus')).toHaveText('已应用最近登录信息');
-      await back(page);
+      await closeHistory(page);
       await expect(page.locator('#lookupStudentList button')).toHaveCount(1);
       await worker.evaluate(() => { globalThis.paged = false; });
       // 校验途中重新搜索另一学生，迟到的结果应被丢弃。
@@ -1192,7 +1213,7 @@ async function seed() {
         await expect(button).toBeDisabled();
         await button.dispatchEvent('click');
         await worker.evaluate(() => { globalThis.pauseRoute = null; });
-        await back(page);
+        await closeHistory(page);
       }
       // 甲先应用本地，乙后应用网站。甲迟到且关闭，由乙恢复并实际打开。
       const old = page;
@@ -1241,12 +1262,12 @@ async function seed() {
       assert.equal((await storage())[prefsKey][user], number);
       for (const role of ['student', 'teacher']) {
         const card = await recent(role, 'online');
-        await expect(card.locator('select')).toHaveValue('local');
+        await expect(selectedTarget(card)).toHaveAttribute('data-val', 'local');
         await card.locator('.quick-user-more-btn').click();
         await card.locator('[data-card-action="delete"]').click();
         await expect(card).toHaveCount(0);
         assert.deepEqual((await storage())[accountKey].filter(row => row.role === role).map(row => row.env), ['local']);
-        await back(page);
+        await closeHistory(page);
       }
       await holdApply('local');
       async function loginAs(account) {
@@ -1260,7 +1281,7 @@ async function seed() {
       await worker.evaluate(() => releaseLogin());
       await history(page);
       await expect(page.locator('#recentList')).toContainText('暂无最近登录记录');
-      await back(page);
+      await closeHistory(page);
       await expect(summary('student')).toBeHidden();
       assert.ok(!(await storage())[key]);
       await loginAs('fixture');
@@ -1288,14 +1309,14 @@ async function seed() {
     let page = await panel();
     const list = await teachers(page);
     await openPlatform(list);
-    await target(list, 'local');
+    await chooseTarget(list, 'local');
     await port(list).fill('6217');
-    await target(list, 'online');
+    await chooseTarget(list, 'online');
     const prefs = 'quickLoginPreferences:' + groupKey('fixture', 'https://gpt-admin-pre.hwzxs.com');
     await poll(async () => (await storage())[prefs]?.[user]).toBe('6217');
     await history(page);
     const website = page.locator('#recentList [data-record-env="online"]').first();
-    await target(website, 'local');
+    await chooseTarget(website, 'local');
     await expect(port(website)).toHaveValue('6217');
     await openPlatform(website, '6217');
     assert.equal((await storage())[prefs][user], '6217');
@@ -1303,20 +1324,24 @@ async function seed() {
     await launch('ports');
     page = await panel();
     await page.locator(relationTab).click();
-    await expect(firstTeacher(page).locator('select')).toHaveValue('online');
+    await expect(selectedTarget(firstTeacher(page))).toHaveAttribute('data-val', 'online');
     await history(page);
     await expect(recentCards(page)).toHaveCount(2);
     const old = recentCards(page).last();
     await expect(port(old)).toHaveValue('6217');
     await port(old).fill('6244');
     await expect(port(old)).toBeFocused();
+    await expect(port(recentCards(page).first())).toHaveValue('6217');
+    await port(old).press('Enter');
+    await expect(port(old)).toBeFocused();
     await expect(port(recentCards(page).first())).toHaveValue('6244');
-    await back(page);
+    await closeHistory(page);
     const restored = firstTeacher(page);
-    await target(restored, 'local');
+    await chooseTarget(restored, 'local');
     await expect(port(restored)).toHaveValue('6244');
     await expect(port(page.locator('#userList .quick-user-card').nth(1))).toHaveValue('8088');
     await port(restored).fill('8088');
+    await port(restored).press('Tab');
     await poll(async () => (await storage())[prefs]?.[user]).toBe('8088');
     await openPlatform(restored, '8088');
   }
@@ -1352,7 +1377,7 @@ async function seed() {
     await launch('website');
     page = await panel();
     const row = await teachers(page);
-    await target(row, 'local');
+    await chooseTarget(row, 'local');
     await expect(port(row)).toHaveValue('6532');
     await openPlatform(row, '6532');
     const key = groupKey('fixture', url);
@@ -1395,7 +1420,7 @@ async function seed() {
       await click('workspaceTokenBtn');
       await page.locator('#domainValue').fill(url);
       await click('applyDomainBtn');
-      await back(page);
+      await closeToken(page);
       if (mode === 'cleared' || mode === 'restart') {
         await click('clearBtn');
         await expect(page.locator('#globalToast')).toHaveText('已清除');
@@ -1501,7 +1526,7 @@ async function seed() {
       await page.locator('#domainValue').fill(url);
       await page.locator('#applyDomainBtn').click();
       await poll(() => page.evaluate(() => InternalDevToolkit.currentProject.getBaseUrl())).toBe(url);
-      await back(page);
+      await closeToken(page);
     }
     const peer = await openPeer();
     await peer.locator(relationTab).click();
@@ -1633,7 +1658,7 @@ async function seed() {
     assert.ok(!JSON.stringify(await storage()).includes(draft));
     await peer.locator('#restoreDomainBtn').click();
     await expect(domain).toHaveText('https://gpt-admin-pre.hwzxs.com');
-    await back(peer);
+    await closeToken(peer);
     await peer.locator('#password').fill('pending-password');
     await blocked('原账号和密码');
     assert.ok(!JSON.stringify(await storage()).includes('pending-password'));
@@ -1682,6 +1707,8 @@ async function seed() {
       await click('#workspaceTokenBtn');
       await page.locator('#domainValue').fill(value);
       await click('#applyDomainBtn');
+      // 编辑框已有草稿，主界面地址更新后才表示新会话可用。
+      await expect(page.locator('#domainSummaryValue')).toHaveText(value);
       await expect(page.locator('#domainValue')).toHaveText(value);
       await tokenMatches('');
     };
@@ -1693,7 +1720,7 @@ async function seed() {
         await page.locator('#tokenValue').press('Tab');
         await tokenMatches('new-sample');
       }
-      await back(page);
+      await closeToken(page);
     }
     await click('#legacyRecovery summary');
     await page.locator('#legacyAddress').fill(url);
@@ -1744,7 +1771,7 @@ async function seed() {
       await history(page);
       await expect(recentCards(page)).toContainText('旧教师');
       await expect(port(recentCards(page))).toHaveValue('5222');
-      await back(page);
+      await closeHistory(page);
     }
     if (mode === 'preset') {
       await click(adminTab);
@@ -1755,7 +1782,7 @@ async function seed() {
         await click('#restoreDomainBtn');
         await expect(page.locator('#domainValue')).toHaveText(address);
         await poll(() => page.evaluate(() => InternalDevToolkit.currentProject.getBaseUrl())).toBe(address);
-        await back(page);
+        await closeToken(page);
       }
     }
     await context.close();
@@ -1777,8 +1804,7 @@ async function seed() {
       await expect(row()).toBeVisible();
       await expect(page.locator('#tenantList .list-item-title')).toHaveText(names);
       await expect(page.locator('#tenantPager')).toBeVisible();
-      await expect(page.locator('#tenantPager [aria-current="page"]')).toHaveText(String(current));
-      await expect(page.locator('#tenantPager .pager-info')).toHaveText('共 21 条');
+      await expect(page.locator('#tenantPager .pager-info[aria-current="page"]')).toHaveText(`第 ${current} / 3 页 · 共 21 条`);
       await expect(page.locator('#tenantList [aria-pressed="true"] .list-item-title')).toHaveText(selected ? [selected] : []);
     };
     const resume = async how => {
@@ -1839,7 +1865,7 @@ async function seed() {
     assert.equal(await worker.evaluate(() => userTenants.at(-1)), 'school21');
     await click('#changeTeacherTenantBtn');
     await teachers(page);
-    await firstTeacher(page).click({ position: { x: 2, y: 2 } });
+    await firstTeacher(page).locator('.quick-row-select').click();
     await expect(page.locator('#studentList .student-item-name')).toHaveText('学生甲');
     for (const [change, selector] of [['#changeTeacherIdentityBtn', '#teacherList .teacher-item'],
       ['#changeTeacherUserBtn', '#userList .quick-row-select']]) {
@@ -1877,7 +1903,7 @@ async function seed() {
     await page.locator(relationTab).click();
     await history(page);
     await expect(page.locator('#recentList')).toContainText('暂无最近登录记录');
-    await back(page);
+    await closeHistory(page);
     await page.locator(adminTab).click();
     await page.locator('#legacyRecovery summary').click();
     await page.locator('#legacyAddress').fill('https://a.test/backend');
@@ -2022,7 +2048,7 @@ async function seed() {
     await editor.locator('#modeTeacherBtn').click();
     await page.locator('#workspaceSettingsBtn').click();
     const reopened = await reload(page, false, async () => {
-      await editor.locator('#userList .quick-user-card').first().click({ position: { x: 2, y: 2 } });
+      await editor.locator('#userList .quick-user-card').first().locator('.quick-row-select').click();
       await editor.waitForFunction(() => document.querySelector('#studentList .student-item-name')?.getClientRects().length);
     });
     const saved = (await storage())[key].state;
@@ -2069,7 +2095,7 @@ async function seed() {
         if (mode === 'student') state.student.selectedAccount = selection;
         else state.teacher.selectedTenant = selection;
       }, mode);
-      await card.locator('select').selectOption('online');
+      await chooseTarget(card, 'online');
       if (action !== 'open') await card.locator('.quick-user-more-btn').click();
       await first.bringToFront();
       await worker.evaluate(path => { globalThis.pauseRoute = path; }, action === 'aiReview' ? '/other/app/list' : '/virtualLogin');
@@ -2172,6 +2198,123 @@ async function seed() {
     await context.close();
   }
 
+  async function verifyLoginForms() {
+    await launch('login-forms');
+    await worker.evaluate(seed);
+    await worker.evaluate(() => { globalThis.checkTeacherOrigin = true; });
+    let page = await panel();
+    const peer = await panel();
+    const flush = () => peer.evaluate(async () => (await InternalDevToolkit.workspaceUi.flushPersistedState()).modules);
+    for (const [prefix, id] of [['other', 'higher'], ['app', 'app']]) {
+      const field = name => page.locator('#' + prefix + name);
+      const activate = async () => page.locator('[data-workspace-id$=":' + id + '"]').click();
+      const key = prefix + 'LoginCredentials';
+      const token = prefix + 'LoginToken';
+      await activate();
+      await expect(field('Password')).toHaveValue('fixture');
+      if (prefix === 'other') {
+        await expect(field('TeacherList')).toContainText('other.test');
+        await field('SiteUrl').fill('https://OTHER.test:443/path');
+        await field('SiteUrl').press('Tab');
+        await expect(field('TeacherList')).toContainText('other.test');
+        await expect(field('Account')).toHaveValue('higher');
+        assert.equal(await worker.evaluate(async () => {
+          try {
+            await InternalDevToolkitBg.otherLogin.listTeachers({ siteUrl: 'https://new.test' });
+            return false;
+          } catch (error) { return /站点/.test(error.message); }
+        }), true);
+      }
+      for (const [name, value] of [['SiteUrl', 'https://new.test'], ['Account', 'new-name'], ['Password', 'new-value']]) {
+        await field(name).fill(value);
+        await field(name).press('Tab');
+        const property = name[0].toLowerCase() + name.slice(1);
+        await poll(async () => (await storage())[key][property] === value).toBe(true);
+        if (name === 'SiteUrl') {
+          await expect(field('Account')).toHaveValue('');
+          await expect(field('Password')).toHaveValue('');
+          assert.ok(!(await storage())[token]?.token);
+        }
+      }
+      await page.close();
+      page = await panel();
+      await activate();
+      await expect(field('SiteUrl')).toHaveValue('https://new.test');
+      await expect(field('Account')).toHaveValue('new-name');
+      await expect(field('Password')).toHaveValue('new-value');
+      for (const [name, value] of [['SiteUrl', 'https://next.test'], ['Account', 'next-name'], ['Password', 'next-value']]) {
+        await field(name).fill(value);
+        await expect(field(name)).toBeFocused();
+        assert.deepEqual(await flush(), []);
+        const property = name[0].toLowerCase() + name.slice(1);
+        assert.ok((await storage())[key][property] === value);
+      }
+      if (prefix === 'other') {
+        await field('LoginBtn').click();
+        await expect(field('TeacherList')).toContainText('next.test');
+        const requests = await worker.evaluate(() => globalThis.requests.filter(row => row[1].endsWith('/teacher/pageList')));
+        assert.deepEqual(requests.map(([site, , auth]) => [site, auth === 'Bearer other' ? 'old' : auth === 'Bearer session-next.test' ? 'new' : '?']),
+          [['https://other.test', 'old'], ['https://next.test', 'new']]);
+        await page.close();
+        page = await panel();
+        await activate();
+        await expect(field('TeacherList')).toContainText('next.test');
+        await worker.evaluate(() => { globalThis.pauseRoute = '/university/login'; });
+        await field('LoginBtn').click();
+        await poll(() => worker.evaluate(() => !!globalThis.releaseLogin)).toBe(true);
+        await field('Account').fill('during-login');
+        assert.deepEqual(await flush(), []);
+        await worker.evaluate(() => { releaseLogin(); globalThis.pauseRoute = null; });
+        await expect(field('LoginBtn')).toBeEnabled();
+        await expect(field('Account')).toHaveValue('during-login');
+        assert.equal((await storage())[key].account, 'during-login');
+        assert.ok(!(await storage())[token]?.token);
+        await expect(field('TeacherList')).toBeEmpty();
+        await page.locator('#workspaceTokenBtn').click();
+        await field('TokenValue').fill('manual-fixture');
+        await page.locator('#workspaceTokenBtn').click();
+        await expect(field('TeacherList')).toContainText('next.test');
+        assert.ok(await worker.evaluate(() => requests.at(-1)[0] === 'https://next.test' &&
+          requests.at(-1)[2] === 'Bearer manual-fixture'));
+      } else {
+        const site = await context.newPage();
+        await site.goto('https://next.test/');
+        await expect(field('SchoolSearch')).toHaveValue('模拟学校');
+        await worker.evaluate(() => { globalThis.holdCaptcha = true; });
+        await field('LoginBtn').click();
+        await poll(() => worker.evaluate(() => !!globalThis.releaseCaptcha)).toBe(true);
+        await expect(field('SchoolSearch')).toBeDisabled();
+        await field('SiteUrl').fill('https://changed.test');
+        await field('Account').fill('during-app-login');
+        await field('Password').fill('draft');
+        assert.deepEqual(await flush(), []);
+        await worker.evaluate(() => { globalThis.holdCaptcha = false; releaseCaptcha(); });
+        await expect(field('LoginBtn')).toBeEnabled();
+        await expect(field('SchoolSearch')).toBeEnabled();
+        await expect(field('Account')).toHaveValue('during-app-login');
+        assert.equal((await storage())[key].account, 'during-app-login');
+        assert.ok(!(await storage())[token]?.token);
+        assert.equal((await storage()).appLoginHistory.length, 0);
+        await site.close();
+      }
+      await field('SiteUrl').fill('ftp://invalid.test');
+      await assert.rejects(flush(), /保存失败/);
+      assert.equal((await storage())[key].siteUrl, prefix === 'other' ? 'https://next.test' : 'https://changed.test');
+      await field('SiteUrl').fill('');
+      assert.deepEqual(await flush(), []);
+      await page.close();
+      page = await panel();
+      await activate();
+      await page.waitForFunction(prefix => InternalDevToolkit[prefix + 'LoginUi'].editVersion === 0, prefix);
+      const cleared = await page.evaluate(async prefix =>
+        InternalDevToolkit.messages.sendToBackground({ type: prefix.toUpperCase() + '_GET_CREDENTIALS' }), prefix);
+      assert.ok(cleared.ok && !cleared.account && !cleared.siteUrl && !cleared.password);
+      for (const name of ['SiteUrl', 'Account', 'Password']) await expect(field(name)).toHaveValue('');
+      console.log(prefix, '三字段失焦、跨窗保存焦点字段、重开和清空通过');
+    }
+    await context.close();
+  }
+
   async function verifyTokens() {
     await launch('tokens');
     await worker.evaluate(seed);
@@ -2193,7 +2336,7 @@ async function seed() {
         };
       }, type);
       await token.fill('draft');
-      await page.keyboard.press('Escape');
+      await page.locator('#workspaceTokenBtn').click();
       await expect(page.locator('#globalToast')).toContainText('模拟写入失败');
       await expect(token).toHaveText('draft');
       await page.locator('#workspaceSettingsBtn').click();
@@ -2203,13 +2346,13 @@ async function seed() {
       await page.keyboard.press('Escape');
       await expect(token).toHaveText('draft');
       await page.evaluate(() => { window.failure = false; window.normal = true; });
-      await page.locator('#workspaceBackBtn').click();
+      await page.locator('#workspaceTokenBtn').click();
       await expect(token).toBeHidden();
       assert.equal((await storage())[prefix + 'LoginToken'].token, 'draft');
       await page.locator('#workspaceTokenBtn').click();
       await page.evaluate(() => { window.normal = false; });
       await token.fill('unsaved');
-      await page.locator('#workspaceBackBtn').click();
+      await page.locator('#workspaceTokenBtn').click();
       await page.keyboard.press('Escape');
       await page.waitForFunction(() => callbacks.length);
       await expect(page.locator('#workspaceSettingsBtn')).toBeVisible();
@@ -2243,7 +2386,7 @@ async function seed() {
     const studentName = () => pupil.locator('#studentList .student-item-name');
     const loginButton = () => pupil.locator('#studentList .student-app-login-btn');
     const siteInput = () => pupil.locator('#studentAppSiteUrl');
-    const menu = () => pupil.locator('#globalActionMenu');
+    const menu = () => pupil.locator('#studentList .quick-user-more-menu');
     const studentPage = await storage();
     let pupil = await panel();
     await pupil.setViewportSize({ width: 320, height: 1080 });
@@ -2266,24 +2409,24 @@ async function seed() {
     const findStudent = async () => {
       await pupil.locator('#tenantSearch').fill('模拟学校甲');
       await pupil.locator('#tenantList button').click();
-      await pupil.locator('#userList .quick-user-card').first().click({ position: { x: 2, y: 2 } });
+      await pupil.locator('#userList .quick-user-card').first().locator('.quick-row-select').click();
       await expect(pupil.locator('#studentList .student-item-name')).toHaveText('学生甲');
       await pupil.evaluate(() => InternalDevToolkit.quickLoginUi.flushPersistedState());
     };
     const openCopy = async (keyboard = false, stage = '交互') => {
-      const more = pupil.locator('#studentList .action-overflow-btn');
+      const more = pupil.locator('#studentList .quick-user-more-btn');
       try {
         // 恢复期间列表文字已经填入，整个关系页仍可能隐藏，键盘事件会落在旧焦点上。
         await expect(more).toBeVisible();
         await expect(more).toBeEnabled();
         if (keyboard) await more.press('Enter');
         else await more.click();
-        await expect(pupil.locator('#globalActionMenu button')).toBeFocused();
+        await expect(menu().locator('.student-copy-btn')).toBeFocused();
       } catch (error) {
         console.error('学生操作菜单', stage, await pupil.evaluate(() => ({
           body: document.body.className, focus: document.activeElement?.className,
-          scroll: workspaceMain.scrollTop, open: document.querySelector('#globalActionMenu')?.hidden === false,
-          items: document.querySelectorAll('#studentList .action-overflow-btn').length,
+          scroll: workspaceMain.scrollTop, open: document.querySelector('#studentList .quick-user-more-menu')?.hidden === false,
+          items: document.querySelectorAll('#studentList .quick-user-more-btn').length,
         })));
         throw error;
       }
@@ -2294,23 +2437,30 @@ async function seed() {
       await poll(() => pupil.evaluate(() => InternalDevToolkit.adminEnvironment.current().environment)).toBe(name);
     };
     await findStudent();
+    await pupil.screenshot({ path: path.join(__dirname, '../test-results/c4/E/320-related-student.png') });
     await openCopy(true);
+    await pupil.screenshot({ path: path.join(__dirname, '../test-results/c4/E/320-student-menu.png') });
     await pupil.keyboard.press('Escape');
-    await expect(pupil.locator('#studentList .action-overflow-btn')).toBeFocused();
+    await expect(pupil.locator('#studentList .quick-user-more-btn')).toBeFocused();
     await openCopy();
     await pupil.evaluate(() => {
       const copy = studentList.querySelector('.student-copy-btn');
       copy.disabled = true;
-      globalActionMenu.querySelector('button').click();
+      copy.click();
       copy.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       copy.disabled = false;
     });
+    await pupil.keyboard.press('Escape');
     await expect(menu()).toBeHidden();
+    assert.equal(await pupil.evaluate(() => clip.length + fallbackWrites), 0);
     await openCopy();
     await pupil.evaluate(() => {
       const copy = studentList.querySelector('.student-copy-btn');
-      copy.replaceWith(copy.cloneNode(true));
-      globalActionMenu.querySelector('button').click();
+      const replacement = copy.cloneNode(true);
+      copy.replaceWith(replacement);
+      replacement.click();
+      copy.click();
+      replacement.replaceWith(copy);
     });
     await expect(menu()).toBeHidden();
     await openCopy();
@@ -2321,7 +2471,7 @@ async function seed() {
     for (const change of ['environment', 'cache', 'account']) {
       await openCopy(change === 'environment');
       await pupil.evaluate(() => {
-        window.stale = [...document.querySelectorAll('#studentList button, #globalActionMenu button')];
+        window.stale = [...document.querySelectorAll('#studentList button')];
       });
       assert.deepEqual(await pupil.evaluate(() => [innerWidth, innerHeight, workspaceMain.scrollTop, scrollY]), [320, 1080, 0, 0]);
       if (change === 'environment') await switchAdmin('production');
@@ -2336,14 +2486,14 @@ async function seed() {
         await controller.locator('#workspaceHistoryBtn').click();
         await controller.locator('#adminHistoryList [data-apply-admin-history]').nth(1).click();
         await expect(controller.locator('#account')).toHaveValue('other');
-        await controller.locator('#workspaceBackBtn').click();
+        await controller.locator('#workspaceHistoryBtn').click();
       }
       await expect(pupil.locator('#studentList .student-item')).toHaveCount(0);
       await expect(menu()).toBeHidden();
       await pupil.keyboard.press('Enter');
       await pupil.evaluate(() => stale.forEach(button => button.click()));
       await expect(menu().locator('button')).toHaveCount(0);
-      assert.deepEqual(await pupil.evaluate(() => [workspaceMain.scrollTop, clip.length, fallbackWrites, globalActionMenu.__sources.length]), [0, 0, 0, 0]);
+      assert.deepEqual(await pupil.evaluate(() => [workspaceMain.scrollTop, clip.length, fallbackWrites, stale.filter(button => button.isConnected).length]), [0, 0, 0, 0]);
       assert.equal(await worker.evaluate(() => requests.some(([, path]) => path.endsWith('/getCaptcha'))), false);
       if (change === 'environment') {
         await switchAdmin('test');
@@ -2361,7 +2511,7 @@ async function seed() {
           assert.equal(await worker.evaluate(() => requests.some(([, path]) => path.endsWith('/getCaptcha'))), false);
         }
         await openCopy();
-        await menu().locator('button').click();
+        await menu().locator('.student-copy-btn').click();
         await poll(() => pupil.evaluate(() => clip.pop()?.endsWith('Fixture#754'))).toBe(true);
         // 暂停恢复查询，再让另一个窗口更换环境，放行旧响应。
         await worker.evaluate(() => { globalThis.holdStudents = true; });
@@ -2418,7 +2568,7 @@ async function seed() {
         });
         await roundTrip();
         await pupil.waitForFunction(() => window.resumeSession);
-        await expect(pupil.locator('#studentList .action-overflow-btn')).toBeHidden();
+        await expect(pupil.locator('#studentList .quick-user-more-btn')).toBeHidden();
         await pupil.evaluate(() => resumeSession());
       }
       if (stage === 'reload') {
@@ -2545,6 +2695,9 @@ async function seed() {
   try {
     await fs.cp(path.join(__dirname, '..', 'dist'), extension, { recursive: true });
     await fs.appendFile(path.join(extension, 'background.js'), '\n(' + backgroundFixture + ')();\n');
+    await verifyLoginForms();
+    assert.deepEqual(errors, []);
+    if (process.argv.includes('--only-forms')) return;
     if (!process.argv.includes('--only-recent')) {
       await verifyMixedTeachers();
       await verifyPausedToggle(true);
@@ -2635,7 +2788,7 @@ async function seed() {
         state.teacher.selectedTenant = mode === 'teacher' ? selection : null;
         state.student.selectedAccount = mode === 'student' ? selection : null;
       }, { mode, tenantId, domain });
-      await card.locator('select').selectOption(local ? 'local' : 'online');
+      await chooseTarget(card, local ? 'local' : 'online');
       if (local) await card.locator('input.quick-user-port').fill('6553');
       if (name !== 'open') await card.locator('.quick-user-more-btn').click();
       await worker.evaluate(id => chrome.windows.update(id, { focused: true }), secondWindow);
@@ -2720,7 +2873,7 @@ async function seed() {
     assert.equal((await storage()).appLoginCredentials.account, 'independent');
     const calls = await worker.evaluate(() => requests.filter(item => item[1].endsWith('/virtualLogin')));
     assert.ok(calls.length >= 7 && calls.every(([origin, , auth]) => origin === 'https://gpt-admin-pre.hwzxs.com' && auth === 'Bearer fake-test'));
-    await page.locator('#workspaceBackBtn').click();
+    await page.locator('#workspaceHistoryBtn').click();
     await page.locator(admin).click();
     await page.evaluate(() => InternalDevToolkit.quickLoginUi.flushPersistedState());
     page = await reload(page);
@@ -2865,7 +3018,7 @@ async function seed() {
     await expect(page.locator('#account')).toHaveValue('other');
     assert.deepEqual(await worker.evaluate(() => requests.find(item => item[1].endsWith('/tenant/page'))),
       ['https://ai-admin.huayuntiantu.com', '/huayun-ai/admin/tenant/page', 'Bearer fake-production']);
-    await page.locator('#workspaceBackBtn').click();
+    await page.locator('#workspaceHistoryBtn').click();
     await page.locator(relations).click();
     await page.locator('#tenantSearch').fill('新查询');
     await page.evaluate(() => InternalDevToolkit.quickLoginUi.flushPersistedState());
@@ -2925,10 +3078,10 @@ async function seed() {
     await editor.locator('#tenantList button').click();
     const row = editor.locator('#userList .quick-user-card').first();
     await expect(row).toContainText('teacher1');
-    await row.locator('select').selectOption('local');
+    await chooseTarget(row, 'local');
     await roundTrip(row.locator('input.quick-user-port'), '6139');
-    await expect(row.locator('select')).toHaveValue('local');
-    await row.locator('select').selectOption('online');
+    await expect(selectedTarget(row)).toHaveAttribute('data-val', 'local');
+    await chooseTarget(row, 'online');
     assert.equal(await editor.evaluate(() => fixtureUI.state.teacher.selectedTenant.domain), '');
     assert.equal(await editor.evaluate(() => fixtureUI.state.teacher.selectedUser), null);
     const keepTab = context.waitForEvent('page');
@@ -3029,7 +3182,7 @@ async function seed() {
       for (const [index, expected] of [[0, '6217'], [1, '5728'], [2, third]]) {
         const user = cards.nth(index);
         await expect(user).toContainText('teacher' + (index + 1));
-        if (expected !== '8088') await user.locator('select').selectOption('local');
+        if (expected !== '8088') await chooseTarget(user, 'local');
         await expect(user).toHaveAttribute('data-local-port', expected);
         if (expected !== '8088') await expect(user.locator('input.quick-user-port')).toHaveValue(expected);
       }
@@ -3041,7 +3194,7 @@ async function seed() {
         await expect(recent.nth(index)).toHaveAttribute('data-record-env', env);
         await expect(recent.nth(index)).toHaveAttribute('data-local-port', '5728');
       }
-      await page.locator('#workspaceBackBtn').click();
+      await page.locator('#workspaceHistoryBtn').click();
     }
     await upgrade('0.1.1');
     page = await panel();

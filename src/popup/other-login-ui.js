@@ -18,6 +18,7 @@
     tokenUpdated: 'otherTokenUpdated',
     copyTokenBtn: 'otherCopyTokenBtn',
     userMeta: 'otherUserMeta',
+    historyCount: 'otherHistoryCount',
     history: 'otherHistoryList',
     teacherList: 'otherTeacherList',
     teacherEmpty: 'otherTeacherEmpty',
@@ -26,7 +27,6 @@
   };
 
   const icons = {
-    enter: '<svg class="icon-svg" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>',
     zhique: '<svg class="icon-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
     delete: '<svg class="icon-svg" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
   };
@@ -39,6 +39,7 @@
   let historyExpanded = false;
   let teacherLoading = false;
   let teacherRevision = 0;
+  let pendingTeacher;
   let initialized = false;
   let activationPromise = null;
   let teacherState = {
@@ -61,10 +62,6 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
-  }
-
-  function setStatus(text, kind) {
-    ns.ui.toast(text, kind);
   }
 
   function fillForm(form = {}) {
@@ -97,12 +94,12 @@
 
   function validateForm() {
     const form = readForm();
-    if (!form.siteUrl) {
-      setStatus('请输入网站地址', 'err');
+    if (!credentials.origin()) {
+      ns.ui.toast('请输入网站地址', 'err');
       return null;
     }
     if (!form.account || !form.password) {
-      setStatus('请输入账号和密码', 'err');
+      ns.ui.toast('请输入账号和密码', 'err');
       return null;
     }
     return form;
@@ -133,43 +130,22 @@
     if (zhiqueBtn) zhiqueBtn.textContent = active && focus === 'zhique' ? loadingLabels.zhique : labels.zhique;
   }
 
-  async function renderCredentials() {
-    try {
-      const res = await messages.sendToBackground({ type: 'OTHER_GET_CREDENTIALS' });
-      if (!res || !res.ok) return;
-      if ($('siteUrl')) $('siteUrl').value = res.siteUrl || '';
-      if ($('account')) $('account').value = res.account || '';
-      if ($('password')) $('password').value = res.password || '';
-    } catch (_) {}
+  let credentials;
+  function renderCredentials() {
+    return credentials.render();
   }
 
   let tokenEditor;
-  async function renderToken() {
-    const version = tokenEditor?.revision;
-    const tokenEl = $('tokenValue');
-    const tokenWrap = $('tokenWrap');
-    if (!tokenEl || !tokenWrap) return;
-
-    let tokenState = { token: '', updatedAt: 0, user: null };
-    try {
-      const res = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
-      if (res && res.ok) {
-        tokenState = {
-          token: res.token || '',
-          updatedAt: res.updatedAt || 0,
-          user: res.user || null,
-        };
-      }
-    } catch (_) {}
-
-    if (version === tokenEditor?.revision && !tokenEditor?.dirty) showToken(tokenState);
+  function renderToken() {
+    return tokenEditor.render();
   }
 
   function showToken(tokenState) {
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     lastSavedToken = tokenState.token || '';
-    if (document.activeElement !== tokenEl) {
+    $('teacherRefreshBtn').disabled = !lastSavedToken || teacherLoading;
+    if (tokenEl.textContent !== lastSavedToken) {
       setEditableText(tokenEl, lastSavedToken);
     }
     syncEditableState(tokenEl, tokenWrap, lastSavedToken);
@@ -180,7 +156,7 @@
       const updatedAt = tokenState.updatedAt
         ? new Date(tokenState.updatedAt).toLocaleString()
         : '未知';
-      if (updatedEl) updatedEl.textContent = `获取时间: ${updatedAt}`;
+      if (updatedEl) updatedEl.textContent = `更新于 ${updatedAt}`;
       if (copyBtn) copyBtn.disabled = false;
     } else {
       if (updatedEl) updatedEl.textContent = '';
@@ -196,7 +172,7 @@
           u.tenantName || '',
           Array.isArray(u.roleNames) && u.roleNames.length ? u.roleNames.join('/') : '',
         ].filter(Boolean);
-        metaEl.textContent = parts.join(' · ');
+        metaEl.textContent = '当前用户 · ' + parts.join(' · ');
         metaEl.classList.remove('hidden');
       } else {
         metaEl.textContent = '';
@@ -206,117 +182,89 @@
   }
 
 
-  async function handleLoginOnly() {
-    if (loading) return;
+  async function login(action, form = validateForm(), request, feedback) {
+    if (loading || !form) return;
+    const setStatus = feedback || ns.ui.feedback('otherLogin');
+    if (!request) historyActions.cancel();
+    tokenEditor.cancelCopy();
+    const type = { login: 'OTHER_LOGIN', enter: 'OTHER_ENTER', zhique: 'OTHER_ZHIQUE_ENTER' }[action];
+    const edit = credentials.revision;
+    const tokenVersion = tokenEditor.revision;
+    const unchanged = () => edit === credentials.revision && tokenVersion === tokenEditor.revision;
+    const current = () => unchanged() && (!request || request.current());
+    invalidateTeachers();
     const listRevision = teacherRevision;
-    const form = validateForm();
-    if (!form) return;
-
-    setButtonsLoading(true, 'login');
-    setStatus('正在获取 token...', '');
+    const historyBefore = historyRevision;
+    setButtonsLoading(true, action);
+    setStatus(action === 'zhique' ? '正在登录并跳转知雀...' : '正在获取 Token...', '');
     try {
-      const res = await messages.sendToBackground({
-        type: 'OTHER_LOGIN',
-        payload: form,
-      });
-      if (!res || !res.ok) throw new Error(res?.error || '登录失败');
-      if (res.siteUrl && $('siteUrl')) $('siteUrl').value = res.siteUrl;
+      if (!await credentials.save({ current, notify: setStatus }) || !current()) return;
+      if (request) request.submitted = true;
+      const res = await messages.sendToBackground({ type, payload: { ...form, editedAt: ns.ui.editTime() } });
+      if (!current()) return;
+      if (!res?.ok) throw new Error(res?.error || '登录失败');
+      if (res.siteUrl && credentials.origin(res.siteUrl) !== credentials.origin()) throw new Error('登录站点已变更');
+      if (res.siteUrl) $('siteUrl').value = res.siteUrl;
+      credentials.accept();
       await renderToken();
+      if (!current()) return;
       if (res.needResetPassword) {
         setStatus('登录成功，但该账号需要修改密码', 'err');
         return;
       }
       const name = res.user?.username || res.user?.account || '';
-      setStatus(name ? `登录成功：${name}` : '登录成功，token 已保存', 'ok');
-      if (teacherRevision === listRevision) await loadTeachers(true);
+      const label = { login: '登录成功', enter: '已登入', zhique: '已跳转知雀' }[action];
+      setStatus(name ? label + '：' + name : label, 'ok');
+      if (action !== 'login' && historyBefore === historyRevision) await renderHistory();
+      if (unchanged() && teacherRevision === listRevision) await loadTeachers(true, setStatus);
     } catch (err) {
-      setStatus(`登录失败: ${err.message}`, 'err');
+      if (!current()) return;
+      await renderToken();
+      if (current()) setStatus(err.message || '登录失败', 'err');
     } finally {
       setButtonsLoading(false);
     }
   }
 
-  async function handleEnter(formOverride) {
-    if (loading) return;
-    const listRevision = teacherRevision;
-    const form = formOverride || validateForm();
-    if (!form) return;
-
-    setButtonsLoading(true, 'enter');
-    setStatus('正在获取 token 并进入系统...', '');
-    try {
-      const res = await messages.sendToBackground({
-        type: 'OTHER_ENTER',
-        payload: form,
-      });
-      // 即使失败也可能已拿到 token（例如需改密），刷新展示
-      await renderToken();
-      if (!res || !res.ok) throw new Error(res?.error || '一键登入失败');
-      if (res.siteUrl) fillForm({ siteUrl: res.siteUrl, account: form.account, password: form.password });
-      const name = res.user?.username || res.user?.account || '';
-      setStatus(name ? `已登入：${name}` : '已获取 token 并打开系统', 'ok');
-      await renderHistory();
-      if (teacherRevision === listRevision) await loadTeachers(true);
-    } catch (err) {
-      await renderToken();
-      setStatus(err.message || '一键登入失败', 'err');
-    } finally {
-      setButtonsLoading(false);
-    }
-  }
-
-  // 对齐教师端「AI数字课」：登录 → zhique/redirectUrl → OAuth SSO → a.zhique.cn/home
-  async function handleZhiqueEnter(formOverride) {
-    if (loading) return;
-    const listRevision = teacherRevision;
-    const form = formOverride || validateForm();
-    if (!form) return;
-
-    setButtonsLoading(true, 'zhique');
-    setStatus('正在登录并跳转知雀...', '');
-    try {
-      const res = await messages.sendToBackground({
-        type: 'OTHER_ZHIQUE_ENTER',
-        payload: form,
-      });
-      await renderToken();
-      if (!res || !res.ok) throw new Error(res?.error || '知雀跳转失败');
-      if (res.siteUrl) fillForm({ siteUrl: res.siteUrl, account: form.account, password: form.password });
-      const name = res.user?.username || res.user?.account || '';
-      setStatus(name ? `已跳转知雀：${name}` : '已打开知雀 SSO 链接', 'ok');
-      await renderHistory();
-      if (teacherRevision === listRevision) await loadTeachers(true);
-    } catch (err) {
-      await renderToken();
-      setStatus(err.message || '知雀跳转失败', 'err');
-    } finally {
-      setButtonsLoading(false);
-    }
-  }
-
-  async function renderHistory() {
+  let historyActions;
+  let historyRevision = 0;
+  async function renderHistory({ toggle } = {}) {
+    const revision = ++historyRevision;
     const wrap = $('history');
     if (!wrap) return;
 
-    let records = [];
-    try {
-      const res = await messages.sendToBackground({ type: 'OTHER_GET_HISTORY' });
-      if (res && res.ok && Array.isArray(res.records)) records = res.records;
-    } catch (_) {}
-
-    wrap.innerHTML = '';
+    if (wrap.querySelector('.history-retry')) {
+      wrap.innerHTML = '<div class="recent-empty" role="status">正在读取历史记录…</div>';
+    }
+    const records = await ns.ui.readHistory('OTHER_GET_HISTORY');
+    if (revision !== historyRevision) return;
+    const focus = toggle?.ownsFocus();
+    if (!records) {
+      $('historyCount').textContent = '最近登录';
+      ns.ui.showHistoryError(wrap, renderHistory);
+      if (focus) wrap.querySelector('.history-retry').focus();
+      return;
+    }
+    $('historyCount').textContent = `最近登录（${records.length} 条）`;
     if (!records.length) {
+      if (focus) document.getElementById('workspaceHistoryBtn').focus();
       wrap.innerHTML = '<div class="recent-empty">暂无历史记录</div>';
       return;
     }
 
-    const displayLimit = historyExpanded ? 20 : 5;
-    const displayRecords = records.slice(0, displayLimit);
-    const hasMore = records.length > displayLimit;
+    ns.ui.renderHistoryRows(wrap, records, {
+      limit: 5, expanded: historyExpanded, toggle, revision, createRow,
+      rowKey: r => JSON.stringify([r.at, r.siteUrl, r.account, r.username, r.tenantName, r.lastAction]),
+      onToggle(next) {
+        historyExpanded = !historyExpanded;
+        return renderHistory({ toggle: next });
+      },
+    });
 
-    for (const r of displayRecords) {
+    function createRow(r) {
       const row = document.createElement('div');
       row.className = 'recent-item fade-in';
+      row.dataset.at = r.at || 0;
       const time = r.at ? new Date(r.at).toLocaleString() : '';
       const titleName = r.username || r.account || '(未知账号)';
       const tenant = r.tenantName || '';
@@ -333,37 +281,20 @@
         `<div class="recent-item-time">${escapeHtml(r.account || '')}${time ? ` · ${escapeHtml(time)}` : ''}</div>` +
         `</div>` +
         `<div class="recent-item-actions">` +
-        `<button class="recent-action-btn" data-action="enter" ${dataAttrs} title="一键登入">${icons.enter}</button>` +
+        `<button class="recent-action-btn" data-action="enter" ${dataAttrs} title="一键登入">登入</button>` +
         `<button class="recent-action-btn" data-action="zhique" ${dataAttrs} title="知雀">${icons.zhique}</button>` +
         `<button class="recent-action-btn danger" data-action="delete" ${dataAttrs} title="删除记录">${icons.delete}</button>` +
         `</div>`;
-      wrap.appendChild(row);
-    }
-
-    if (hasMore || historyExpanded) {
-      const expandBtn = document.createElement('button');
-      expandBtn.className = 'load-more';
-      expandBtn.textContent = historyExpanded
-        ? '收起'
-        : `显示更多 (${records.length - displayLimit} 条)`;
-      expandBtn.addEventListener('click', () => {
-        historyExpanded = !historyExpanded;
-        renderHistory();
-      });
-      wrap.appendChild(expandBtn);
+      return row;
     }
   }
 
   async function findHistoryRecord(siteUrl, account) {
-    try {
-      const res = await messages.sendToBackground({ type: 'OTHER_GET_HISTORY' });
-      const records = res && res.ok && Array.isArray(res.records) ? res.records : [];
-      return records.find((r) =>
-        (r.siteUrl || '') === siteUrl && (r.account || '') === account
-      ) || null;
-    } catch (_) {
-      return null;
-    }
+    const records = await ns.ui.readHistory('OTHER_GET_HISTORY');
+    if (!records) return undefined;
+    return records.find((r) =>
+      (r.siteUrl || '') === siteUrl && (r.account || '') === account
+    ) || null;
   }
 
   async function onHistoryClick(e) {
@@ -375,58 +306,54 @@
     const account = btn.dataset.account || '';
     if (!action) return;
 
+    if (loading) return;
+    const key = JSON.stringify([siteUrl, account]);
     if (action === 'delete') {
-      if (loading) return;
-      try {
-        await messages.sendToBackground({
-          type: 'OTHER_DELETE_HISTORY',
-          payload: { siteUrl, account },
-        });
-        setStatus('已删除历史记录', 'ok');
-        await renderHistory();
-      } catch (err) {
-        setStatus(`删除失败: ${err.message}`, 'err');
-      }
-      return;
+      return historyActions.remove(btn, key, {
+        type: 'OTHER_DELETE_HISTORY', payload: { siteUrl, account },
+      });
     }
 
     if (!account) {
-      setStatus('历史记录缺少账号', 'err');
+      ns.ui.toast('历史记录缺少账号', 'err');
       return;
     }
-    if (loading) return;
+    const request = historyActions.begin(btn, key);
+    if (!request) return;
+    const setStatus = ns.ui.feedback('otherLogin');
 
-    const view = ns.workspaceUi?.viewVersion;
-    const record = await findHistoryRecord(siteUrl, account);
-    if (loading || view !== ns.workspaceUi?.viewVersion) return;
-    if (!record?.password) {
-      setStatus('历史记录缺少密码，请重新填写后登录', 'err');
-      if (record) fillForm({ siteUrl: record.siteUrl, account: record.account, password: '' });
-      return;
-    }
-
-    const form = {
-      siteUrl: record.siteUrl || siteUrl,
-      account: record.account || account,
-      password: record.password,
-    };
-    fillForm(form);
-
-    const row = btn.closest('.recent-item');
-    const groupBtns = row ? row.querySelectorAll('.recent-action-btn') : [btn];
     const originalHtml = btn.innerHTML;
-    groupBtns.forEach((b) => { b.disabled = true; });
+    btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span>';
-
-    try {
-      if (action === 'enter') {
-        await handleEnter(form);
-      } else if (action === 'zhique') {
-        await handleZhiqueEnter(form);
-      }
-    } finally {
-      groupBtns.forEach((b) => { b.disabled = false; });
+    request.restore = () => {
+      btn.disabled = false;
       btn.innerHTML = originalHtml;
+    };
+    try {
+      const edit = ns.otherLoginUi.editVersion;
+      const record = await findHistoryRecord(siteUrl, account);
+      if (loading || edit !== ns.otherLoginUi.editVersion || !request.current()) return;
+      if (record === undefined) return setStatus('历史记录读取失败，请重试', 'err');
+      if (!record || Number(btn.closest('.recent-item').dataset.at) !== (record.at || 0)) {
+        setStatus(record ? '历史记录已变更，请重新选择' : '历史记录已删除，请重新选择', 'err');
+        return renderHistory();
+      }
+      if (!record.password) {
+        setStatus('历史记录缺少密码，请重新填写后登录', 'err');
+        credentials.replace({ siteUrl: record.siteUrl, account: record.account, password: '' });
+        await credentials.save({ current: request.current, notify: setStatus });
+        return;
+      }
+
+      const form = {
+        siteUrl: record.siteUrl || siteUrl,
+        account: record.account || account,
+        password: record.password,
+      };
+      credentials.replace(form);
+      if (action === 'enter' || action === 'zhique') await login(action, form, request, setStatus);
+    } finally {
+      request.finish();
     }
   }
 
@@ -443,6 +370,7 @@
   }
 
   function renderTeacherList(emptyText = '暂无教师数据') {
+    pendingTeacher = null;
     const list = $('teacherList');
     const empty = $('teacherEmpty');
     const loadMore = $('teacherLoadMore');
@@ -464,7 +392,7 @@
     for (const t of records) {
       const row = document.createElement('div');
       row.className = 'list-item fade-in';
-      const phone = t.phone || t.account || '';
+      const phone = String(t.phone || t.account || '').trim();
       const dataAttrs =
         `data-phone="${escapeHtml(phone)}" ` +
         `data-name="${escapeHtml(t.name || '')}"`;
@@ -474,8 +402,8 @@
         `<div class="list-item-meta">${escapeHtml(phone || '无手机号')}</div>` +
         `</div>` +
         `<div class="list-item-actions">` +
-        `<button class="action-btn primary" data-action="enter" ${dataAttrs} title="一键登入" ${phone ? '' : 'disabled'}>${icons.enter}</button>` +
-        `<button class="action-btn" data-action="zhique" ${dataAttrs} title="知雀" ${phone ? '' : 'disabled'}>${icons.zhique}</button>` +
+        `<button class="action-btn primary" data-action="enter" ${dataAttrs} title="一键登入" aria-label="一键登入 ${escapeHtml(t.name || phone)}" ${phone ? '' : 'disabled'}>直达</button>` +
+        `<button class="action-btn" data-action="zhique" ${dataAttrs} title="知雀单点登录" ${phone ? '' : 'disabled'}>${icons.zhique}</button>` +
         `</div>`;
       list.appendChild(row);
     }
@@ -486,8 +414,10 @@
     loadMore.textContent = teacherLoading ? '加载中...' : '加载更多';
   }
 
-  async function loadTeachers(reset = false) {
-    if (teacherLoading) return;
+  async function loadTeachers(reset = false, feedback) {
+    if (teacherLoading || tokenEditor?.dirty || !credentials.matches() || !lastSavedToken) return;
+    if (!reset && teacherState.records.length >= teacherState.total) return;
+    const setStatus = feedback || ns.ui.feedback('otherLogin');
     const revision = teacherRevision;
 
     const list = $('teacherList');
@@ -507,7 +437,7 @@
       const tokenRes = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
       if (revision !== teacherRevision) return;
       const token = tokenRes?.token || '';
-      if (!token) {
+      if (!tokenRes?.ok || !credentials.matches(tokenRes) || token !== lastSavedToken) {
         resetTeacherState('登录后可加载教师列表');
         return;
       }
@@ -528,11 +458,11 @@
       }
 
       const nextPage = reset ? 1 : (teacherState.current || 0) + 1;
-      const siteUrl = ($('siteUrl')?.value || '').trim() || teacherState.siteUrl;
+      const siteUrl = credentials.origin();
       const res = await messages.sendToBackground({
         type: 'OTHER_LIST_TEACHERS',
         payload: {
-          siteUrl,
+          siteUrl, account: readForm().account, token,
           current: nextPage,
           size: teacherState.size || TEACHER_PAGE_SIZE,
         },
@@ -540,13 +470,14 @@
       if (revision !== teacherRevision) return;
       if (!res || !res.ok) throw new Error(res?.error || '获取教师列表失败');
 
+      if (res.siteUrl && credentials.origin(res.siteUrl) !== siteUrl) throw new Error('教师名单站点已变更');
       const pageRecords = Array.isArray(res.records) ? res.records : [];
       teacherState = {
         records: reset ? pageRecords : teacherState.records.concat(pageRecords),
         total: Number(res.total) || 0,
         current: Number(res.current) || nextPage,
         size: Number(res.size) || TEACHER_PAGE_SIZE,
-        siteUrl: res.siteUrl || siteUrl,
+        siteUrl, token,
         defaultPassword: res.defaultPassword || DEFAULT_TEACHER_PASSWORD,
       };
       renderTeacherList(reset ? '暂无教师数据' : '暂无更多教师');
@@ -576,35 +507,55 @@
     const action = btn.dataset.action;
     const phone = (btn.dataset.phone || '').trim();
     if (!action || !phone) {
-      setStatus('该教师缺少手机号，无法登录', 'err');
+      ns.ui.toast('该教师缺少手机号，无法登录', 'err');
       return;
     }
     if (loading) return;
 
-    const siteUrl = ($('siteUrl')?.value || '').trim() || teacherState.siteUrl;
-    const form = {
-      siteUrl,
-      account: phone,
-      password: teacherState.defaultPassword || DEFAULT_TEACHER_PASSWORD,
+    const { siteUrl, token } = teacherState;
+    if (!siteUrl || siteUrl !== credentials.origin() || !credentials.matches() || tokenEditor.dirty ||
+        !$('teacherList').contains(btn) || btn.disabled) return;
+    if (action !== 'enter' && action !== 'zhique') return;
+    if (pendingTeacher?.btn === btn && pendingTeacher.current()) return;
+
+    // 核对时仍可改选。切走再返回、同批次改选和名单重绘都要使旧回执失效。
+    const revision = teacherRevision;
+    const edit = ns.otherLoginUi.editVersion;
+    const view = ns.workspaceUi?.viewVersion;
+    const subview = ns.workspaceUi?.otherViewVersion;
+    const sameView = () => view === ns.workspaceUi?.viewVersion && subview === ns.workspaceUi?.otherViewVersion;
+    const choice = {
+      btn,
+      current: () => pendingTeacher === choice && sameView() && revision === teacherRevision &&
+        edit === ns.otherLoginUi.editVersion && !loading && !tokenEditor.dirty && token === lastSavedToken &&
+        credentials.matches() && $('teacherList').contains(btn) && !btn.disabled,
     };
-    fillForm(form);
-
-    const row = btn.closest('.list-item');
-    const groupBtns = row ? row.querySelectorAll('.action-btn') : [btn];
-    const originalHtml = btn.innerHTML;
-    groupBtns.forEach((b) => { b.disabled = true; });
-    btn.innerHTML = '<span class="spinner"></span>';
-
+    pendingTeacher = choice;
+    historyActions.cancel();
+    const notify = ns.ui.feedback('otherLogin');
     try {
-      if (action === 'enter') {
-        await handleEnter(form);
-      } else if (action === 'zhique') {
-        await handleZhiqueEnter(form);
+      const latest = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
+      if (!choice.current()) return;
+      if (!latest?.ok) {
+        notify(latest?.error || '登录信息核对失败，请重试', 'err');
+        return;
       }
+      if (token !== latest.token || !credentials.matches(latest)) {
+        invalidateTeachers('登录信息已变更，请重新登录');
+        return;
+      }
+    } catch (error) {
+      if (choice.current()) notify(error.message || '登录信息核对失败，请重试', 'err');
+      return;
     } finally {
-      groupBtns.forEach((b) => { b.disabled = false; });
-      btn.innerHTML = originalHtml;
+      if (pendingTeacher === choice) pendingTeacher = null;
     }
+
+    // 替换凭据会主动清空原名单。保存完成前仍核对来源页，登录已发出后沿用原有数据更新。
+    const form = { siteUrl, account: phone, password: teacherState.defaultPassword || DEFAULT_TEACHER_PASSWORD };
+    const request = { current: () => request.submitted || sameView() };
+    credentials.replace(form);
+    await login(action, form, request, notify);
   }
 
   function bindEvents() {
@@ -615,75 +566,87 @@
         const showing = passwordEl.type === 'text';
         passwordEl.type = showing ? 'password' : 'text';
         pwdToggle.textContent = showing ? '显示' : '隐藏';
+        pwdToggle.setAttribute('aria-pressed', String(!showing));
       });
     }
 
-    $('loginBtn')?.addEventListener('click', () => handleLoginOnly());
-    $('enterBtn')?.addEventListener('click', () => handleEnter());
-    $('zhiqueBtn')?.addEventListener('click', () => handleZhiqueEnter());
+    $('loginBtn')?.addEventListener('click', () => login('login'));
+    $('enterBtn')?.addEventListener('click', () => login('enter'));
+    $('zhiqueBtn')?.addEventListener('click', () => login('zhique'));
+    historyActions = ns.ui.createHistoryActions($('history'), () => historyRevision, 'otherLoginHistory', renderHistory);
     $('history')?.addEventListener('click', onHistoryClick);
     $('teacherList')?.addEventListener('click', onTeacherClick);
     $('teacherLoadMore')?.addEventListener('click', () => loadTeachers(false));
     $('teacherRefreshBtn')?.addEventListener('click', () => loadTeachers(true));
 
-    $('copyTokenBtn')?.addEventListener('click', async () => {
-      try {
-        const res = await messages.sendToBackground({ type: 'OTHER_GET_TOKEN' });
-        const token = res?.token || '';
-        if (!token) {
-          setStatus('暂无 Token', 'err');
-          return;
-        }
-        await navigator.clipboard.writeText(token);
-        setStatus('Token 已复制', 'ok');
-      } catch (err) {
-        setStatus(`复制失败: ${err.message}`, 'err');
-      }
-    });
     const tokenEl = $('tokenValue');
     const tokenWrap = $('tokenWrap');
     if (tokenEl && tokenWrap) {
       tokenEl.addEventListener('input', () => {
+        invalidateTeachers();
         syncEditableState(tokenEl, tokenWrap, getEditableText(tokenEl).trim());
       });
       tokenEditor = ns.ui.bindTokenEditor({
-        input: tokenEl, saved: () => lastSavedToken, apply: showToken,
+        clearButton: $('otherClearTokenToolBtn'), show: showToken,
+        copyButton: $('copyTokenBtn'), getType: 'OTHER_GET_TOKEN', storageKey: 'otherLoginToken',
+        credentials, input: tokenEl, saved: () => lastSavedToken,
+        apply(result) {
+          showToken(result);
+          if (!loading) {
+            invalidateTeachers();
+            // 保存后自动刷新属于预加载，继续保留等待本次保存的复制提示。
+            if (lastSavedToken && $('panel-other').classList.contains('active')) {
+              activate(null, ns.ui.feedback('otherLogin', { passive: true }));
+            }
+          }
+        },
         saveType: 'OTHER_SAVE_TOKEN', clearType: 'OTHER_CLEAR_TOKEN',
       });
-      $('otherClearTokenToolBtn')?.addEventListener('click', async () => {
-        setEditableText(tokenEl, '');
-        tokenEl.dispatchEvent(new Event('input'));
-        if (await tokenEditor.save() === true) resetTeacherState();
-      });
     }
+  }
+
+  function invalidateTeachers(message) {
+    teacherRevision++;
+    if ($('teacherList').querySelector('[aria-expanded="true"]')) ns.ui.closeActionMenu(false);
+    teacherLoading = false;
+    activationPromise = null;
+    $('teacherRefreshBtn').disabled = !lastSavedToken || !credentials.matches();
+    resetTeacherState(message);
   }
 
   async function init() {
     if (initialized) return;
     initialized = true;
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'local' || !changes.pluginListRevision) return;
-      teacherRevision++;
-      teacherLoading = false;
-      activationPromise = null;
-      $('teacherRefreshBtn').disabled = false;
-      resetTeacherState('缓存已清除，点击刷新重新加载');
+      if (area !== 'local') return;
+      if (changes.otherLoginCredentials) pendingTeacher = null;
+      if (changes.pluginListRevision) invalidateTeachers('缓存已清除，点击刷新重新加载');
+    });
+    credentials = ns.ui.bindCredentialEditor({
+      $, readForm, fillForm, getType: 'OTHER_GET_CREDENTIALS', saveType: 'OTHER_SAVE_CREDENTIALS',
+      busy: () => loading,
+      invalidate(siteChanged) {
+        tokenEditor?.reset();
+        showToken({});
+        invalidateTeachers();
+      },
     });
     bindEvents();
+    ns.workspaceUi?.registerBeforeLeave('other-history', historyActions.cancel);
     ns.workspaceUi?.registerBeforeLeave('other-token', () => tokenEditor?.leave());
-    await Promise.all([renderCredentials(), renderToken(), renderHistory()]);
+    await Promise.all([renderCredentials().then(renderToken), renderHistory()]);
   }
 
-  function activate() {
-    if (!activationPromise) activationPromise = loadTeachers(true);
+  function activate(workspace, feedback) {
+    if (!activationPromise) activationPromise = loadTeachers(true, feedback);
     return activationPromise;
   }
 
   ns.otherLoginUi = {
     init,
     activate,
-    flushPersistedState: () => tokenEditor?.flush(),
-    get editVersion() { return tokenEditor?.revision || 0; },
+    flushPersistedState: () => credentials?.flush(tokenEditor),
+    get editVersion() { return (credentials?.revision || 0) + (tokenEditor?.revision || 0); },
     renderToken,
     renderCredentials,
     renderHistory,

@@ -219,7 +219,8 @@ for (const [name, directory] of [
 copyFile(path.join(root, 'src/content/mock-hook.js'), path.join(root, 'mock-hook.js'));
 copyFile(path.join(root, 'src/content/mock-hook.js'), path.join(dist, 'mock-hook.js'));
 
-for (const file of ['popup.html', 'styles.css', 'README.md']) {
+const popupStyles = ['base', 'accounts', 'relations', 'component'].map(name => `src/popup/styles/${name}.css`);
+for (const file of ['popup.html', 'styles.css', 'README.md', ...popupStyles]) {
   copyFile(path.join(root, file), path.join(dist, file));
 }
 

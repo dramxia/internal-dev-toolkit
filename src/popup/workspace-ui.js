@@ -1,4 +1,4 @@
-/* 内部开发工具箱 — 侧边栏任务工作台与工具屏路由 */
+/* 内部开发工具箱 — 侧边栏导航、随滚浮卡和设置 */
 (() => {
   'use strict';
 
@@ -20,8 +20,8 @@
       label: '师生关系',
       shortLabel: '关系',
       panelId: 'panel-quick',
-      path: '教师 -> 学生',
-      utilities: { history: 'quick-history', token: 'admin-token' },
+      path: '教师 → 学生',
+      utilities: { history: 'quick-history' },
       usesProjectContext: true,
     },
     otherLogin: {
@@ -61,9 +61,6 @@
     relations: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="17" r="3"/><path d="M9.5 8.5l5 7M17 7h-5a5 5 0 0 0-5 5v2"/></svg>',
     higher: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10l9-6 9 6"/><path d="M5 10v8M9 10v8M15 10v8M19 10v8M3 20h18"/></svg>',
     app: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 5h4M11 19h2"/></svg>',
-    history: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>',
-    token: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l4 4M14 6l4 4"/></svg>',
-    domain: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>',
   });
 
   let definitions = [];
@@ -71,12 +68,14 @@
   let activeUtility = '';
   let returnState = null;
   let viewVersion = 0;
+  let cardRequest = 0;
   const beforeLeave = new Map();
   const featureLifecycles = new Map();
   const featureInitPromises = new Map();
   const workspaceScroll = new Map();
   const otherViewScroll = new Map([['account', 0], ['teachers', 0]]);
   let activeOtherView = 'account';
+  let otherViewVersion = 0;
   let shellBound = false;
   let environment = '';
   let environmentState = '';
@@ -141,9 +140,10 @@
   function activateFeature(workspace) {
     if (!workspace) return;
     const lifecycle = featureLifecycles.get(workspace.feature);
+    const feedback = ns.ui.feedback(workspace.feature, { passive: true });
     ensureFeatureInitialized(workspace.feature)
-      .then(() => lifecycle?.activate?.(workspace))
-      .catch((error) => ns.ui.toast(error?.message || '模块初始化失败', 'err'));
+      .then(() => activeWorkspace === workspace && lifecycle?.activate?.(workspace, feedback))
+      .catch((error) => feedback(error?.message || '模块初始化失败', 'err'));
   }
 
   function warmInactiveFeatures(activeFeature) {
@@ -332,14 +332,18 @@
 
   function renderDock() {
     const dock = $('workspaceDock');
-    if (!dock) return;
-    dock.innerHTML = definitions.map((item) => (
-      `<button class="workspace-dock-item" type="button" data-workspace-id="${item.workspaceId}" ` +
-      `aria-label="${item.projectName} / ${item.label}">` +
-      `<span class="workspace-dock-icon">${ICONS[item.id]}</span>` +
-      `<span>${item.shortLabel}</span></button>`
-    )).join('');
-    dock.classList.toggle('is-scrollable', definitions.length > 4);
+    if (!dock || dock.querySelector('.workspace-dock-item')) return;
+    for (const item of definitions) {
+      const button = document.createElement('button');
+      button.className = 'workspace-dock-item c-dock-btn';
+      button.type = 'button';
+      button.dataset.workspaceId = item.workspaceId;
+      button.setAttribute('aria-label', item.projectName + ' / ' + item.label);
+      button.setAttribute('aria-controls', item.panelId);
+      button.innerHTML = '<span class="workspace-dock-icon">' + ICONS[item.id] + '</span>';
+      button.append(item.shortLabel);
+      dock.appendChild(button);
+    }
   }
 
   function createUtilityScreens() {
@@ -351,10 +355,20 @@
       if (!sources.length) return;
       const screen = document.createElement('section');
       screen.className = sources.length > 1 ? 'utility-screen utility-screen-grouped' : 'utility-screen';
+      screen.classList.add('c-inline-card');
       screen.id = `utility-${id}`;
+      screen.setAttribute('aria-label', meta.title);
       screen.dataset.utilityId = id;
       screen.hidden = true;
       sources.forEach((source) => screen.appendChild(source));
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'utility-close';
+      close.title = '收起' + meta.title;
+      close.setAttribute('aria-label', close.title);
+      close.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>';
+      close.addEventListener('click', () => { if (activeUtility === id) back(); });
+      screen.querySelector('.section-header, .utility-section-heading, .quick-section-heading').appendChild(close);
       host.appendChild(screen);
     });
   }
@@ -364,6 +378,12 @@
     if (!button) return;
     const available = Boolean(utilityId && $(`utility-${utilityId}`));
     button.hidden = !available;
+    const expanded = available && activeUtility === utilityId;
+    button.classList.toggle('active', expanded);
+    button.setAttribute('aria-pressed', String(expanded));
+    button.setAttribute('aria-expanded', String(expanded));
+    if (available) button.setAttribute('aria-controls', 'utility-' + utilityId);
+    else button.removeAttribute('aria-controls');
     button.dataset.utilityId = available ? utilityId : '';
     if (available) {
       button.title = UTILITY_META[utilityId].title;
@@ -377,7 +397,7 @@
     if (customStatus) return customStatus();
     if (activeWorkspace.feature === 'quickLogin') {
       const notice = $('quickAuthNotice');
-      if (notice?.dataset.kind === 'warning') return '需要 Token';
+      if (notice?.dataset.kind === 'warn') return '需要 Token';
       if (notice?.dataset.kind === 'ready') return 'Token 就绪';
       return '检查 Token';
     }
@@ -387,30 +407,54 @@
     return shell && !shell.classList.contains('empty') ? 'Token 就绪' : '未登录';
   }
 
+  function environmentLocked() {
+    if (environmentState === 'relations') return activeWorkspace?.feature === 'quickLogin';
+    return activeWorkspace?.usesProjectContext && ['pending', 'failed'].includes(environmentState);
+  }
+
   function syncEnvironment() {
     const bar = $('adminEnvironmentBar');
-    if (!bar) return;
     bar.hidden = !activeWorkspace?.usesProjectContext || activeUtility === 'settings' || !environment;
-    const options = $('adminEnvironmentOptions');
     const pending = environmentState === 'pending';
     const failed = environmentState === 'failed';
-    const restoring = environmentState === 'relations' && activeWorkspace?.feature === 'quickLogin';
-    const label = environment === 'production' ? '生产环境' : '测试环境';
+    const relations = activeWorkspace?.feature === 'quickLogin';
+    const restoring = environmentState === 'relations' && relations;
+    const production = environment === 'production';
+    const label = production ? '生产环境' : '测试环境';
     bar.dataset.environment = environment;
+    bar.dataset.state = pending || failed || restoring ? environmentState : environment;
     let text = label;
     if (pending) text = '正在同步后台环境…';
     if (failed) text = '环境同步失败';
     if (restoring) text += ' · 正在恢复查询…';
-    $('adminEnvironmentLabel').textContent = text;
+    const status = $('adminEnvironmentLabel');
+    if (status.textContent !== text) status.textContent = text;
+    const detail = $('adminEnvironmentDetail');
+    let info = '';
+    if (!bar.hidden && !environmentLocked()) {
+      const address = $('domainSummaryValue').title || ns.currentProject.getBaseUrl?.() || '';
+      info = production ? '谨慎操作' : address.replace(/^https?:\/\//, '').split('/')[0];
+    }
+    detail.textContent = detail.title = info;
+    $('adminEnvironmentBadge').textContent = label;
+    $('adminEnvironmentBadge').classList.toggle('production', production);
+    $('adminEnvironmentReadonly').hidden = !relations || pending || failed;
     $('retryEnvironmentBtn').hidden = !failed;
-    options.hidden = failed || activeWorkspace?.feature !== 'adminPanel' || Boolean(activeUtility);
+    const options = $('adminEnvironmentOptions');
+    options.hidden = pending || failed || relations;
     options.querySelectorAll('button').forEach((button) => {
       button.setAttribute('aria-pressed', String(button.dataset.environment === environment));
-      button.disabled = pending;
+      button.disabled = pending || failed;
     });
+    const locked = Boolean(environmentLocked());
+    document.querySelector('.panels').inert = locked || activeUtility === 'settings';
+    $('utilityHost').inert = locked || activeUtility === 'settings';
+    $('workspaceHistoryBtn').disabled = $('workspaceTokenBtn').disabled = locked;
   }
 
   function setEnvironment(scope, state = '') {
+    if (activeWorkspace?.usesProjectContext && activeUtility !== 'settings' &&
+        (environment !== scope.environment || state === 'pending')) cardRequest++;
     environment = scope.environment;
     environmentState = state;
     document.body.classList.toggle('environment-pending', state === 'pending' || state === 'failed');
@@ -420,20 +464,35 @@
 
   function syncHeader() {
     syncEnvironment();
-    if (!activeWorkspace || activeUtility) return;
-    $('workspaceSettingsBtn').hidden = false;
+    const settings = activeUtility === 'settings';
+    $('workspaceSettingsBtn').hidden = settings;
+    $('workspaceBackBtn').hidden = !settings;
+    if (settings || !activeWorkspace) {
+      const parent = returnState?.parent?.utility;
+      const startup = $('startupStatus').textContent.startsWith('启动失败') ? '启动失败' : '正在连接';
+      const origin = parent ? UTILITY_META[parent].title : activeWorkspace?.label || startup;
+      $('workspaceTitle').textContent = settings ? '设置' : '内部开发工具箱';
+      $('workspaceProject').textContent = settings ? '返回 ' + origin : startup;
+      $('workspacePath').textContent = $('workspaceStatus').textContent = '';
+      $('workspaceHistoryBtn').hidden = $('workspaceTokenBtn').hidden = true;
+      return;
+    }
     $('workspaceTitle').textContent = activeWorkspace.label;
     $('workspaceProject').textContent = activeWorkspace.projectName;
     $('workspacePath').textContent = activeWorkspace.path;
-    const waiting = environmentState === 'relations' ? activeWorkspace.feature === 'quickLogin'
-      : activeWorkspace.usesProjectContext && environmentState;
-    $('workspaceStatus').textContent = waiting ? '' : currentWorkspaceStatus();
+    const status = environmentLocked() ? '' : currentWorkspaceStatus();
+    if ($('workspaceStatus').textContent !== status) $('workspaceStatus').textContent = status;
     setHeaderAction('workspaceHistoryBtn', activeWorkspace.utilities.history);
     setHeaderAction('workspaceTokenBtn', activeWorkspace.utilities.token);
   }
 
   function syncDock() {
-    document.querySelectorAll('.workspace-dock-item').forEach((button) => {
+    const dock = $('workspaceDock');
+    dock.hidden = !activeWorkspace;
+    dock.inert = !activeWorkspace || activeUtility === 'settings';
+    dock.setAttribute('aria-hidden', String(dock.inert));
+    dock.style.setProperty('--active-idx', Math.max(0, definitions.indexOf(activeWorkspace)));
+    dock.querySelectorAll('.workspace-dock-item').forEach((button) => {
       const selected = button.dataset.workspaceId === activeWorkspace?.workspaceId;
       button.classList.toggle('active', selected);
       if (selected) button.setAttribute('aria-current', 'page');
@@ -441,19 +500,22 @@
     });
   }
 
-  function activateWorkspace(workspace, options = {}) {
+  function activateWorkspace(workspace) {
     if (!workspace) return false;
     const main = $('workspaceMain');
-    if (activeWorkspace && main && !activeUtility) workspaceScroll.set(activeWorkspace.workspaceId, main.scrollTop);
+    if (activeWorkspace && main) workspaceScroll.set(activeWorkspace.workspaceId, panelScroll());
     if (activeWorkspace?.feature !== workspace.feature) featureLifecycles.get(activeWorkspace?.feature)?.deactivate?.();
     ns.ui?.closeActionMenu?.(false);
     ns.userCard?.closeMenu();
+    ns.userCard?.cancelMenuCopies?.();
     viewVersion++;
     activeWorkspace = workspace;
-    activeUtility = '';
-    document.body.classList.remove('utility-open');
-    $('workspaceBackBtn').hidden = true;
-    document.querySelectorAll('.utility-screen').forEach((screen) => { screen.hidden = true; });
+    if (activeUtility !== 'settings') {
+      activeUtility = '';
+      returnState = null;
+    }
+    document.querySelector('.workspace-brand').innerHTML = ICONS[workspace.id];
+    showCard('', false);
     document.querySelectorAll('.panel').forEach((panel) => {
       const selected = panel.id === workspace.panelId;
       panel.classList.toggle('active', selected);
@@ -462,16 +524,13 @@
     });
     syncHeader();
     syncDock();
-    const targetScroll = Number.isFinite(options.restoreScroll)
-      ? options.restoreScroll
-      : (workspaceScroll.get(workspace.workspaceId) || 0);
-    if (main) main.scrollTop = targetScroll;
+    if (main && activeUtility !== 'settings') main.scrollTop = workspaceScroll.get(workspace.workspaceId) || 0;
     activateFeature(workspace);
     return true;
   }
 
   function commitWorkspace(workspace, options = {}) {
-    const update = () => activateWorkspace(workspace, options);
+    const update = () => activateWorkspace(workspace);
     if (options.transition === false || !ns.ui?.transitionView) return update();
     const animate = workspace.feature !== 'componentInspector' && activeWorkspace?.feature !== 'componentInspector';
     ns.ui.transitionView(update, 'workspace', { animate });
@@ -502,106 +561,140 @@
     }
   }
 
-  async function openUtility(utilityId, trigger = document.activeElement) {
-    const screen = $(`utility-${utilityId}`);
-    const meta = UTILITY_META[utilityId];
-    if (!screen || !meta || (!activeWorkspace && utilityId !== 'settings')) return false;
-    if (activeUtility === 'settings') return false;
-    const origin = viewVersion;
-    if (utilityId.startsWith('admin-')) {
-      try {
-        await ensureFeatureInitialized('adminPanel');
-        if (viewVersion !== origin || activeUtility) return false;
-      } catch (error) {
-        ns.ui.toast(error.message || '后台信息加载失败', 'err');
-        return false;
+  function panelScroll() {
+    const y = $('workspaceMain').scrollTop;
+    const wrap = $('utilityHost').parentElement;
+    if (wrap.inert || !wrap.offsetHeight) return y;
+    // 浮卡占用的高度不计入模块滚动位置。
+    if (y >= wrap.offsetHeight) return y - wrap.offsetHeight;
+    return returnState?.scrollTop || 0;
+  }
+
+  function showCard(id, animate = true) {
+    const host = $('utilityHost');
+    const wrap = host.parentElement;
+    wrap.inert = !id;
+    wrap.classList.toggle('open', Boolean(id));
+    if (!id && animate) {
+      // 动画被新一次打开打断时，旧回调不得再把新卡片隐藏。
+      const collapse = wrap.getAnimations().find(item => item.transitionProperty === 'grid-template-rows');
+      if (collapse) {
+        const finish = () => {
+          if (wrap.inert && !wrap.getAnimations().length) showCard('', false);
+        };
+        collapse.finished.then(finish, finish);
+        return;
       }
     }
-    // 设置临时盖在原工具页上，保留草稿和在途操作。真正离开工具页时再检查保存和登录状态。
-    const nested = utilityId === 'settings' && activeUtility;
-    if (!nested && activeUtility && !(await runBeforeLeave(activeUtility))) return false;
-    if (viewVersion !== origin) return false;
+    for (const child of host.children) child.hidden = child.dataset.utilityId !== id;
+  }
+
+  function toggleSettings(open) {
+    ns.ui.transitionView(() => {
+      document.body.classList.toggle('utility-open', open);
+      $('utility-settings').hidden = !open;
+      syncHeader();
+      syncDock();
+    }, 'settings');
+  }
+
+  async function openUtility(utilityId, trigger = document.activeElement) {
+    if (activeUtility === 'settings' || !UTILITY_META[utilityId] || !$('utility-' + utilityId)) return false;
+    const main = $('workspaceMain');
+    const settings = utilityId === 'settings';
+    if (!settings && (!activeWorkspace || !Object.values(activeWorkspace.utilities).includes(utilityId) ||
+        environmentLocked() || navigationGate.isActive())) return false;
+    if (utilityId === activeUtility) return back();
+
+    const request = ++cardRequest;
+    const origin = viewVersion;
+    if (!settings) {
+      if (activeUtility && !(await runBeforeLeave(activeUtility))) return false;
+      if (activeWorkspace.feature !== 'quickLogin') {
+        try {
+          await ensureFeatureInitialized(activeWorkspace.feature);
+        } catch (error) {
+          if (request === cardRequest) ns.ui.toast(error.message || '账号信息加载失败', 'err');
+          return false;
+        }
+      }
+      if (request !== cardRequest || viewVersion !== origin || environmentLocked()) return false;
+    }
+    ns.ui.closeActionMenu?.(false);
+    ns.userCard?.closeMenu();
+    ns.userCard?.cancelMenuCopies?.();
     viewVersion++;
     returnState = {
-      parent: nested ? { utility: activeUtility, state: returnState } : null,
-      workspaceId: activeWorkspace?.workspaceId,
-      scrollTop: $('workspaceMain')?.scrollTop || 0,
+      parent: settings && activeUtility ? { utility: activeUtility, state: returnState } : null,
+      scrollTop: settings ? main.scrollTop : panelScroll(),
       trigger,
     };
-    ns.ui?.closeActionMenu?.(false);
-    ns.userCard?.closeMenu();
     activeUtility = utilityId;
-    if (utilityId === 'settings') ns.ui?.toast?.clear?.();
-    document.body.classList.add('utility-open');
-    document.querySelectorAll('.panel').forEach((panel) => panel.classList.remove('active'));
-    document.querySelectorAll('.utility-screen').forEach((item) => { item.hidden = item !== screen; });
-    $('workspaceBackBtn').hidden = false;
-    $('workspaceTitle').textContent = meta.title;
-    $('workspaceProject').textContent = utilityId === 'settings' ? '' : activeWorkspace.projectName;
-    $('workspacePath').textContent = utilityId === 'settings' ? '内部开发工具箱' : '工具屏';
-    $('workspaceSettingsBtn').hidden = utilityId === 'settings';
-    syncEnvironment();
-    $('workspaceStatus').textContent = '';
-    ['workspaceHistoryBtn', 'workspaceTokenBtn'].forEach((id) => { $(id).hidden = true; });
-    if ($('workspaceMain')) $('workspaceMain').scrollTop = 0;
-    requestAnimationFrame(() => !screen.hidden && screen.querySelector('button, input, [contenteditable="true"]')?.focus({ preventScroll: true }));
+    if (settings) {
+      ns.ui.toast?.clear?.();
+      if (!returnState.parent) showCard('', false);
+      toggleSettings(true);
+      $('workspaceBackBtn').focus({ preventScroll: true });
+    } else {
+      showCard(utilityId);
+      if (utilityId === activeWorkspace.utilities.history) {
+        const card = $('utility-' + utilityId);
+        // 首次打开呈现预加载结果。再次打开仅重试失败的读取。
+        if (card.dataset.opened && card.querySelector('.history-retry')) {
+          featureLifecycles.get(activeWorkspace.feature)?.renderHistory?.();
+        }
+        card.dataset.opened = 'true';
+      }
+      syncHeader();
+    }
+    main.scrollTop = 0;
     return true;
   }
 
   async function back() {
-    if (!activeUtility || !returnState) return false;
+    if (!activeUtility || !returnState || document.querySelector('dialog[open]')) return false;
     const previous = returnState;
-    if (!(await runBeforeLeave(activeUtility)) || previous !== returnState) return false;
-    if (previous.parent) {
-      viewVersion++;
-      const { utility, state } = previous.parent;
-      activeUtility = utility;
-      returnState = { ...state };
-      $('utility-settings').hidden = true;
-      $('utility-' + utility).hidden = false;
-      $('workspaceTitle').textContent = UTILITY_META[utility].title;
-      $('workspaceProject').textContent = activeWorkspace.projectName;
-      $('workspacePath').textContent = '工具屏';
-      $('workspaceSettingsBtn').hidden = false;
-      syncEnvironment();
-      $('workspaceMain').scrollTop = previous.scrollTop;
-      previous.trigger?.focus?.({ preventScroll: true });
-      return true;
-    }
-    const workspace = workspaceForId(previous.workspaceId) || activeWorkspace;
-    returnState = null;
-    if (workspace) {
-      commitWorkspace(workspace, { restoreScroll: previous.scrollTop });
+    const request = ++cardRequest;
+    if (!(await runBeforeLeave(activeUtility)) || previous !== returnState || request !== cardRequest) return false;
+    const settings = activeUtility === 'settings';
+    const scroll = settings ? previous.scrollTop : panelScroll();
+    ns.userCard?.cancelMenuCopies?.();
+    viewVersion++;
+    activeUtility = previous.parent?.utility || '';
+    returnState = previous.parent?.state || null;
+    if (settings) {
+      toggleSettings(false);
     } else {
-      // 后台仍在启动，允许先打开设置再返回等待页。
-      activeUtility = '';
-      document.body.classList.remove('utility-open');
-      $('utility-settings').hidden = true;
-      $('workspaceSettingsBtn').hidden = false;
-      $('workspaceBackBtn').hidden = true;
-      $('workspaceTitle').textContent = '内部开发工具箱';
-      $('workspacePath').textContent = '';
+      ns.ui.closeActionMenu?.(false);
+      ns.userCard?.closeMenu();
+      // 已滚过整张浮卡时直接扣除它的高度，保持当前正文原地不动。
+      const main = $('workspaceMain');
+      showCard('', main.scrollTop < $('utilityHost').parentElement.offsetHeight);
+      syncHeader();
     }
-    requestAnimationFrame(() => !activeUtility && previous.trigger?.focus?.({ preventScroll: true }));
+    $('workspaceMain').scrollTop = scroll;
+    previous.trigger?.focus?.({ preventScroll: true });
     return true;
   }
 
   async function switchWorkspace(workspaceId) {
-    if (!navigationGate.tryEnter()) return;
-    const target = workspaceForId(workspaceId);
-    if (!target || target.workspaceId === activeWorkspace?.workspaceId) {
-      navigationGate.leave();
-      return;
-    }
+    if (activeUtility === 'settings' || document.querySelector('dialog[open]')) return false;
+    if (!navigationGate.tryEnter()) return false;
     try {
-      if (activeUtility && !(await back())) return;
+      const target = workspaceForId(workspaceId);
+      if (!target || target === activeWorkspace) return false;
       const origin = viewVersion;
+      const request = ++cardRequest;
+      if (activeUtility && !(await runBeforeLeave(activeUtility))) return false;
+      if (origin !== viewVersion || request !== cardRequest) return false;
       await ensureProjectContext(target.contextProjectId);
-      if (origin !== viewVersion) return;
+      if (origin !== viewVersion || request !== cardRequest) return false;
       commitWorkspace(target);
       storeWorkspace(target.workspaceId).catch(() => {});
+      return true;
     } catch (error) {
-      ns.ui.toast(`切换任务失败: ${error.message}`, 'err');
+      ns.ui.toast('切换任务失败。' + error.message, 'err');
+      return false;
     } finally {
       navigationGate.leave();
     }
@@ -611,12 +704,13 @@
     const nextView = view === 'teachers' ? 'teachers' : 'account';
     if (nextView === activeOtherView) return;
     const main = $('workspaceMain');
-    if (main) otherViewScroll.set(activeOtherView, main.scrollTop);
+    if (main) otherViewScroll.set(activeOtherView, panelScroll());
     const teacherView = nextView === 'teachers';
     const section = $('otherLoginSection');
     const teacherSection = $('otherTeacherSection');
     if (!section || !teacherSection) return;
     const update = () => {
+      otherViewVersion++;
       activeOtherView = nextView;
       section.classList.toggle('show-teachers', teacherView);
       teacherSection.classList.toggle('hidden', !teacherView);
@@ -626,7 +720,7 @@
         button.setAttribute('aria-pressed', String(active));
       });
       setPath(teacherView ? '教师直达' : '账号登入');
-      if (main) main.scrollTop = otherViewScroll.get(nextView) || 0;
+      if (main) main.scrollTop = $('utilityHost').parentElement.offsetHeight + (otherViewScroll.get(nextView) || 0);
     };
     if (ns.ui?.transitionView) ns.ui.transitionView(update, 'higher');
     else update();
@@ -635,6 +729,11 @@
   function bindShell() {
     if (shellBound) return;
     shellBound = true;
+    new MutationObserver(syncHeader).observe($('startupStatus'), { childList: true });
+    const quickHeader = $('quickLoginHeader');
+    new MutationObserver(() => {
+      $('quickLoginBody').inert = quickHeader.getAttribute('aria-expanded') === 'false';
+    }).observe(quickHeader, { attributeFilter: ['aria-expanded'] });
     $('workspaceDock')?.addEventListener('click', (event) => {
       const button = event.target.closest('.workspace-dock-item');
       if (button) switchWorkspace(button.dataset.workspaceId);
@@ -653,8 +752,14 @@
       if (button) openUtility(button.dataset.openUtility, button);
     });
     document.addEventListener('keydown', (event) => {
-      if (event.defaultPrevented) return;
-      if (event.key === 'Escape' && activeUtility) {
+      if (event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (event.key !== 'Escape' || document.querySelector('dialog[open], :popover-open')) return;
+      if ($('globalActionMenu') && !$('globalActionMenu').hidden) {
+        event.preventDefault();
+        ns.ui.closeActionMenu();
+        return;
+      }
+      if (activeUtility) {
         event.preventDefault();
         back();
       }
@@ -663,10 +768,11 @@
 
   function observeStatus() {
     const observer = new MutationObserver(() => syncHeader());
-    ['quickAuthNotice', 'tokenWrap', 'otherTokenWrap', 'appTokenWrap'].forEach((id) => {
-      const element = $(id);
-      if (element) observer.observe(element, { attributes: true, childList: true, subtree: true });
-    });
+    observer.observe($('domainSummaryValue'), { attributeFilter: ['title'] });
+    observer.observe($('quickAuthNotice'), { attributeFilter: ['data-kind'] });
+    for (const id of ['tokenWrap', 'otherTokenWrap', 'appTokenWrap']) {
+      observer.observe($(id), { attributeFilter: ['class'] });
+    }
   }
 
   function registerBeforeLeave(utilityId, handler) {
@@ -697,17 +803,13 @@
     createUtilityScreens();
     bindShell();
     $('startupStatus').hidden = true;
-    if (activeUtility === 'settings') {
-      activeWorkspace = workspace;
-      returnState.workspaceId = workspace.workspaceId;
-    } else {
-      commitWorkspace(workspace, { transition: false });
-    }
+    // 连接完成时装好来源页，已打开的设置和当前焦点保持原样。
+    commitWorkspace(workspace, { transition: false });
     if (workspace) {
       try { await storeWorkspace(workspace.workspaceId); } catch (_) {}
     }
     observeStatus();
-    warmInactiveFeatures(activeUtility ? '' : workspace?.feature);
+    warmInactiveFeatures(workspace?.feature);
   }
 
   ns.workspaceUi = {
@@ -720,7 +822,9 @@
     pauseAdminInput,
     localWrites,
     localVersion,
+    get activeFeature() { return activeWorkspace?.feature; },
     get viewVersion() { return viewVersion; },
+    get otherViewVersion() { return otherViewVersion; },
     get inSettings() { return activeUtility === 'settings'; },
     hasStarted: (feature) => featureInitPromises.has(feature),
     back,

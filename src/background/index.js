@@ -64,6 +64,21 @@
     };
   }
 
+  // 页面的编辑时间只说明点击先后。写入前还要核对用户看到的那一版凭证。
+  async function checkStoredToken(key, expected) {
+    const current = (await chrome.storage.local.get(key))[key] || {};
+    const login = key === 'appLoginToken' ? ns.appLogin : ns.otherLogin;
+    if ((current.token || '') !== expected.token || (current.updatedAt || 0) !== expected.updatedAt ||
+        login.normalizeSiteUrl(current.siteUrl) !== login.normalizeSiteUrl(expected.siteUrl) ||
+        (current.siteUrl && current.account || '') !== expected.account) {
+      throw Object.assign(new Error('Token 已变更，请核对后重试'), { conflict: true });
+    }
+  }
+
+  function tokenError(error) {
+    return { ok: false, error: error.message, ...(error.conflict ? { conflict: true } : {}) };
+  }
+
   function handleMessage(msg, _sender, sendResponse) {
     if (!msg || !msg.type) return false;
 
@@ -290,6 +305,13 @@
       return true;
     }
 
+    if (msg.type === 'OTHER_SAVE_CREDENTIALS' && ns.otherLogin) {
+      ns.otherLogin.saveCredentials(msg.payload)
+        .then((creds) => sendResponse({ ok: true, ...creds }))
+        .catch((err) => sendResponse({ ok: false, error: err.message }));
+      return true;
+    }
+
     if (msg.type === 'OTHER_GET_CREDENTIALS' && ns.otherLogin) {
       ns.otherLogin
         .getCredentials()
@@ -308,17 +330,17 @@
 
     if (msg.type === 'OTHER_SAVE_TOKEN' && ns.otherLogin) {
       ns.otherLogin
-        .saveToken(msg.payload?.token || '', msg.payload?.user || null, tokenEdit('other', msg.payload))
+        .saveToken(msg.payload?.token || '', msg.payload?.user || null, msg.payload)
         .then((state) => sendResponse({ ok: true, ...state }))
-        .catch((err) => sendResponse({ ok: false, error: err.message }));
+        .catch((err) => sendResponse(tokenError(err)));
       return true;
     }
 
     if (msg.type === 'OTHER_CLEAR_TOKEN' && ns.otherLogin) {
       ns.otherLogin
-        .clearToken(tokenEdit('other', msg.payload))
+        .clearToken(msg.payload.checkEdit, msg.payload.checkStored)
         .then(() => sendResponse({ ok: true }))
-        .catch((err) => sendResponse({ ok: false, error: err.message }));
+        .catch((err) => sendResponse(tokenError(err)));
       return true;
     }
 
@@ -360,8 +382,8 @@
         APP_GET_CREDENTIALS: (p) => ns.appLogin.getCredentials(p),
         APP_SAVE_CREDENTIALS: (p) => ns.appLogin.saveCredentials(p || {}),
         APP_GET_TOKEN: () => ns.appLogin.getToken(),
-        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null, null, { checkEdit: tokenEdit('app', p) }),
-        APP_CLEAR_TOKEN: (p) => ns.appLogin.clearToken({ checkEdit: tokenEdit('app', p) }),
+        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null, null, p),
+        APP_CLEAR_TOKEN: (p) => ns.appLogin.clearToken({ checkEdit: p?.checkEdit, checkStored: p?.checkStored }),
         APP_GET_HISTORY: async () => ({ records: await ns.appLogin.getHistory() }),
         APP_DELETE_HISTORY: (p) => ns.appLogin.deleteHistory(p),
       };
@@ -369,7 +391,7 @@
       if (handler) {
         handler(msg.payload)
           .then((result) => sendResponse(result && typeof result === 'object' && 'ok' in result ? result : { ok: true, ...result }))
-          .catch((err) => sendResponse({ ok: false, error: err.message }));
+          .catch((err) => sendResponse(tokenError(err)));
         return true;
       }
     }
@@ -609,6 +631,14 @@
     }
     if (sender.tab?.windowId != null && !(msg.type === 'OPEN_LOGIN_URL' && payload.actionId)) {
       payload.windowId = sender.tab.windowId;
+    }
+    // 独立登录与手填 Token 共用版本检查，关系页沿用自己的环境和会话校验。
+    if (!relation && /^(OTHER|APP)_(LOGIN|ENTER|ZHIQUE_ENTER|SAVE_CREDENTIALS|SAVE_TOKEN|CLEAR_TOKEN)$/.test(msg.type)) {
+      payload.checkEdit = tokenEdit(msg.type.startsWith('APP_') ? 'app' : 'other', payload);
+      payload.checkEdit?.();
+      if (payload.expectedToken && /_(SAVE|CLEAR)_TOKEN$/.test(msg.type)) {
+        payload.checkStored = key => checkStoredToken(key, payload.expectedToken);
+      }
     }
     if (!handleMessage({ ...msg, payload }, sender, reply)) reply({ ok: false, error: '不支持的请求' });
   }

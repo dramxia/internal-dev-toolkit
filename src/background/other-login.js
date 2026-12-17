@@ -18,26 +18,27 @@
     return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
   }
 
-  // 规范化站点地址：补全协议、去掉末尾斜杠；非法输入回退默认值
+  // 规范化站点地址：补全协议、去掉末尾斜杠；空串或非 HTTP(S) 地址返回空。
   function normalizeSiteUrl(raw) {
     const input = String(raw || '').trim();
-    if (!input) return DEFAULT_SITE_URL;
-    let url = input;
-    if (!/^https?:\/\//i.test(url)) {
-      url = `https://${url}`;
-    }
+    if (!input) return '';
+    const explicitScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(input);
+    if (/^(?!https?:\/\/)[a-z][a-z\d+.-]*:(?!\d+(?:[/?#]|$))/i.test(input)) return '';
     try {
-      const parsed = new URL(url);
-      // 仅保留 origin，避免 path 干扰 API 拼接
+      const parsed = new URL(explicitScheme ? input : `https://${input}`);
+      if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password) {
+        return '';
+      }
+      // 仅保留 origin，避免 path 干扰 API 拼接和标签页同源校验。
       return parsed.origin.replace(/\/+$/, '');
     } catch (_) {
-      return DEFAULT_SITE_URL;
+      return '';
     }
   }
 
   function normalizeCreds(value = {}) {
     return {
-      siteUrl: normalizeSiteUrl(value.siteUrl || DEFAULT_SITE_URL),
+      siteUrl: normalizeSiteUrl(value.siteUrl),
       account: typeof value.account === 'string' ? value.account : '',
       password: typeof value.password === 'string' ? value.password : '',
     };
@@ -45,6 +46,7 @@
 
   function normalizeToken(value = {}) {
     return {
+      ...(value.siteUrl ? { siteUrl: normalizeSiteUrl(value.siteUrl), account: value.account || '' } : {}),
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
       user: value.user && typeof value.user === 'object' ? value.user : null,
@@ -61,28 +63,32 @@
 
   async function getCredentials() {
     if (!hasChromeStorage()) return defaultCredentials();
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       chrome.storage.local.get(CRED_KEY, (items) => {
-        if (chrome.runtime?.lastError) {
-          resolve(defaultCredentials());
-          return;
-        }
-        const stored = normalizeCreds(items[CRED_KEY] || {});
-        // 首次无存储时回填默认值，便于一键登录
-        resolve({
-          siteUrl: stored.siteUrl || DEFAULT_SITE_URL,
-          account: stored.account || DEFAULT_ACCOUNT,
-          password: stored.password || DEFAULT_PASSWORD,
-        });
+        if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
+        const stored = items[CRED_KEY];
+        if (!stored) return resolve(defaultCredentials());
+        const form = normalizeCreds(stored);
+        // 旧版空地址表示尚未配置。新版明确记录用户清空地址的选择。
+        if (!stored.siteUrl && !stored.siteCleared) form.siteUrl = DEFAULT_SITE_URL;
+        resolve(form);
       });
     });
   }
 
-  async function saveCredentials(partial) {
+  async function saveCredentials(partial, options = partial) {
     const next = normalizeCreds(partial);
+    if (partial.siteUrl && !next.siteUrl) throw new Error('站点地址无效，请输入 HTTP(S) 地址');
+    if (!next.siteUrl) next.siteCleared = true;
     if (!hasChromeStorage()) return next;
+    const previous = await getCredentials();
+    const writes = { [CRED_KEY]: next };
+    if (next.siteUrl !== previous.siteUrl || next.account !== previous.account) {
+      writes[TOKEN_KEY] = { token: '' };
+    }
+    options.checkEdit?.();
     return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [CRED_KEY]: next }, () => {
+      chrome.storage.local.set(writes, () => {
         if (chrome.runtime?.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
@@ -105,14 +111,17 @@
     });
   }
 
-  async function saveToken(token, user = null, checkEdit) {
+  async function saveToken(token, user = null, options = {}) {
     const next = {
+      siteUrl: normalizeSiteUrl(options.siteUrl),
+      account: options.account || '',
       token: String(token || ''),
       updatedAt: Date.now(),
       user: user && typeof user === 'object' ? user : null,
     };
     if (!hasChromeStorage()) return next;
-    checkEdit?.();
+    await options.checkStored?.(TOKEN_KEY);
+    options.checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.set({ [TOKEN_KEY]: next }, () => {
         if (chrome.runtime?.lastError) {
@@ -124,8 +133,9 @@
     });
   }
 
-  async function clearToken(checkEdit) {
+  async function clearToken(checkEdit, checkStored) {
     if (!hasChromeStorage()) return;
+    await checkStored?.(TOKEN_KEY);
     checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.remove(TOKEN_KEY, () => chrome.runtime?.lastError
@@ -161,14 +171,14 @@
 
   async function getHistory() {
     if (!hasChromeStorage()) return [];
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       chrome.storage.local.get(HISTORY_KEY, (items) => {
         if (chrome.runtime?.lastError) {
-          resolve([]);
+          reject(new Error(chrome.runtime.lastError.message));
           return;
         }
         const raw = Array.isArray(items[HISTORY_KEY]) ? items[HISTORY_KEY] : [];
-        resolve(raw.map(normalizeHistoryItem).filter((r) => r.account));
+        resolve(raw.map(item => normalizeHistoryItem({ at: 0, ...item })).filter((r) => r.account));
       });
     });
   }
@@ -197,9 +207,14 @@
     });
   }
 
-  async function deleteHistory({ siteUrl, account } = {}) {
+  async function deleteHistory({ siteUrl, account, expectedAt } = {}) {
     const identity = historyIdentity({ siteUrl, account });
     const records = await getHistory();
+    if (Number.isFinite(expectedAt)) {
+      const current = records.find(item => historyIdentity(item) === identity);
+      if (!current) throw new Error('历史记录已删除，请重新选择');
+      if (current.at !== expectedAt) throw new Error('历史记录已变更，请重新选择');
+    }
     const filtered = records.filter((r) => historyIdentity(r) !== identity);
     if (!hasChromeStorage()) return { ok: true, records: filtered };
     return new Promise((resolve, reject) => {
@@ -352,12 +367,14 @@
 
   const NEED_RESET_PASSWORD_MSG = '当前账号需要修改密码，请先重置密码后再操作';
 
-  async function doLogin({ siteUrl, account, password } = {}) {
+  async function doLogin(context = {}) {
+    const { siteUrl, account, password } = context;
     const creds = await getCredentials();
-    const finalSiteUrl = normalizeSiteUrl(siteUrl || creds.siteUrl || DEFAULT_SITE_URL);
-    // 始终优先使用本次传入的账号密码，避免切换账号后仍落到缓存旧值
-    const finalAccount = String(account != null && account !== '' ? account : (creds.account || DEFAULT_ACCOUNT)).trim();
-    const finalPassword = String(password != null && password !== '' ? password : (creds.password || DEFAULT_PASSWORD));
+    const finalSiteUrl = normalizeSiteUrl(siteUrl ?? creds.siteUrl);
+    if (!finalSiteUrl) throw new Error('站点地址无效，请输入 HTTP(S) 地址');
+    const sameSite = finalSiteUrl === creds.siteUrl;
+    const finalAccount = String(account ?? (sameSite ? creds.account : '')).trim();
+    const finalPassword = String(password ?? (sameSite && finalAccount === creds.account ? creds.password : ''));
     if (!finalAccount || !finalPassword) {
       throw new Error('请输入账号和密码');
     }
@@ -367,7 +384,7 @@
       siteUrl: finalSiteUrl,
       account: finalAccount,
       password: finalPassword,
-    });
+    }, context);
 
     const captcha = await postJson(finalSiteUrl, '/client/auth/getCaptcha', {});
     if (captcha && captcha.success === false) {
@@ -412,7 +429,7 @@
 
     // status=0：需要修改密码。仍保存 token（前端改密弹窗会用到），但标记 needResetPassword
     const needResetPassword = isNeedResetPassword(loginRes);
-    await saveToken(token, user);
+    await saveToken(token, user, { ...context, siteUrl: finalSiteUrl, account: finalAccount });
     return {
       token,
       user,
@@ -579,12 +596,13 @@
   }
 
   // 一键登入：先调登录接口拿 token，再打开系统完成自动登录
-  async function doEnter({ siteUrl, account, password } = {}) {
-    const result = await doLogin({ siteUrl, account, password });
+  async function doEnter(context = {}) {
+    const result = await doLogin(context);
     // 需改密：只提示，不跳转系统
     if (result.needResetPassword) {
       throw new Error(NEED_RESET_PASSWORD_MSG);
     }
+    context.checkEdit?.();
     const opened = await openWithToken(result.siteUrl, result.token, result.user);
     // 仅成功进入后记历史：按 siteUrl+account 去重，保留最新密码
     await recordHistory({
@@ -619,14 +637,15 @@
 
   // 知雀：登录拿 token → 清旧会话并注入新会话 → redirectUrl → OAuth SSO
   // 对齐教师端 window.open(redirectUrl + state)；切换账号时必须先清站点 localStorage
-  async function doZhiqueEnter({ siteUrl, account, password } = {}) {
-    const result = await doLogin({ siteUrl, account, password });
+  async function doZhiqueEnter(context = {}) {
+    const result = await doLogin(context);
     // 需改密：只提示，不进入知雀 SSO
     if (result.needResetPassword) {
       throw new Error(NEED_RESET_PASSWORD_MSG);
     }
 
     // 先在高职校站点落新登录态，避免 oauth/authorize 仍按旧会话授权
+    context.checkEdit?.();
     const opened = await openWithToken(result.siteUrl, result.token, result.user);
     try {
       // 等登录页处理完 accessToken（会跳离 /login 或写完 localStorage）
@@ -635,6 +654,7 @@
       console.warn('[other-login] 等待高职校登录完成超时，继续尝试知雀跳转:', err);
     }
 
+    context.checkEdit?.();
     const redirectRes = await postJson(
       result.siteUrl,
       '/client/tenant/zhique/redirectUrl',
@@ -650,6 +670,7 @@
     }
     const enterUrl = buildZhiqueEnterUrl(redirectUrl);
     // 同一标签继续跳 OAuth，保证用的是刚注入的新会话
+    context.checkEdit?.();
     await updateTabUrl(opened.tab.id, enterUrl);
     // 仅成功跳转知雀后记历史：按 siteUrl+account 去重，保留最新密码
     await recordHistory({
@@ -751,15 +772,18 @@
 
   // 登录后拉取教师列表：/ai-university/client/teacher/pageList
   // 列表项统一按手机号登录，默认密码 DEFAULT_PASSWORD
-  async function listTeachers({ siteUrl, token, current = 1, size = 10 } = {}) {
+  async function listTeachers({ siteUrl, account, token, current = 1, size = 10 } = {}) {
     const creds = await getCredentials();
-    const finalSiteUrl = normalizeSiteUrl(siteUrl || creds.siteUrl || DEFAULT_SITE_URL);
+    const finalSiteUrl = normalizeSiteUrl(siteUrl ?? creds.siteUrl);
+    if (!finalSiteUrl) throw new Error('站点地址无效，请输入 HTTP(S) 地址');
 
-    let finalToken = String(token || '').replace(/^Bearer\s+/i, '').trim();
-    if (!finalToken) {
-      const tokenState = await getToken();
-      finalToken = String(tokenState?.token || '').replace(/^Bearer\s+/i, '').trim();
+    const tokenState = await getToken();
+    if (finalSiteUrl !== creds.siteUrl || (account != null && account !== creds.account) ||
+        (tokenState.siteUrl != null && (tokenState.siteUrl !== finalSiteUrl || tokenState.account !== creds.account)) ||
+        (token && token !== tokenState.token)) {
+      throw new Error('站点或账号已变更，请重新登录');
     }
+    const finalToken = tokenState.token.replace(/^Bearer\s+/i, '').trim();
     if (!finalToken) {
       throw new Error('请先登录获取 token');
     }

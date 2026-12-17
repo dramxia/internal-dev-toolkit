@@ -2,7 +2,8 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { chromium } = require('@playwright/test');
+const { chromium, expect } = require('@playwright/test');
+const { readPopupHtml, readPopupCss } = require('./helpers/popup-fixture');
 const repo = path.join(__dirname, '..');
 const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
 
@@ -10,9 +11,10 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 380, height: 850 } });
+    page.setDefaultTimeout(6000);
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
-    await page.setContent(read('popup.html').replace('<script src="popup.js"></script>', ''));
+    await page.setContent(readPopupHtml().replace('<script src="popup.js"></script>', ''));
     await page.evaluate(() => {
       document.querySelectorAll('.panel').forEach((panel) => { panel.classList.remove('active'); panel.inert = true; });
       const panel = document.getElementById('panel-component');
@@ -77,9 +79,32 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     await page.evaluate(() => {
       const toast = InternalDevToolkit.ui.toast;
       InternalDevToolkit.ui.toast = (...args) => { fixture.toasts.push(args); toast(...args); };
+      InternalDevToolkit.ui.toast.clear = toast.clear;
     });
     const refresh = () => page.evaluate(() => InternalDevToolkit.componentInspectorUi.activate());
     const value = (id) => page.locator(`#${id}`);
+    const assertStatus = async (state, label, disabled) => {
+      const card = value('componentStatus');
+      await card.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+      assert.equal(await card.getAttribute('data-state'), state);
+      assert.equal(await value('componentPageState').textContent(), label);
+      assert.equal(await value('componentToggle').isDisabled(), disabled);
+      const visual = await card.evaluate(el => {
+        const style = getComputedStyle(el);
+        const dot = getComputedStyle(el.querySelector('#componentPageState'), '::before');
+        return [style.borderColor, style.backgroundImage, dot.backgroundColor, dot.backgroundImage, dot.animationName];
+      });
+      const amber = ['waiting', 'recovering', 'paused', 'setup'].includes(state);
+      const identifying = ['starting', 'restoring'].includes(state);
+      const failed = state === 'refresh-error';
+      assert.equal(visual[0], state === 'on' ? 'rgba(0, 0, 0, 0)' : amber ? 'rgba(196, 132, 24, 0.26)'
+        : failed ? 'rgba(180, 68, 44, 0.28)' : 'rgb(236, 235, 233)', state);
+      assert.equal(visual[1].includes('linear-gradient'), state === 'on');
+      if (!identifying) assert.equal(visual[2], state === 'on' ? 'rgb(32, 160, 107)' : amber ? 'rgb(196, 132, 24)'
+        : failed ? 'rgb(184, 62, 36)' : 'rgb(222, 220, 216)');
+      assert.equal(visual[3].includes('linear-gradient'), identifying);
+      assert.equal(visual[4] !== 'none', identifying || ['waiting', 'recovering'].includes(state));
+    };
     const settle = () => page.waitForFunction(() => !document.getElementById('componentCheckHost').disabled);
     await page.evaluate(async () => {
       fixture.holdStatus = true;
@@ -98,7 +123,7 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
       fixture.releaseStatus();
       await fixture.firstRefresh;
     });
-    assert.equal(await value('componentPageState').textContent(), '检查失败');
+    await assertStatus('refresh-error', '检查失败', true);
     assert.equal(await value('componentClickAction').isHidden(), true, '首次检查失败仍不应显示默认设置');
     await page.evaluate(() => { fixture.failStatus = false; });
     await value('componentRetry').click(); await settle();
@@ -107,6 +132,7 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     await page.evaluate(() => { fixture.settings.clickAction = 'open'; });
     await refresh();
     assert.equal(await page.locator('.component-setting[open]').count(), 0, '日常使用默认收起设置');
+    await assertStatus('off', '未开启', false);
     for (const width of [380, 320]) {
       await page.setViewportSize({ width, height: 750 });
       const layout = await page.evaluate(() => {
@@ -137,7 +163,7 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     await page.evaluate(() => { fixture.holdStart = false; fixture.releaseStart(); });
     await settle();
     assert.equal(await statusReads(), beforeStart + 1);
-    assert.equal(await value('componentPageState').textContent(), '已开启');
+    await assertStatus('on', '已开启', false);
     assert.equal(await value('componentToggle').getAttribute('aria-checked'), 'true');
     assert.match(await value('componentStatusHint').textContent(), /同一开发地址共用开关/);
     assert.equal(await actionsTop(), initialTop, '启用完成后左键操作区域不应移动');
@@ -175,7 +201,9 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
       await page.evaluate((status) => { fixture.state = { status, enabled: true, origin: 'http://localhost:5173' }; }, status);
       await refresh();
       assert.equal(await value('componentToggle').getAttribute('aria-checked'), 'true', '等待和暂停时应显示已保存的地址开关');
-      assert.equal(await value('componentToggle').isEnabled(), true, '等待时也应允许用户关闭开发地址');
+      const identifying = status === 'starting' || status === 'restoring';
+      await assertStatus(status, { starting: '正在识别', restoring: '正在恢复', waiting: '等待页面加载',
+        recovering: '等待开发服务', paused: '已暂停' }[status], identifying);
       if (status === 'restoring') {
         assert.equal(await value('componentPageState').textContent(), '正在恢复');
         assert.match(await value('componentStatusHint').textContent(), /沿用已识别的项目/);
@@ -183,6 +211,12 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
       if (status === 'recovering') {
         assert.equal(await value('componentPageState').textContent(), '等待开发服务');
         assert.match(await value('componentStatusHint').textContent(), /开发服务恢复后会自动重新识别/);
+      }
+      if (identifying) {
+        const before = await page.evaluate(() => fixture.calls.length);
+        await value('componentToggle').press('Space');
+        assert.equal(await page.evaluate(() => fixture.calls.length), before, '识别和恢复时拦截重复操作');
+        continue;
       }
       await value('componentToggle').click(); await settle();
       assert.equal(await page.evaluate(() => fixture.calls.filter((call) => /COMPONENT_(START|STOP)$/.test(call.type)).at(-1).type), 'COMPONENT_STOP');
@@ -192,7 +226,11 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     // 首次安装自动进入当前所需的设置，后续刷新保留用户的折叠选择。
     await page.evaluate(() => { fixture.host = { connected: false, error: '请先安装本机辅助程序' }; });
     await refresh();
-    assert.equal(await value('componentPageState').textContent(), '待设置');
+    await assertStatus('setup', '待设置', true);
+    await page.evaluate(() => { fixture.host = { connected: true, needsInstall: true }; });
+    await refresh();
+    await assertStatus('setup', '待更新', true);
+    assert.equal(await value('componentHostSummary').textContent(), '待更新');
     assert.equal(await value('componentHostSection').getAttribute('open'), '');
     assert.equal(await page.locator('#componentSettingsList > :first-child').getAttribute('id'), 'componentHostSection');
     await page.evaluate(() => { fixture.host = { connected: true, editorAvailable: false, editor: null, capabilities: ['uninstall'] }; });
@@ -210,13 +248,20 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     await page.locator('#componentHostSection > summary').click();
     await page.evaluate(() => { fixture.failStatus = true; });
     await value('componentCheckHost').click(); await settle();
-    assert.equal(await value('componentToggle').isEnabled(), true);
+    await assertStatus('refresh-error', '检查失败', true);
+    assert.match(await value('componentRefreshMessage').textContent(), /测试连接中断/);
     assert.equal(await value('componentChooseEditor').isEnabled(), true);
     assert.equal(await value('componentRetry').isEnabled(), true);
     assert.equal(await value('componentRefreshError').isVisible(), true);
     await page.evaluate(() => { fixture.failStatus = false; });
     await value('componentRetry').click(); await settle();
     assert.equal(await value('componentRefreshError').isHidden(), true);
+    await assertStatus('off', '未开启', false);
+    await value('componentUninstallHost').click();
+    assert.equal(await value('componentUninstallConfirm').isVisible(), true);
+    await value('componentCancelUninstall').click();
+    assert.equal(await value('componentUninstallConfirm').isHidden(), true);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.type === 'COMPONENT_UNINSTALL_HOST')), false);
 
     // 并排按钮单击切换；保存完成后使用全局 toast 反馈，重复点击当前选项保持安静。
     const saves = () => page.evaluate(() => fixture.calls.filter((item) => item.type === 'COMPONENT_SAVE_SETTINGS').length);
@@ -243,9 +288,9 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     assert.equal(await value('componentClickActionCopy').getAttribute('aria-pressed'), 'true');
     assert.equal(await value('componentOpenSourceHint').isHidden(), true);
     assert.equal(await value('componentCopyLocationHint').isVisible(), true);
-    assert.equal(await value('componentClickShortcutTitle').textContent(), '复制源码位置');
-    assert.deepEqual(await page.evaluate(() => fixture.toasts.at(-1)), ['已切换为复制源码位置', 'ok']);
-    assert.equal(await value('globalToast').textContent(), '已切换为复制源码位置');
+    assert.equal(await value('componentClickShortcutTitle').textContent(), '复制位置');
+    assert.deepEqual(await page.evaluate(() => fixture.toasts.at(-1)), ['已切换为复制位置', 'ok']);
+    assert.equal(await value('globalToast').textContent(), '已切换为复制位置');
     assert.equal(await page.locator('#globalToast.show.ok').count(), 1);
     assert.doesNotMatch(await page.locator('.component-usage').textContent(), /已切换为/);
     const afterSwitchToast = await page.evaluate(() => fixture.toasts.length);
@@ -272,7 +317,7 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     await page.evaluate(() => { fixture.host.editorAvailable = false; fixture.host.editor = null; });
     await refresh(); assert.equal(await value('componentToggle').isEnabled(), true);
     assert.equal(await value('componentEditorSection').getAttribute('open'), null);
-    for (const width of [320, 380]) {
+    for (const width of [320, 359, 380, 420, 440, 520]) {
       await page.setViewportSize({ width, height: 750 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       const buttons = await page.locator('#componentClickAction button').evaluateAll((items) => items.map(item => {
@@ -280,14 +325,24 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
         const style = getComputedStyle(item);
         return { top: rect.top, width: rect.width, height: rect.height, background: style.backgroundColor, color: style.color };
       }));
-      assert.equal(buttons[0].top, buttons[1].top);
-      assert.ok(Math.abs(buttons[0].width - buttons[1].width) <= 1);
-      assert.equal(buttons[0].height, 40);
-      assert.notEqual(buttons[0].background, buttons[1].background);
+      assert.equal(buttons.length, 3);
+      for (const button of buttons) {
+        assert.equal(button.top, buttons[0].top);
+        assert.ok(Math.abs(button.width - buttons[0].width) <= 1);
+        assert.equal(button.height, 28);
+      }
+      const thumb = await value('componentClickAction').evaluate(el => {
+        const style = getComputedStyle(el, '::before');
+        return [style.backgroundColor, parseFloat(style.width), new DOMMatrix(style.transform).m41];
+      });
+      assert.equal(thumb[0], 'rgb(255, 255, 255)');
+      assert.ok(Math.abs(thumb[1] - buttons[1].width) < 1 && Math.abs(thumb[2] - buttons[1].width) < 1);
+      assert.equal(buttons[1].color, 'rgb(24, 23, 22)');
       assert.notEqual(buttons[0].color, buttons[1].color);
     }
-    fs.mkdirSync(path.join(repo, 'test-results'), { recursive: true });
-    await page.screenshot({ path: path.join(repo, 'test-results/component-copy-mode.png'), fullPage: true });
+    fs.mkdirSync(path.join(repo, 'test-results/c4/D'), { recursive: true });
+    await page.evaluate(() => { document.getElementById('workspaceMain').scrollTop = 0; });
+    await page.screenshot({ path: path.join(repo, 'test-results/c4/D/component-copy-mode.png'), fullPage: true });
     await value('componentClickActionOpen').focus();
     await value('componentClickActionOpen').press('Space'); await settle();
     assert.equal(await value('componentClickActionOpen').getAttribute('aria-pressed'), 'true');
@@ -297,7 +352,20 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
 
     // 不支持的按键保留原快捷键，继续录制有效组合后才保存。
     await page.locator('#componentShortcutSection > summary').click();
+    const openKey = value('componentOpenShortcut');
+    const menuKey = value('componentMenuShortcut');
+    await expect(openKey).toHaveAccessibleName('打开源码 ⌃ Control + K');
+    await expect(menuKey).toHaveAccessibleName('查看父组件 ⌘ Command');
+    await value('componentMenuShortcut').click();
+    await expect(menuKey).toHaveAccessibleName('查看父组件 请按下组合键…');
+    assert.equal(await value('componentMenuShortcut').getAttribute('aria-pressed'), 'true');
+    assert.match(await value('componentMenuShortcut').evaluate(el => getComputedStyle(el).backgroundImage), /linear-gradient/);
+    await page.keyboard.press('Escape');
+    assert.equal(await value('componentMenuShortcut').getAttribute('aria-pressed'), 'false');
+    assert.equal(await value('componentShortcutHint').isHidden(), true);
+    await expect(menuKey).toHaveAccessibleName('查看父组件 ⌘ Command');
     await value('componentOpenShortcut').click();
+    await expect(openKey).toHaveAccessibleName('打开源码 请按下组合键…');
     assert.equal(await value('componentClickActionOpen').isDisabled(), true);
     assert.equal(await value('componentClickActionCopy').isDisabled(), true);
     const keys = async (events) => page.evaluate((items) => {
@@ -311,8 +379,10 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
       { type: 'keyup', key: 'Meta', code: 'MetaLeft' },
     ]);
     assert.equal(await saves(), beforeInvalid);
+    await expect(openKey).toHaveAccessibleName('打开源码 请按下组合键…');
     assert.equal(await page.evaluate(() => fixture.settings.openShortcut.code), 'KeyK');
     assert.match(await value('componentShortcutHint').textContent(), /字母、数字/);
+    assert.equal(await value('componentShortcutHint').evaluate(el => getComputedStyle(el).color), 'rgb(200, 40, 40)');
     await keys([
       { type: 'keydown', key: 'Alt', code: 'AltLeft', altKey: true },
       { type: 'keydown', key: 'x', code: 'KeyX', altKey: true },
@@ -323,10 +393,31 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     assert.equal(await value('componentClickActionCopy').isEnabled(), true);
     assert.equal(await page.evaluate(() => fixture.settings.openShortcut.code), 'KeyX');
     assert.match(await value('componentOpenShortcutLabel').textContent(), /Option \+ X/);
+    await expect(openKey).toHaveAccessibleName('打开源码 ⌥ Option + X');
+    await value('componentResetShortcuts').click(); await settle();
+    await expect(openKey).toHaveAccessibleName('打开源码 ⌘ Command');
+    await expect(menuKey).toHaveAccessibleName('查看父组件 ⌘ Command');
+    for (const [mode, label] of [['Copy', '复制位置'], ['Agent', '发送任务'], ['Open', '打开源码']]) {
+      await value('componentClickAction' + mode).click();
+      await settle();
+      await expect(openKey).toHaveAccessibleName(label + ' ⌘ Command');
+      await expect(menuKey).toHaveAccessibleName('查看父组件 ⌘ Command');
+      await openKey.click();
+      await expect(openKey).toHaveAccessibleName(label + ' 请按下组合键…');
+      await page.keyboard.press('Escape');
+      await expect(openKey).toHaveAccessibleName(label + ' ⌘ Command');
+    }
+    console.log(await value('componentShortcutSection').ariaSnapshot());
+    for (const id of ['componentOpenShortcutLabel', 'componentMenuShortcutLabel']) {
+      assert.equal(await value(id).textContent(), '⌘ Command');
+    }
 
     // 第 51 个地址保留输入并提示；移除旧地址后可再次提交。
     await page.evaluate(() => { fixture.settings.origins = Array.from({ length: 50 }, (_, index) => `http://dev${index}.test:5173`); });
     await refresh(); await page.locator('#componentOriginSection > summary').click();
+    await value('componentOriginInput').fill('dev.local');
+    await value('componentOriginInput').press('Enter'); await settle();
+    assert.match(await value('componentOriginMessage').textContent(), /完整开发地址/);
     await value('componentOriginInput').fill('http://extra.test:5173');
     const beforeLimit = await saves();
     await value('componentAddOrigin').click(); await settle();
@@ -371,7 +462,7 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     assert.equal(await value('componentAutoSend').getAttribute('aria-checked'), 'false');
     assert.equal(await page.evaluate(() => fixture.host.editor.name), 'Cursor');
     await value('componentAutoSendSection').scrollIntoViewIfNeeded();
-    await page.screenshot({ path: path.join(repo, 'test-results/component-agent-settings.png'), fullPage: true });
+    await page.screenshot({ path: path.join(repo, 'test-results/c4/D/component-agent-settings.png'), fullPage: true });
     await value('componentAutoSend').click(); await settle();
     await value('componentAgentAccess').click(); await settle();
     assert.equal(await page.evaluate(() => fixture.calls.some((call) => call.type === 'COMPONENT_AGENT_ACCESS')), true);
@@ -400,6 +491,8 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
     assert.equal(await value('componentToggle').getAttribute('aria-checked'), 'false');
     assert.equal(await value('componentToggle').isDisabled(), true);
     assert.equal(await value('componentProjectRoot').textContent(), '开启时自动识别');
+    await assertStatus('unavailable', '暂不可用', true);
+    assert.equal(await page.locator('#componentSettingsList > :first-child[open]').getAttribute('id'), 'componentOriginSection');
 
     // 底部标签切进、切出定位页时，内容应直接出现在最终位置。
     await page.evaluate(() => {
@@ -407,7 +500,7 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
         async get(key) { return { [key]: 'global:component' }; },
         async set() {},
       } };
-      InternalDevToolkit.projects = { PROJECTS: [{ id: 'test', name: '测试项目', enabledFeatures: ['adminPanel'] }] };
+      InternalDevToolkit.projects = { PROJECTS: [{ id: 'test', name: '测试项目', enabledFeatures: ['adminPanel', 'quickLogin', 'otherLogin', 'appLogin'] }] };
       InternalDevToolkit.currentProject = { getCachedProjectId: () => 'test' };
     });
     await page.addScriptTag({ content: read('src/popup/workspace-ui.js') });
@@ -500,10 +593,58 @@ const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
       assert.equal(await value('componentPageState').textContent(), enabled ? '已开启' : '未开启');
     }
 
-    // 检查两处界面的按钮规则，防止其他入口留下按下或悬浮位移。
+    // 用真实顶栏和底栏检查完整页面，路径与快捷键在窄栏内换行。
+    await page.evaluate(() => {
+      fixture.settings.clickAction = 'open';
+      fixture.settings.openShortcut = fixture.settings.menuShortcut = { meta: true };
+      fixture.state = { status: 'on', origin: 'http://localhost:5173', frameworks: ['Vue 3'],
+        project: { root: '/workspace/' + 'project'.repeat(40) },
+        lastOpened: { file: 'src/' + 'component'.repeat(32) + '.vue', line: 112 } };
+      fixture.tab.url = fixture.state.origin + '/dashboard/' + 'route'.repeat(30);
+      fixture.settings.origins = [];
+      for (const section of document.querySelectorAll('.component-setting[open]')) section.open = false;
+      document.getElementById('workspaceMain').scrollTop = 0;
+      InternalDevToolkit.ui.toast.clear();
+    });
+    await refresh();
+    await assertStatus('on', '已开启', false);
+    for (const width of [380, 320]) {
+      await page.setViewportSize({ width, height: 700 });
+      await page.screenshot({ path: path.join(repo, 'test-results/c4/D/component-on-' + width + '.png'), animations: 'disabled' });
+    }
+    await page.evaluate(() => {
+      fixture.settings.openShortcut = { meta: true, alt: true, ctrl: true, shift: true, code: 'KeyX' };
+    });
+    await refresh();
+    assert.equal(await page.locator('.component-usage').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    await page.locator('#componentPageDetails > summary').click();
+    assert.match(await value('componentLastOpened').textContent(), /\.vue:112$/);
+    assert.equal(await value('componentPageDetails').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    await page.evaluate(() => {
+      fixture.tab.url = 'file:///workspace/index.html';
+      fixture.state = { status: 'off', origin: fixture.tab.url, enabled: false };
+    });
+    await refresh();
+    await assertStatus('unavailable', '暂不可用', true);
+    assert.match(await value('componentStatusHint').textContent(), /允许访问文件网址/);
+    await page.evaluate(() => {
+      fixture.tab.url = 'http://localhost:5173/dashboard';
+      fixture.state = { status: 'off', origin: 'http://localhost:5173', enabled: true };
+    });
+    await refresh();
+    await assertStatus('waiting', '等待页面加载', false);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await value('componentPageState').evaluate(el => getComputedStyle(el, '::before').animationName), 'none');
+
+    // C4 按下时允许原地缩放，悬停和按下均保持按钮位置。
     for (const file of ['popup.html', 'devtools/panel.html']) {
-      for (const [, selector, body] of read(file).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-        if (/:hover|:active/.test(selector)) assert.doesNotMatch(body, /\btransform\s*:/, `${file}: ${selector.trim()}`);
+      for (const [, selector, body] of (file === 'popup.html' ? readPopupCss() : read(file)).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!/:hover|:active\b/.test(selector)) continue;
+        for (const [, transform] of body.matchAll(/\btransform\s*:\s*([^;]+)/g)) {
+          assert.equal(file, 'popup.html');
+          assert.match(selector, /:active\b/);
+          assert.match(transform.trim(), /^scale\(0?\.\d+\)$/, `${file}: ${selector.trim()}`);
+        }
       }
     }
     assert.deepEqual(errors, []);

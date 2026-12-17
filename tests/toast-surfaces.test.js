@@ -1,8 +1,12 @@
 /* 在隔离的浏览器页面中加载源码，保留已取消的回调，复现旧提示晚于新提示关闭的情况。 */
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs');
 const { chromium } = require('@playwright/test');
 const root = path.join(__dirname, '..');
+const capture = (page, name) => page.screenshot({
+  path: path.join(root, 'test-results/c4/E', 'toast-' + name + '.png'), animations: 'disabled',
+});
 
 async function inject(page, ...files) {
   for (const file of ['src/common/toast.js', ...files]) {
@@ -24,10 +28,13 @@ async function fixture(browser, html) {
 }
 
 async function appearance(locator) {
-  return locator.evaluate(element => {
+  return locator.evaluate(async element => {
+    await Promise.all(element.getAnimations().map(animation => animation.finished));
     const style = getComputedStyle(element);
     return [style.position, style.top, style.pointerEvents, style.opacity, style.backgroundColor,
-      style.color, style.borderRadius, style.padding, style.font, element.getAttribute('role')];
+      style.color, style.borderRadius, style.padding, style.font, style.borderColor, style.boxShadow,
+      style.backdropFilter, getComputedStyle(element, '::before').backgroundColor,
+      element.getAttribute('aria-live'), element.getAttribute('aria-atomic'), element.getAttribute('role')];
   });
 }
 
@@ -47,7 +54,11 @@ async function appearance(locator) {
     const panelToast = panel.locator('#globalToast.show.err');
     const expected = await appearance(panelToast);
     assert.deepEqual(expected.slice(0, 4), ['fixed', '12px', 'none', '1']);
-    assert.equal(expected.at(-1), 'status');
+    assert.deepEqual(expected.slice(4, 8), ['rgb(27, 26, 25)', 'rgb(255, 255, 255)', '999px', '7px 14px']);
+    assert.match(expected[8], /600 12px/);
+    assert.deepEqual(expected.slice(9), ['rgba(224, 82, 56, 0.45)', 'rgba(24, 23, 22, 0.34) 0px 10px 26px -8px',
+      'none', 'rgb(224, 82, 56)', 'polite', 'true', 'status']);
+    assert.equal(await panelToast.evaluate(el => getComputedStyle(el).animationDuration), '0.2s');
     assert.deepEqual(await panel.evaluate(() => timers.map(timer => timer.duration)), [3200]);
 
     const page = await fixture(browser, '<style>.idt-toast,.toast{display:none!important}</style><button style="margin-top:120px">保存</button>');
@@ -65,8 +76,13 @@ async function appearance(locator) {
       timers[0].callback();
     });
     assert.equal(await page.evaluate(() => timers[0].cleared && timers[1].duration), 650);
+    assert.match(await webToast.evaluate(el => getComputedStyle(el, '::before').backgroundImage), /linear-gradient/);
+    assert.equal(await webToast.evaluate(el => el.scrollWidth <= el.clientWidth), true);
     const bounds = await webToast.boundingBox();
     assert.ok(bounds.x >= 11 && bounds.x + bounds.width <= 309 && bounds.height > 40);
+    await capture(page, 'host-long');
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await webToast.evaluate(el => getComputedStyle(el).animationName), 'none');
     await inject(page, 'src/content/ui.js');
     assert.equal(await webToast.count(), 0);
     await page.evaluate(() => {
@@ -75,6 +91,8 @@ async function appearance(locator) {
     });
     assert.equal(await page.evaluate(() => timers[1].cleared && timers.at(-1).duration), 1800);
     assert.equal(await webToast.textContent(), '已复制');
+    assert.equal(await webToast.evaluate(el => getComputedStyle(el, '::before').backgroundColor), 'rgb(32, 160, 107)');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.evaluate(() => timers.at(-1).callback());
     assert.equal(await page.locator('[data-idt-toast-host]').count(), 0);
     await page.evaluate(() => {
@@ -123,6 +141,7 @@ async function appearance(locator) {
     await start('copy');
     await click();
     assert.deepEqual(await appearance(result), expected);
+    await capture(page, 'inspector');
     assert.equal(await page.evaluate(() => timers.at(-1).duration), 3200);
     await page.evaluate(() => { window.old = timers.at(-1); window.copyOk = true; });
     await click();
@@ -180,6 +199,37 @@ async function appearance(locator) {
     assert.equal(await overlay.count(), 0);
     assert.equal(await webToast.count(), 0);
     assert.ok(await page.evaluate(() => timers.slice(-2).every(timer => timer.cleared)));
+    await panel.evaluate(() => InternalDevToolkit.ui.toast('目录路径/'.repeat(32)));
+    const long = panel.locator('#globalToast.multiline');
+    await long.waitFor();
+    assert.equal(await long.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    await capture(panel, 'panel-long');
+    await panel.setViewportSize({ width: 520, height: 560 });
+    await panel.evaluate(() => InternalDevToolkit.ui.toast('简短提示'));
+    await long.waitFor({ state: 'detached' });
+    await panel.evaluate(() => InternalDevToolkit.ui.toast.clear());
+    // 构建将提示源同步到开发者工具，单独加载副本，避免共用源提前注册。
+    const devtoolsHtml = fs.readFileSync(path.join(root, 'devtools/panel.html'), 'utf8');
+    const devtools = await fixture(browser, devtoolsHtml.replace(/<script[^>]*><\/script>/g, ''));
+    await devtools.evaluate(() => {
+      window.chrome = { devtools: { inspectedWindow: { tabId: 1 } }, runtime: { sendMessage() {} } };
+    });
+    for (const file of ['devtools/toast.js', 'devtools/panel.js']) {
+      await devtools.addScriptTag({ path: path.join(root, file) });
+    }
+    await devtools.evaluate(() => showPanelNotice('复制失败', 'err'));
+    const notice = devtools.locator('#panelNotice');
+    assert.deepEqual(await appearance(notice), expected);
+    await capture(devtools, 'devtools');
+    await devtools.evaluate(() => {
+      const old = timers.at(-1);
+      showPanelNotice('已复制');
+      old.callback();
+    });
+    assert.equal(await notice.textContent(), '已复制');
+    assert.equal(await devtools.evaluate(() => timers.at(-1).duration), 1800);
+    await devtools.evaluate(() => timers.at(-1).callback());
+    assert.equal(await notice.count(), 0);
     console.log('toast surfaces tests passed');
   } finally {
     await browser.close();

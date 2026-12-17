@@ -82,10 +82,10 @@
     if (!edited.has('tokenValue')) {
       setEditableText(tokenEl, lastSavedToken);
     }
-    syncEditableState(tokenEl, tokenWrap, lastSavedToken);
+    syncEditableState(tokenEl, tokenWrap, getEditableText(tokenEl).trim());
     if (lastSavedToken) {
       const updatedAt = tokenState.updatedAt ? new Date(tokenState.updatedAt).toLocaleString() : '未知';
-      $('tokenUpdated').textContent = `获取时间: ${updatedAt}`;
+      $('tokenUpdated').textContent = `更新于 ${updatedAt} · ${env.current().environment === 'production' ? '生产' : '测试'}环境`;
       $('copyTokenBtn').disabled = false;
     } else {
       $('tokenUpdated').textContent = '';
@@ -109,13 +109,13 @@
     if (!edited.has('domainValue')) {
       setEditableText(domainEl, effective);
     }
-    syncEditableState(domainEl, domainWrap, effective);
+    syncEditableState(domainEl, domainWrap, getEditableText(domainEl).trim());
     if (effective) {
       if (lastSavedDomain) {
         const updatedAt = domainState.updatedAt ? new Date(domainState.updatedAt).toLocaleString() : '未知';
         $('domainUpdated').textContent = `自定义 · 更新于 ${updatedAt}`;
       } else {
-        $('domainUpdated').textContent = defaultUrl ? `环境默认 · ${defaultUrl}` : '';
+        $('domainUpdated').textContent = defaultUrl ? '使用当前环境默认地址' : '';
       }
     } else {
       $('domainUpdated').textContent = '';
@@ -131,25 +131,36 @@
     }
     const openButton = $('openCurrentDomainBtn');
     if (openButton) openButton.disabled = !effective.trim();
+    const production = env.current().environment === 'production';
+    $('adminPanelSection').dataset.environment = production ? 'production' : 'test';
+    const login = $('apiLoginBtn');
+    login.title = `${production ? '登录生产后台' : '登录测试后台'} · ${effective}`;
+    if (!adminLoginPending) login.textContent = production ? '登录生产后台' : '登录';
   }
 
-  function setLoginStatus(text, kind) {
-    ns.ui.toast(text, kind);
+  function adminFeedback(scope, options) {
+    const notify = ns.ui.feedback('adminPanel', options);
+    const start = revision;
+    return (text, kind) => {
+      if (start === revision && env.isCurrent(scope)) notify(text, kind);
+    };
   }
 
   // 同一次失焦和返回共用写入队列。只保存确实编辑过的字段，避免用旧页面覆盖新会话。
-  function saveAdminSettings({ reload = false } = {}) {
+  function saveAdminSettings({ reload = false, notify } = {}) {
     if (activeSave?.version === adminEditVersion) {
       if (reload) activeSave.silent = true;
+      // 点击操作可能复用刚刚失焦发出的保存。失败时由等待该保存的操作提示。
+      if (notify) activeSave.notify = notify;
       return pendingSave;
     }
     if (!edited.size) return Promise.resolve(true);
     if (reload && edited.has('domainValue')) {
       throw new Error('请在原窗口核对并应用后台地址');
     }
-    const request = { version: adminEditVersion, silent: reload };
-    activeSave = request;
     const scope = env.current();
+    const request = { version: adminEditVersion, silent: reload, notify: notify || adminFeedback(scope, { passive: reload }) };
+    activeSave = request;
     const run = async () => {
       if (!env.isCurrent(scope)) return false;
       for (const id of ['domainValue', 'tokenValue']) {
@@ -157,7 +168,8 @@
         if (!edited.has(id)) continue;
         if (edited.get(id) !== sessionId) {
           if (request.silent) throw new Error('后台账号或凭证已变更，请到原窗口核对');
-          edited.delete(id);
+          // 保留冲突草稿，用户看到提示并重新编辑后再关联当前会话。
+          edited.set(id, null);
           await refreshAdminSession(scope);
           throw new Error('后台账号或凭证已变更，请重新编辑');
         }
@@ -168,7 +180,7 @@
             await ns.customDomain.saveDomain(value, scope, sessionId);
             if (!env.isCurrent(scope)) return false;
             ns.messages.sendToBackground({ type: 'REFRESH_BASE_URL', payload: { scope } }).catch(() => {});
-            if (!request.silent) setLoginStatus(value ? '域名已保存' : '已恢复当前环境默认域名', 'ok');
+            if (!request.silent) request.notify(value ? '域名已保存' : '已恢复当前环境默认域名', 'ok');
           }
         } else if (next !== lastSavedToken) {
           const previous = sessionId;
@@ -183,7 +195,7 @@
             }
             return false;
           }
-          if (!request.silent) setLoginStatus(next ? 'Token 已保存' : 'Token 已清除', 'ok');
+          if (!request.silent) request.notify(next ? 'Token 已保存' : 'Token 已清除', 'ok');
         }
         if (request.version !== adminEditVersion) return false;
         if (next === getEditableText($(id)).trim()) edited.delete(id);
@@ -193,7 +205,7 @@
       return true;
     };
     pendingSave = pendingSave.then(run).catch((error) => {
-      if (!request.silent && env.isCurrent(scope)) setLoginStatus(`保存失败，请检查后重试。${error.message}`, 'err');
+      if (!request.silent && env.isCurrent(scope)) request.notify(`保存失败，请检查后重试。${error.message}`, 'err');
       return false;
     }).finally(() => { if (activeSave === request) activeSave = null; });
     return pendingSave;
@@ -211,19 +223,19 @@
     if (!el || !wrap) return;
     el.addEventListener('input', () => {
       adminEditVersion++;
-      if (!edited.has(id)) edited.set(id, sessionId);
+      if (edited.get(id) == null) edited.set(id, sessionId);
       syncEditableState(el, wrap, getEditableText(el).trim());
     });
     el.addEventListener('blur', onBlur);
   }
 
-  async function copyToClipboard(text, successText = '内容已复制') {
+  async function copyToClipboard(text, successText, notify) {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      setLoginStatus(successText, 'ok');
+      notify(successText, 'ok');
     } catch (err) {
-      setLoginStatus(`复制失败: ${err.message}`, 'err');
+      notify(`复制失败: ${err.message}`, 'err');
     }
   }
 
@@ -237,14 +249,16 @@
     for (const id of ['injectAdminTokenBtn', 'injectAdminTokenToolBtn']) {
       const button = $(id);
       button.disabled = busy || !lastSavedToken.trim();
-      button.textContent = adminInjectionPending ? '正在注入…' : '一键注入当前网站';
+      button.textContent = adminInjectionPending ? '正在注入…' :
+        (id === 'injectAdminTokenBtn' ? '一键注入' : '一键注入当前网站');
     }
   }
 
   function setAdminLoginPending(pending) {
     adminLoginPending = pending;
     syncAdminButtons();
-    $('apiLoginBtn').textContent = pending ? '正在登录…' : '登录';
+    $('apiLoginBtn').textContent = pending ? '正在登录…' :
+      (env.current().environment === 'production' ? '登录生产后台' : '登录');
   }
 
   function renderAdminHistory(records) {
@@ -256,9 +270,9 @@
       const usedAt = new Date(record.lastUsedAt || record.updatedAt).toLocaleString();
       return `<div class="admin-history-item"><div class="admin-history-info">` +
         `<strong class="admin-history-account">${escapeHtml(record.account)}</strong>` +
-        `<div class="admin-history-domain">${escapeHtml(record.baseUrl)}</div>` +
+        `<div class="admin-history-domain" title="${escapeHtml(record.baseUrl)}">${escapeHtml(record.baseUrl)}</div>` +
         `<div class="admin-history-meta">密码已保存 · ${tokenStatus}<br>最近使用：${escapeHtml(usedAt)}</div></div>` +
-        `<button class="btn btn-primary" type="button" data-apply-admin-history="${index}" aria-label="应用 ${escapeHtml(record.account)}，${escapeHtml(record.baseUrl)}">应用</button></div>`;
+        `<button class="btn btn-ghost" type="button" data-apply-admin-history="${index}" aria-label="应用 ${escapeHtml(record.account)}，${escapeHtml(record.baseUrl)}">应用</button></div>`;
     }).join('') : '<div class="recent-empty">暂无登录历史，成功登录后会自动保存。</div>';
     syncAdminButtons();
   }
@@ -286,21 +300,19 @@
     ns.workspaceUi?.syncHeader();
   }
 
-  async function finishLoginResponse(response, scope, loginSession, viewVersion) {
+  async function finishLoginResponse(response, scope, loginSession, viewVersion, notify) {
     if (!env.isCurrent(scope)) return null;
     if (!response?.ok) throw new Error(response?.error || '登录失败');
     let result = response;
     if (result.requiresVerification) {
       await env.assertCurrent(scope, loginSession);
       // 请求发出后用户可能已进过设置或切页，旧验证弹窗不应抢占当前页面。
-      if (viewVersion !== ns.workspaceUi.viewVersion) {
-        setLoginStatus('登录需要验证码，请重新发起登录', '');
-        return null;
-      }
+      if (viewVersion !== ns.workspaceUi.viewVersion) return null;
+      notify('', '');
       result = await requestAdminVerification(result.verification, scope, loginSession);
       if (!env.isCurrent(scope)) return null;
       if (!result) {
-        setLoginStatus('已取消登录', '');
+        notify('已取消登录', '');
         return null;
       }
     }
@@ -315,15 +327,16 @@
     const scope = env.current();
     const loginSession = sessionId;
     const viewVersion = ns.workspaceUi.viewVersion;
+    const notify = ns.ui.feedback('adminPanel');
     setAdminLoginPending(true);
-    setLoginStatus('正在检查历史 Token，过期时将重新登录…', '');
+    notify('正在检查历史 Token，过期时将重新登录…', '');
     try {
       const response = await sendAdmin('APPLY_ADMIN_LOGIN_HISTORY', scope, { id: record.id }, loginSession);
-      const result = await finishLoginResponse(response, scope, loginSession, viewVersion);
+      const result = await finishLoginResponse(response, scope, loginSession, viewVersion, notify);
       if (!result) return;
-      setLoginStatus(result.reused ? '已应用账号及对应 API 域名' : '已重新登录并应用账号信息', 'ok');
+      notify(result.reused ? '已应用账号及对应 API 域名' : '已重新登录并应用账号信息', 'ok');
     } catch (error) {
-      if (env.isCurrent(scope)) setLoginStatus(`应用失败: ${error.message}`, 'err');
+      if (env.isCurrent(scope)) notify(`应用失败: ${error.message}`, 'err');
     } finally {
       if (env.isCurrent(scope)) setAdminLoginPending(false);
     }
@@ -332,18 +345,19 @@
   async function injectAdminToken() {
     if (adminLoginPending || adminInjectionPending) return;
     const scope = env.current();
+    const notify = adminFeedback(scope);
     adminInjectionPending = true;
     syncAdminButtons();
     try {
       // 先保存同页的 Token 和 API 域名，再读取最新凭证与地址。
-      if (!(await saveAdminSettings())) return;
+      if (!(await saveAdminSettings({ notify }))) return;
       const response = await sendAdmin('INJECT_ADMIN_TOKEN', scope, {
         baseUrl: ns.currentProject.getBaseUrl(),
       });
       if (!response?.ok || !response.injected) throw new Error(response?.error || 'Token 注入失败');
-      setLoginStatus('已注入当前网站并跳转到根目录', 'ok');
+      notify('已注入当前网站并跳转到根目录', 'ok');
     } catch (error) {
-      if (env.isCurrent(scope)) setLoginStatus(`注入失败: ${error.message}`, 'err');
+      if (env.isCurrent(scope)) notify(`注入失败: ${error.message}`, 'err');
     } finally {
       if (env.isCurrent(scope)) {
         adminInjectionPending = false;
@@ -376,12 +390,12 @@
       cancelBtn.textContent = value ? '关闭并等待结果' : '取消';
       confirmBtn.textContent = value ? '验证中…' : '确定';
       form.setAttribute('aria-busy', String(value));
+      if (value) cancelBtn.focus();
     }
 
     form.reset();
     showError();
     setSubmitting(false);
-    setLoginStatus('', '');
     $('apiLoginBtn').textContent = '等待验证码…';
 
     return new Promise((resolve, reject) => {
@@ -420,9 +434,10 @@
       }
 
       function onKeyDown(event) {
-        if (event.key !== 'Escape') return;
+        if (event.key !== 'Escape' || event.isComposing) return;
         // 弹窗内的 Escape 只处理本次验证，不触发工作台返回。
         event.stopPropagation();
+        onCancel(event);
       }
 
       function cleanup() {
@@ -468,33 +483,43 @@
       const showing = input.type === 'text';
       input.type = showing ? 'password' : 'text';
       $('pwdToggle').textContent = showing ? '显示' : '隐藏';
+      $('pwdToggle').setAttribute('aria-pressed', String(!showing));
     });
 
     $('clearBtn').addEventListener('click', async () => {
       const scope = env.current();
+      const notify = adminFeedback(scope);
       try {
+        if (!(await saveAdminSettings({ notify })) || !env.isCurrent(scope)) return;
         await writeCredentials(null, scope);
         if (!env.isCurrent(scope)) return;
         await refreshAdminSession(scope);
-        if (env.isCurrent(scope)) setLoginStatus('已清除', 'ok');
+        if (env.isCurrent(scope)) notify('已清除', 'ok');
       } catch (err) {
-        if (env.isCurrent(scope)) setLoginStatus(`清除失败: ${err.message}`, 'err');
+        if (env.isCurrent(scope)) notify(`清除失败: ${err.message}`, 'err');
       }
     });
 
     $('apiLoginBtn').addEventListener('click', async () => {
       if (adminLoginPending || adminInjectionPending) return;
       const scope = env.current();
+      const notify = adminFeedback(scope);
+      const viewVersion = ns.workspaceUi.viewVersion;
+      // 浮卡展开时主面板仍可操作，先完成失焦保存，避免把原账号提交到新地址。
+      if (edited.size) {
+        const previous = sessionId;
+        if (!(await saveAdminSettings({ notify })) || !env.isCurrent(scope) || previous !== sessionId) return;
+        if (adminLoginPending || adminInjectionPending) return;
+      }
       const account = $('account').value.trim();
       const password = $('password').value;
       if (!account || !password) {
-        setLoginStatus('请输入账号和密码', 'err');
+        notify('请输入账号和密码', 'err');
         return;
       }
 
-      const viewVersion = ns.workspaceUi.viewVersion;
       setAdminLoginPending(true);
-      setLoginStatus('正在登录...', '');
+      notify('正在登录...', '');
       try {
         await writeCredentials({ account, password }, scope);
         const context = await env.assertCurrent(scope);
@@ -502,17 +527,17 @@
         const response = await sendAdmin('LOGIN_API', scope, {
           account, password, baseUrl: context.baseUrl,
         }, context.sessionId);
-        const res = await finishLoginResponse(response, scope, context.sessionId, viewVersion);
+        const res = await finishLoginResponse(response, scope, context.sessionId, viewVersion, notify);
         if (!res) return;
         if (res.injection?.injected) {
-          setLoginStatus('登录成功，已注入当前网站并跳转到根目录', 'ok');
+          notify('登录成功，已注入当前网站并跳转到根目录', 'ok');
         } else if (res.injection?.error) {
-          setLoginStatus(`登录成功，Token 已保存；自动注入失败: ${res.injection.error}`, 'err');
+          notify(`登录成功，Token 已保存；自动注入失败: ${res.injection.error}`, 'err');
         } else {
-          setLoginStatus('登录成功，Token 已保存', 'ok');
+          notify('登录成功，Token 已保存', 'ok');
         }
       } catch (err) {
-        if (env.isCurrent(scope)) setLoginStatus(`登录失败: ${err.message}`, 'err');
+        if (env.isCurrent(scope)) notify(`登录失败: ${err.message}`, 'err');
       } finally {
         if (env.isCurrent(scope)) setAdminLoginPending(false);
       }
@@ -527,11 +552,13 @@
 
     $('copyTokenBtn').addEventListener('click', async () => {
       const scope = env.current();
+      const notify = adminFeedback(scope);
       try {
+        if (!(await saveAdminSettings({ notify })) || !env.isCurrent(scope)) return;
         await env.assertCurrent(scope, sessionId);
-        if (env.isCurrent(scope)) await copyToClipboard(lastSavedToken, 'Token 已复制');
+        if (env.isCurrent(scope)) await copyToClipboard(lastSavedToken, 'Token 已复制', notify);
       } catch (error) {
-        if (env.isCurrent(scope)) setLoginStatus(error.message, 'err');
+        if (env.isCurrent(scope)) notify(error.message, 'err');
       }
     });
     $('clearTokenToolBtn')?.addEventListener('click', () => {
@@ -551,26 +578,29 @@
     });
     $('copyDomainBtn').addEventListener('click', async () => {
       const url = getEditableText($('domainValue')).trim();
-      await copyToClipboard(url, '域名已复制');
+      await copyToClipboard(url, '域名已复制', adminFeedback(env.current()));
     });
     $('openCurrentDomainBtn')?.addEventListener('click', async () => {
+      const scope = env.current();
+      const notify = adminFeedback(scope);
       try {
-        await env.assertCurrent(env.current(), sessionId);
+        await env.assertCurrent(scope, sessionId);
         const url = new URL((lastSavedDomain || getDefaultBaseUrl()).trim());
         if (!['http:', 'https:'].includes(url.protocol)) {
           throw new Error('API 地址须以 http:// 或 https:// 开头');
         }
         await chrome.tabs.create({ url: url.href });
       } catch (err) {
-        setLoginStatus(`打开失败: ${err.message}`, 'err');
+        notify(`打开失败: ${err.message}`, 'err');
       }
     });
     $('applyDomainBtn').addEventListener('click', async () => {
+      const notify = adminFeedback(env.current());
       const button = $('applyDomainBtn');
       button.disabled = true;
       button.textContent = '应用中…';
       try {
-        if (await saveAdminSettings()) setLoginStatus('API 域名已应用', 'ok');
+        if (await saveAdminSettings({ notify })) notify('API 域名已应用', 'ok');
       } finally {
         button.disabled = false;
         button.textContent = '应用';
@@ -590,7 +620,9 @@
     const body = $('adminPanelBody');
     if (!section || !header || !body) return;
     header.addEventListener('click', () => {
-      section.classList.toggle('expanded');
+      const expanded = section.classList.toggle('expanded');
+      header.setAttribute('aria-expanded', String(expanded));
+      body.inert = !expanded;
     });
   }
 
@@ -614,6 +646,8 @@
 
   async function recoverLegacy() {
     const scope = env.current();
+    // 恢复本身会刷新环境版本，成功时另行核对项目和环境。
+    const notify = ns.ui.feedback('adminPanel');
     const button = $('recoverLegacyBtn');
     let resume;
     button.disabled = true;
@@ -626,6 +660,7 @@
       const { changed, pending } = await ns.currentProject.recoverLegacy({ baseUrl, account, includeUnknown, details: true });
       if (!env.isCurrent(scope)) return;
       await showLegacyRecovery();
+      if (!env.isCurrent(scope)) return;
       const labels = {
         adminToken: 'Token', adminCredentials: '账号', adminLoginHistory: '登录历史',
         quickLoginQueryState: '查询', quickLoginRecent: '最近使用', quickLoginPreferences: '卡片偏好',
@@ -633,7 +668,7 @@
       };
       const restored = new Set(changed.map(key => labels[key.split(':')[0]]).filter(Boolean));
       if (!restored.size) {
-        setLoginStatus(pending.join('。') || '没有可合并的记录，请核对原地址、账号和环境', 'err');
+        notify(pending.join('。') || '没有可合并的记录，请核对原地址、账号和环境', 'err');
         return;
       }
       $('legacyUnknown').checked = false;
@@ -650,9 +685,9 @@
       const summary = ['已恢复' + (items.startsWith('Token') ? ' ' : '') + items];
       if (restored.has('登录历史') && !restored.has('Token')) summary.push('可在登录历史中应用原账号');
       if (pending.length && !$('legacyRecovery').hidden) $('legacyRecovery').open = true;
-      setLoginStatus([...summary, ...pending].join('。'), pending.length ? 'err' : 'ok');
+      notify([...summary, ...pending].join('。'), pending.length ? 'err' : 'ok');
     } catch (error) {
-      setLoginStatus('恢复失败。' + error.message, 'err');
+      if (env.isCurrent(scope)) notify('恢复失败。' + error.message, 'err');
     } finally {
       resume?.();
       button.disabled = false;
@@ -664,11 +699,13 @@
     adminInitialized = true;
     bindCredentials();
     bindAdminPanelToggle();
+    ns.ui.bindDetails($('legacyRecovery'), '.section-content');
     $('recoverLegacyBtn').addEventListener('click', recoverLegacy);
     for (const field of ['legacyAddress', 'legacyAccount']) {
       $(field).addEventListener('input', () => { $('legacyUnknown').checked = false; });
     }
-    showLegacyRecovery().catch(error => setLoginStatus(error.message, 'err'));
+    const notify = adminFeedback(env.current(), { passive: true });
+    showLegacyRecovery().catch(error => notify(error.message, 'err'));
     ns.workspaceUi.registerBeforeLeave('admin-token', saveAdminSettings);
     ns.workspaceUi.registerBeforeLeave('admin-history', () => !adminLoginPending);
     const scope = env.current();
@@ -677,7 +714,7 @@
     } catch (error) {
       if (!env.isCurrent(scope)) return;
       publishEnvironment('failed');
-      setLoginStatus(`后台信息读取失败，请重试。${error.message}`, 'err');
+      notify(`后台信息读取失败，请重试。${error.message}`, 'err');
     }
   }
 
@@ -695,6 +732,7 @@
     $('adminVerificationDialog').close();
     $('password').type = 'password';
     $('pwdToggle').textContent = '显示';
+    $('pwdToggle').setAttribute('aria-pressed', 'false');
     adminInjectionPending = false;
     setAdminLoginPending(false);
     publishEnvironment('pending');
@@ -713,7 +751,7 @@
     } catch (error) {
       if (request !== revision) return;
       publishEnvironment('failed');
-      setLoginStatus(`环境同步失败，请重试。${error.message}`, 'err');
+      ns.ui.toast(`环境同步失败，请重试。${error.message}`, 'err');
     }
   }
 
@@ -740,7 +778,7 @@
       if (request !== revision) return;
       switching = false;
       publishEnvironment(environmentState);
-      setLoginStatus(`切换失败，请重试。${error.message}`, 'err');
+      ns.ui.toast(`切换失败，请重试。${error.message}`, 'err');
     } finally {
       resume?.();
     }
@@ -762,8 +800,9 @@
         return;
       }
       if (!adminInitialized || !changes[env.key('adminSession', scope)]) return;
+      const notify = adminFeedback(scope, { passive: true });
       refreshAdminSession(scope).catch((error) => {
-        if (env.isCurrent(scope)) setLoginStatus(`账号信息刷新失败，请重试。${error.message}`, 'err');
+        if (env.isCurrent(scope)) notify(`账号信息刷新失败，请重试。${error.message}`, 'err');
       });
     });
   }
@@ -807,6 +846,7 @@
   init().catch((err) => {
     $('startupStatus').textContent = `启动失败。可在设置中重新加载扩展。${err.message}`;
     $('startupStatus').hidden = false;
+    ns.workspaceUi?.syncHeader();
     console.error('[内部开发工具箱] 初始化失败:', err);
   });
 })();

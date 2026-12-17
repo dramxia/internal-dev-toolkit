@@ -50,9 +50,10 @@
           const result = await ns.workspaceUi.flushPersistedState();
           if (result.modules.length) {
             confirmation = result;
-            $('reloadWarningText').textContent = '保存超时或后台未响应。' + result.modules.join('、') +
-              '的更改尚未确认保存。可以返回检查，或点击“重新加载”重试。仍然重新加载可能丢失这些更改。';
+            $('reloadWarningText').textContent = '保存超过 5 秒或后台未响应。' + result.modules.join('、') +
+              '的更改尚未确认保存。可返回检查或重试。仍然重新加载可能丢失这些更改。';
             warning.hidden = false;
+            warning.scrollIntoView({ block: 'nearest' });
             return;
           }
         }
@@ -74,6 +75,7 @@
       warning.hidden = true;
       dialog.showModal();
       $('cacheScope').scrollTop = 0;
+      $('cancelClearCacheBtn').focus({ preventScroll: true });
     });
     dialog.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') event.stopPropagation();

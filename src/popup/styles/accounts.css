@@ -1,0 +1,248 @@
+/* 后台登录与旧版数据恢复 */
+#legacyRecovery { border-color: var(--warn-border); overflow: clip; }
+#legacyAddress, #otherSiteUrl, #appSiteUrl { font-family: var(--mono); }
+#legacyRecovery summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 700;
+}
+#legacyRecovery .section-content { margin-top: 9px; border-top: 1px solid var(--hair); }
+#legacyRecovery .field-input { min-height: 31px; font-size: 11.5px; border-radius: 8px; }
+#legacyRecovery summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: #d98a1a;
+  border-radius: 50%;
+}
+#legacyRecovery .badge::before { display: none; }
+#legacyRecovery summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin: -3px 3px 0 auto;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  transition: transform 200ms var(--ease-silk);
+}
+#legacyRecovery[open]:not(.closing) summary::after { transform: rotate(225deg); }
+#legacyRecovery label.workspace-note { display: flex; align-items: flex-start; gap: 7px; cursor: pointer; }
+#legacyUnknown { flex-shrink: 0; margin: 2px 0; }
+#recoverLegacyBtn { min-height: 28px; font-size: 11.5px; border-radius: 8px; }
+#adminPanelHeader[aria-expanded="false"] { margin-bottom: 0; }
+#adminPanelSection[data-environment="production"] { border-color: var(--prod-border); }
+#adminPanelSection[data-environment="production"] #domainSummaryValue { color: var(--prod-ink); }
+#injectAdminTokenBtn { min-width: 74px; }
+#clearBtn { min-width: 46px; }
+#adminPanelBody .workspace-note {
+  border-top: 1px solid var(--hair);
+  padding-top: 8px;
+  margin-bottom: 2px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.workspace-domain-summary {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  color: var(--ink-2);
+  font-size: 11px;
+}
+.workspace-domain-summary > span { flex-shrink: 0; }
+#domainSummaryValue {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 11px var(--mono); font-variant-numeric: tabular-nums;
+}
+#openCurrentDomainBtn, #copyDomainBtn { flex-shrink: 0; width: 25px; height: 25px; }
+
+/* Token 和域名节点在初始化时移入对应浮卡。 */
+:is(#otherTokenSection, #appTokenSection) .token-shell-bar { display: none; }
+.token-shell-bar { margin-bottom: 5px; font-size: 11px; font-weight: 600; color: var(--ink-2); }
+.token-box {
+  padding: 8px 10px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.token-box:not(:focus) { border-color: transparent; background: var(--subtle); }
+.token-box[contenteditable="false"] { cursor: wait; }
+.token-meta, :is(#otherUserMeta, #appUserMeta) {
+  font: 500 10.5px/1.55 var(--font);
+  color: var(--muted);
+  margin-top: 6px;
+}
+.token-meta:empty { display: none; }
+:is(#otherUserMeta, #appUserMeta) { color: var(--ink-2); font-size: 11px; }
+#domainWrap { position: relative; }
+#domainWrap .token-shell-bar { line-height: 24px; }
+#copyDomainBtn { position: absolute; right: 0; top: 0; }
+#domainValue:not(:focus) { background: var(--surface); border-color: var(--hair-2); }
+#domainDefaultHint { display: block; margin-top: 3px; }
+.utility-actions { gap: 6px; margin-top: 7px; }
+.utility-actions .btn, #otherTeacherRefreshBtn {
+  min-height: 27px;
+  border-radius: 8px;
+  padding: 3px 8px;
+  font-size: 11px;
+}
+:is(#otherCopyTokenBtn, #appCopyTokenBtn) {
+  flex: 1;
+  border-color: transparent;
+  color: var(--surface);
+  background: var(--btn-bg);
+}
+:is(#otherCopyTokenBtn, #appCopyTokenBtn):hover:not(:disabled) { background: var(--btn-hover); }
+
+/* 登录历史与高校教师 */
+#adminHistoryCount { font-family: var(--mono); }
+#adminHistoryList { margin-top: 7px; display: grid; gap: 7px; }
+.admin-history-item, :is(#appHistoryList, #otherHistoryList) .recent-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  background: var(--subtle);
+  border: 0;
+  border-radius: 10px;
+}
+.admin-history-info { flex: 1; min-width: 0; }
+.admin-history-account, :is(#appHistoryList, #otherHistoryList) .recent-item-text { font-size: 12px; }
+.admin-history-domain, .admin-history-meta, :is(#appHistoryList, #otherHistoryList) .recent-item-time {
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.admin-history-domain { font-family: var(--mono); }
+.admin-history-item .btn { flex-shrink: 0; min-height: 24px; padding: 2px 8px; font-size: 10.5px; border-radius: 8px; }
+#otherHistoryList .recent-env-badge, #otherTeacherList .list-item-role {
+  display: inline-block;
+  color: var(--ink-2);
+  background: var(--surface);
+  padding: 1px 6px;
+  border-radius: 999px;
+  margin-right: 5px;
+  font-size: 10px;
+  font-weight: 600;
+}
+#otherTeacherList .list-item-role { background: var(--subtle); margin: 0 0 0 5px; }
+:is(#appHistoryList, #otherHistoryList) .recent-item-actions button,
+#otherTeacherList .action-btn.primary {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-width: 27px;
+  min-height: 27px;
+  font-size: 10.5px;
+  background: var(--surface);
+  border: 1px solid var(--hair-2);
+  padding: 3px 6px;
+}
+:is(#appHistoryList, #otherHistoryList) .recent-item-actions button:hover:not(:disabled) { border-color: var(--ink); }
+#otherTeacherList .action-btn.primary { background: var(--btn-bg); color: white; border-color: transparent; padding-inline: 9px; }
+#otherTeacherList .action-btn.primary:hover:not(:disabled) { background: var(--btn-hover); }
+#appHistoryList .recent-action-btn.is-loading:disabled {
+  opacity: 1;
+  cursor: wait;
+}
+#appHistoryFilters select { min-width: 0; min-height: 31px; font-size: 11.5px; text-overflow: ellipsis; }
+#appHistoryPager select {
+  font-family: var(--mono);
+  background: transparent;
+  border: 0;
+  min-height: 28px;
+  cursor: pointer;
+}
+#otherTeacherLoadMore { margin-top: 8px; }
+#otherLoginSection.show-teachers .section-content > :not(#otherTeacherSection),
+#otherLoginHeader, #appLoginHeader { display: none; }
+#appLoginBody .workspace-note {
+  background: var(--subtle);
+  border-radius: var(--r-sm);
+  padding: 8px 10px;
+  margin-bottom: 0;
+}
+
+/* 学校联想保留输入框焦点，以方向键选择、回车确认。 */
+#appSchoolList, #appSchoolEmpty {
+  margin-top: 5px;
+  border: 1px solid var(--hair-2);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  box-shadow: var(--float-shadow);
+}
+#appSchoolList { padding: 4px; gap: 2px; max-height: min(192px, 32dvh); overflow-y: auto; }
+#appSchoolList .list-item {
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 7px;
+  justify-content: space-between;
+  cursor: pointer;
+}
+#appSchoolList .list-item-title { font-size: 11.5px; font-weight: 600; }
+#appSchoolList .list-item-meta { font-size: 10.5px; color: var(--muted); }
+#appSchoolList .active { background: var(--subtle); }
+#appSchoolList .list-item:is(:hover, .highlighted) { background: var(--subtle-hover); }
+
+/* 设置与确认弹窗 */
+.settings-item > p, #adminVerificationHint {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  line-height: 1.55;
+  margin: 5px 0 10px;
+}
+#reloadWarning {
+  margin-top: 10px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: 12px;
+  padding: 10px 11px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--warn-ink);
+}
+#continueReloadBtn { margin-top: 8px; }
+#continueReloadBtn, #confirmClearCacheBtn { background: var(--danger-ink); color: white; }
+#continueReloadBtn:hover:not(:disabled), #confirmClearCacheBtn:hover:not(:disabled) { background: #a91e1e; }
+.admin-verification-dialog {
+  max-width: 344px;
+  max-height: calc(100dvh - 24px);
+  padding: 16px;
+  box-shadow: 0 22px 48px -18px rgb(24 23 22 / 28%), var(--aura-glow);
+}
+.admin-verification-dialog h2 { font-size: 14.5px; }
+.admin-verification-dialog .btn { flex: 1; }
+#adminVerificationCode { font: 500 14px var(--mono); font-variant-numeric: tabular-nums; letter-spacing: .18em; }
+#adminVerificationError { margin-top: 7px; color: var(--danger-ink); font-size: 11px; font-weight: 600; }
+#cacheScope {
+  margin-top: 11px;
+  padding: 10px 11px;
+  max-height: min(240px, calc(100dvh - 142px));
+  overflow-y: auto;
+  background: var(--canvas);
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+#cacheScope dt { display: flex; align-items: center; gap: 6px; font-weight: 700; color: var(--ink); }
+#cacheScope dt::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--prod-solid); }
+#cacheScope dt:last-of-type { border-top: 1px solid var(--hair); padding-top: 8px; }
+#cacheScope dt:last-of-type::before { background: var(--ok-dot); }
+
+@media (max-width: 359px) {
+  :is(#panel-admin, #panel-other) .btn-row .btn { font-size: 11px; padding-inline: 5px; }
+  .utility-actions .btn { padding-inline: 4px; font-size: 10.5px; }
+}

@@ -3,7 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.join(__dirname, '..');
-const popupHtml = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
+const { readPopupHtml } = require('./helpers/popup-fixture');
+const popupHtml = readPopupHtml();
 const quickUi = fs.readFileSync(path.join(root, 'src/popup/quick-login-ui.js'), 'utf8');
 const quickStateStorage = fs.readFileSync(path.join(root, 'src/common/quick-login-state.js'), 'utf8');
 const buildScript = fs.readFileSync(path.join(root, 'scripts/build.js'), 'utf8');
@@ -185,14 +186,14 @@ assert.match(quickUi, /teacher:\s*\{[\s\S]*student:\s*\{/, '同一个快照应�
 assert.match(quickUi, /await rehydratePersistedSessions\(\);/, '恢复快照后应静默重建运行时会话');
 assert.match(quickStateStorage, /normalized\.includes\('token'\)/, '存储层必须递归过滤 token 字段');
 assert.match(quickStateStorage, /normalized === 'raw'/, '存储层不得保存原始接口响应');
-const selectTeacherUser = quickUi.match(/async function selectTeacherUser\(user, row\) \{([\s\S]*?)\n  \}\n\n  async function loadTeachers/);
+const selectTeacherUser = quickUi.match(/async function selectTeacherUser\(user, row, notify = relationFeedback\(\)\) \{([\s\S]*?)\n  \}\n\n  async function loadTeachers/);
 assert.ok(selectTeacherUser, '应能提取教师账号选择流程');
 assert.match(
   selectTeacherUser[1],
-  /t\.teacherAccountKeyword = String\(t\.selectedUser\.account \|\| t\.selectedUser\.phone \|\| ''\)\.trim\(\);[\s\S]*\$\('teacherAccountSearch'\)\.value = t\.teacherAccountKeyword;[\s\S]*await loadTeachers\(true\);/,
+  /t\.teacherAccountKeyword = String\(t\.selectedUser\.account \|\| t\.selectedUser\.phone \|\| ''\)\.trim\(\);[\s\S]*\$\('teacherAccountSearch'\)\.value = t\.teacherAccountKeyword;[\s\S]*await loadTeachers\(true, false, notify\);/,
   '选择账号后应优先按账号或手机号查询 AI 教师',
 );
-const loadTeachers = quickUi.match(/async function loadTeachers\(reset, preserveSelection = false\) \{([\s\S]*?)\n  \}\n\n  function renderTeachers/);
+const loadTeachers = quickUi.match(/async function loadTeachers\(reset, preserveSelection = false, notify = relationFeedback\(\)\) \{([\s\S]*?)\n  \}\n\n  function renderTeachers/);
 assert.ok(loadTeachers, '应能提取 AI 教师加载流程');
 assert.match(
   loadTeachers[1],
@@ -227,9 +228,9 @@ assert.match(
 );
 const actionTargetChange = quickUi.match(/function onActionTargetChange\(event\) \{([\s\S]*?)\n  \}\n\n  async function onUserPhoneCopy/);
 assert.ok(actionTargetChange, '应能提取记录级环境选择处理器');
-assert.match(actionTargetChange[1], /syncActionTarget\(container, select\.value/);
+assert.match(actionTargetChange[1], /syncActionTarget\(container, select\.dataset\.val/);
 assert.doesNotMatch(actionTargetChange[1], /clearTeacherSession\(\)|clearStudentSession\(\)/, '切换环境应保留查询会话');
-assert.match(quickUi, /for \(const id of \['quickLoginBody', 'recentList'\]\)[\s\S]*addEventListener\('change', onActionTargetChange\)/, '查询结果与历史页面应共用环境选择处理器');
+assert.match(quickUi, /for \(const id of \['quickLoginBody', 'recentList'\]\)[\s\S]*addEventListener\('click', onActionTargetChange\)/, '查询结果与历史页面应共用环境选择处理器');
 assert.match(
   quickUi,
   /function persistSummaryTarget\(container\) \{[\s\S]*?#teacherUserSummary[\s\S]*?t\.selectedUser = Object\.assign[\s\S]*?#studentAccountSummary[\s\S]*?s\.selectedAccount = Object\.assign/,
@@ -238,7 +239,7 @@ assert.match(
 const extraClickHandler = quickUi.match(/async function onUserCardExtraClick\(event\) \{([\s\S]*?)\n  \}\n\n  \/\/ ── 事件绑定/);
 assert.ok(extraClickHandler, '应能提取卡片扩展操作处理器');
 assert.match(extraClickHandler[1], /action === 'apply'[\s\S]*applyRecent\(actionMeta\(button\), button, row\)/);
-assert.match(quickUi, /student \? await applyRecentToStudentLookup\(meta, row\) : await applyRecentToTeacherLookup\(meta, row\)/);
+assert.match(quickUi, /student \? await applyRecentToStudentLookup\(meta, row, notify\) : await applyRecentToTeacherLookup\(meta, row, notify, updateStatus\)/);
 assert.match(extraClickHandler[1], /action === 'changeTeacherUser'[\s\S]*changeTeacherUser\(\)/);
 assert.match(extraClickHandler[1], /action === 'changeStudentAccount'[\s\S]*changeStudentAccount\(\)/);
 assert.match(quickUi, /if \(t\.studentError\) throw new Error\(t\.studentError\)/, '学生查询失败不得被应用成功提示覆盖');
@@ -338,7 +339,7 @@ assert.doesNotMatch(quickUi, /chrome\.storage\.local\.(?:set|remove)/, 'quick UI
 assert.doesNotMatch(quickUi, /ns\.token\.saveToken/, 'quick UI 不得写入 admin token');
 
 [
-  '正在检查后台 Token...', '正在搜索租户...', '正在搜索学生账号...',
+  '正在检查后台 Token…', '正在搜索租户...', '正在搜索学生账号...',
   '正在建立 AI 会话...', '正在复制 Token…', '已选择', '读取失败',
 ].forEach((text) => assert.ok(popupHtml.includes(text) || quickUi.includes(text), `应覆盖状态文案：${text}`));
 assert.match(panel, /role="status" aria-live="polite"/);
@@ -355,23 +356,22 @@ assert.doesNotMatch(
 assert.match(quickUi, /notice\.title = text;/, '窄屏截断 Token 状态时应保留完整提示');
 assert.match(panel, /role="tablist"/);
 assert.match(panel, /aria-controls="teacherModePanel"/);
-assert.match(popupHtml, /\.quick-list-button:focus-visible/);
+assert.match(popupHtml, /:focus-visible\s*\{\s*outline:/);
 assert.match(popupHtml, /@media \(prefers-reduced-motion: reduce\)/);
 assert.doesNotMatch(popupHtml, /\.quick-env-row/, '全局查询环境布局样式应一并删除');
-assert.match(popupHtml, /#userList\s*\{[\s\S]*max-height:\s*340px/);
-assert.match(popupHtml, /\.quick-user-card\.list-item\s*\{[\s\S]*display:\s*block/);
-assert.match(popupHtml, /\.quick-user-avatar\s*\{[\s\S]*width:\s*30px[\s\S]*height:\s*30px/);
+assert.match(popupHtml, /#panel-quick \.list, #recentList\s*\{\s*max-height: none; overflow: visible/);
+assert.match(popupHtml, /\.quick-user-card\.d-card\s*\{[\s\S]*display:\s*flex/);
+assert.match(popupHtml, /\.quick-user-avatar\s*\{[\s\S]*width:\s*31px[\s\S]*height:\s*31px/);
 
 const visiblePanelText = panel.replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]+>/g, ' ');
 assert.doesNotMatch(visiblePanelText, /[—–]/, '目标面板可见文本不得包含长破折号或分隔用短破折号');
 
-assert.match(popupHtml, /--sage-500:\s*#4A7C59/);
-assert.match(popupHtml, /--mint-400:\s*#6E8C7F/);
-assert.match(popupHtml, /font-family:\s*'Inter', -apple-system, BlinkMacSystemFont, sans-serif/);
-assert.match(popupHtml, /--radius-sm:\s*10px/);
-assert.match(popupHtml, /--radius-md:\s*16px/);
-assert.match(popupHtml, /--radius-lg:\s*22px/);
-assert.match(popupHtml, /--radius-xl:\s*28px/);
+assert.match(popupHtml, /--canvas:\s*#FAFAFA/i);
+assert.match(popupHtml, /--btn-bg:\s*#1B1A19/i);
+assert.match(popupHtml, /--font:\s*-apple-system, BlinkMacSystemFont/);
+assert.match(popupHtml, /--r-sm:\s*10px/);
+assert.match(popupHtml, /--r:\s*16px/);
+assert.match(popupHtml, /--ease-silk:\s*cubic-bezier\(0.22, 1, 0.36, 1\)/);
 
 async function testImmediateInvalidationBeforeDebouncedLoad() {
   const originalNamespace = globalThis.InternalDevToolkit;
@@ -434,9 +434,9 @@ async function testImmediateInvalidationBeforeDebouncedLoad() {
 
 assert.match(quickUi, /createDebouncedSearch\(\(keyword\) => \{[\s\S]*t\.tenantRequestId \+= 1/);
 assert.match(quickUi, /renderTeacherStudentArea\(message\)[\s\S]*pager\.classList\.add\('hidden'\)/);
-assert.match(quickUi, /class="action-btn quick-action-btn student-copy-btn"/);
+assert.match(quickUi, /className: 'student-copy-btn'/);
 // 列表委托事件，凭证从与当前行绑定的内存数据读取。
-assert.match(quickUi, /studentRows\.get\(row\)[\s\S]*row\.querySelector\(selector\) === button[\s\S]*copyStudent\(action\)/);
+assert.match(quickUi, /studentRows\.get\(row\)[\s\S]*row\.querySelector\(selector\) === button[\s\S]*copyStudent\(operation\)/);
 assert.match(quickUi, /async function copyStudent[\s\S]*studentCredentials\(action\)[\s\S]*buildStudentCredentialsText\(student,[\s\S]*copyToClipboard\(credentials, \(\) => verifyStudent\(action\)\)/);
 assert.equal(
   buildStudentCredentialsText({ tenantName: '测试租户', account: 'student001', password: 'Student@789' }),
@@ -476,15 +476,15 @@ assert.throws(
 assert.match(quickUi, /request\('APP_GET_CREDENTIALS', \{ source: 'relations'/, '相关学生区域应读取 APP 默认站点地址');
 assert.match(
   quickUi,
-  /student-app-login-btn[\s\S]*performStudentAppLogin\(action, button, row\)/,
+  /student-app-login-btn[\s\S]*performStudentAppLogin\(operation, button, row\)/,
   '相关学生项应提供 APP 登录图标并绑定当前学生',
 );
 assert.match(
   quickUi,
-  /button\.classList\.add\('is-loading'\)[\s\S]*button\.innerHTML = '<span class="spinner" aria-hidden="true"><\/span>'[\s\S]*request\('APP_LOGIN', \{ .*source: 'relations'/,
-  '学生 APP 登录应复用 APP_LOGIN 并展示单按钮 loading',
+  /userCard\.setActionPending\(button\)[\s\S]*request\('APP_LOGIN', \{ .*source: 'relations'/,
+  '学生 APP 登录应复用 APP_LOGIN 并展示按钮等待状态',
 );
-assert.match(popupHtml, /\.student-app-login-btn\.is-loading:disabled[\s\S]*cursor: wait;/);
+assert.match(popupHtml, /\.d-card button\[aria-busy="true"\][\s\S]*cursor: wait;/);
 assert.match(popupHtml, /id="studentAppSiteUrl"[^>]*aria-invalid="false"/, '相关学生区域应提供可校验的 APP 站点地址');
 assert.match(quickUi, /s\.resolvingTeachers = true;\s*updateRelationBusy\(\)/);
 const relationRenderer = quickUi.match(/async function renderRelationTeachers\(classId[^)]*\) \{([\s\S]*?)\n  \}\n\n  async function refreshStudentRelation/);
@@ -497,7 +497,7 @@ assert.ok(
   relationRenderer[1].indexOf('invalidateRelationTeacherResolution()') < relationRenderer[1].indexOf('if (!rawTeachers.length)'),
   '无教师班级提前返回前必须清除旧 busy 状态',
 );
-const relationLoader = quickUi.match(/async function loadStudentRelationData\(\) \{([\s\S]*?)\n  \}\n\n  function selectMatchedStudent/);
+const relationLoader = quickUi.match(/async function loadStudentRelationData\(notify = relationFeedback\(\)\) \{([\s\S]*?)\n  \}\n\n  function selectMatchedStudent/);
 assert.ok(relationLoader, '应能提取学生关系刷新流程');
 assert.match(relationLoader[1], /s\.relationLoading = true;\s*invalidateRelationTeacherResolution\(\)/, '刷新或切学期应取消旧教师反查');
 
@@ -671,9 +671,10 @@ async function testTenantUserRowRender() {
 
   const toolbar = row.querySelector('.quick-user-toolbar');
   assert.ok(toolbar, '行内应有工具栏');
-  const envSelect = row.querySelector('.quick-user-env-select');
-  assert.ok(envSelect, '身份区应有原生环境选择框');
-  assert.equal(envSelect.value, 'online');
+  const targets = row.querySelectorAll('.env-opt');
+  assert.deepEqual(targets.map(button => button.getAttribute('aria-label')), ['租户网站', '本地服务']);
+  assert.deepEqual(targets.map(button => button.getAttribute('aria-pressed')), ['true', 'false']);
+  assert.equal(row.querySelector('.env-switch').dataset.env, 'online');
   const portInput = row.querySelector('.quick-user-port');
   assert.ok(portInput, '卡片应有本地端口输入');
   assert.equal(portInput.getAttribute('aria-label'), '王丽华的本地服务端口');

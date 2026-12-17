@@ -18,9 +18,16 @@ assert.match(
   '后台应将扩展图标点击行为绑定到侧边栏',
 );
 
-const popupHtml = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
+const { readPopupHtml, readPopupCss } = require('./helpers/popup-fixture');
+const source = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
+assert.deepEqual([...source.matchAll(/<link rel="stylesheet" href="src\/popup\/styles\/(\w+)\.css">/g)].map(match => match[1]),
+  ['base', 'accounts', 'relations', 'component']);
+const popupHtml = readPopupHtml();
+const css = readPopupCss();
+assert.match(popupHtml, /<script src="popup.js"><\/script>/);
+assert.equal((popupHtml.match(/<style>/g) || []).length, 4);
 assert.match(popupHtml, /<meta name="viewport" content="width=device-width, initial-scale=1">/);
-assert.match(popupHtml, /body\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*100dvh;/s);
-assert.doesNotMatch(popupHtml, /body\s*\{[^}]*width:\s*420px;/s, '侧边栏页面不应保留固定 popup 宽度');
+assert.match(css, /body\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*100dvh;/s);
+assert.doesNotMatch(css, /body\s*\{[^}]*width:\s*420px;/s, '侧边栏页面不应保留固定 popup 宽度');
 
 console.log('side panel regression tests passed');

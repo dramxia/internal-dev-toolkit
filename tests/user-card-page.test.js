@@ -57,12 +57,12 @@ const root = path.join(__dirname, '..');
       s.selectedClassId = 'class-1';
       s.classes = [{ id: 'class-1', name: '一年级一班' }];
       s.classTeacherMap = { 'class-1': [{ id: 'relation-1', userId: 'teacher-uid', name: '张强', duties: ['班主任', '数学教师'] }] };
-      s.regularAccountsByTenant = { 'tenant-1': [{ loginId: 'teacher-2', userId: 'teacher-uid', username: '张强', account: '13900005678', phone: '13900005678' }] };
+      s.regularAccountsByTenant = { 'tenant-1': [{ tenantId: 'tenant-1', loginId: 'teacher-2', userId: 'teacher-uid', username: '张强', account: '13900005678', phone: '13900005678' }] };
       cardUi.state.adminTokenAvailable = true;
       cardUi.renderTeacherShell();
       cardUi.renderStudentShell();
     });
-    const output = path.join(root, 'test-results');
+    const output = path.join(root, 'test-results/c4/B');
     await fs.mkdir(output, { recursive: true });
     async function checkCard(selector, name) {
       const card = page.locator(selector).first();
@@ -76,42 +76,67 @@ const root = path.join(__dirname, '..');
         const children = [...element.children].map((child) => child.getBoundingClientRect());
         return { count: children.length, height: element.getBoundingClientRect().height, y: children.map((rect) => rect.y) };
       });
-      assert.equal(toolbar.count, name.endsWith('-summary') ? 4 : 3);
-      assert.equal(toolbar.height, 32, `${name} 操作栏应保持紧凑的单行高度`);
+      assert.equal(toolbar.count, 3);
+      assert.equal(toolbar.height, 35, `${name} 操作栏应保持紧凑的单行高度`);
       assert.equal(new Set(toolbar.y).size, 1);
       const phone = await card.locator('.quick-user-phone').textContent();
       assert.equal((await card.innerText()).split(phone).length - 1, 1, `${name} 相同的账号与手机号应只显示一次`);
       assert.equal(await card.locator(':scope > .quick-user-extra-actions').count(), 0, `${name} 卡片底部应保持一行操作`);
-      if (['teacher-summary', 'student', 'student-summary'].includes(name)) assert.equal(await card.locator('.list-item-meta').textContent(), '明德学校', '去重后应保留租户名称');
-      await card.locator('.quick-user-env-select').selectOption('local');
+      if (['teacher-summary', 'student', 'student-summary'].includes(name)) {
+        assert.equal(await card.locator('.d-duties .d-tag').textContent(), '明德学校', '去重后应保留租户名称');
+      }
+      const switcher = card.locator('.env-switch');
+      const anchor = (await switcher.boundingBox()).x;
+      await card.locator('.env-opt[data-val="local"]').click();
+      await card.evaluate(el => Promise.all(el.getAnimations({ subtree: true }).map(a => a.finished)));
       const controls = await card.evaluate((element) => {
-        const env = element.querySelector('.quick-user-env-field').getBoundingClientRect();
+        const env = element.querySelector('.env-switch').getBoundingClientRect();
         const port = element.querySelector('.quick-user-port-field').getBoundingClientRect();
         const phone = element.querySelector('.quick-user-phone-row').getBoundingClientRect();
-        return { envX: env.x, portX: port.x, envWidth: env.width, portWidth: port.width, gap: port.top - env.bottom, phoneRight: phone.right, portLeft: port.left, overflow: element.scrollWidth > element.clientWidth };
+        return { envX: env.x, portX: port.x, envWidth: env.width, portWidth: port.width, gap: port.top - env.top,
+          phoneBottom: phone.bottom, portTop: port.top, overflow: element.scrollWidth > element.clientWidth };
       });
-      assert.equal(controls.portX, controls.envX, `${name} 端口应与环境框左边对齐`);
-      assert.equal(controls.portWidth, controls.envWidth, `${name} 端口应与环境框等宽`);
-      assert.ok(controls.gap >= 3 && controls.gap <= 5, `${name} 环境和端口应紧凑排列`);
-      assert.ok(controls.phoneRight < controls.portLeft && !controls.overflow, `${name} 号码和端口应各占一列`);
+      const narrow = page.viewportSize().width < 360;
+      assert.equal(controls.envX, anchor, name + ' 切换后保持左侧位置');
+      assert.equal(controls.envWidth, narrow ? 78 : 82);
+      assert.equal(controls.portX, anchor + controls.envWidth + 6);
+      assert.ok(controls.portWidth > 44 && controls.portWidth <= (narrow ? 82 : 96));
+      assert.equal(controls.gap, 0);
+      assert.ok(controls.phoneBottom < controls.portTop && !controls.overflow);
       if (name.endsWith('-summary')) {
-        assert.equal(await card.locator('.quick-user-toolbar .quick-user-direct-action').isVisible(), true, '更换账号应直接显示在底部操作栏');
-        assert.equal(await card.locator('.quick-user-toolbar > button:last-child').getAttribute('class'), 'quick-user-action quick-user-more-btn', '更多应保持在最右侧');
+        assert.equal(await card.locator('.env-row .quick-user-direct-action').isVisible(), true, '更换账号应直接显示');
+        assert.equal(await card.locator('.quick-user-toolbar > button:last-child').getAttribute('aria-expanded'), 'false');
+      }
+      const width = page.viewportSize().width;
+      if (width === 320 || width === 420) {
+        await page.screenshot({ path: path.join(root, 'test-results/c4/E', `${width}-card-${name}.png`) });
       }
       await card.locator('.quick-user-more-btn').click();
       const menu = card.locator('.quick-user-more-menu');
       assert.equal(await menu.isVisible(), true);
-      const extraCount = name === 'recent' ? 2 : 0;
+      const extraCount = name === 'recent' ? 4 : 2;
       assert.equal(await menu.locator('button:visible').count(), 3 + extraCount, `${name} 应保留三项评价和场景操作`);
       assert.equal(await menu.evaluate((el) => el.getBoundingClientRect().height), 116 + (extraCount ? 9 + 34 * extraCount : 0));
       if (page.viewportSize().width === 400) await page.screenshot({ path: path.join(output, `user-card-page-${name}.png`) });
-      await card.locator('.quick-user-more-btn').press('Escape');
+      await page.keyboard.press('Escape');
+      const trigger = card.locator('.quick-user-more-btn');
+      assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
+      if (name.endsWith('-summary')) {
+        await page.keyboard.press('Enter');
+        const firstItem = menu.locator('.quick-user-menu-item:not(:disabled)').first();
+        assert.equal(await firstItem.evaluate(el => el === document.activeElement), true);
+        await page.keyboard.press('ArrowDown');
+        await page.keyboard.press('ArrowUp');
+        assert.equal(await firstItem.evaluate(el => el === document.activeElement), true);
+        await page.keyboard.press('Escape');
+        assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      }
       if (name === 'recent') assert.equal(await page.locator('#quickHistorySection').isVisible(), true, '关闭卡片菜单后应停留在历史页');
       await card.locator('.quick-user-phone-copy').click();
       assert.match(await page.evaluate(() => window.copiedPhone), /^1\d{10}$/);
       await page.evaluate(() => InternalDevToolkit.ui.toast(''));
     }
-    for (const width of [320, 400, 500]) {
+    for (const width of [320, 359, 380, 400, 420, 440, 520]) {
       await page.setViewportSize({ width, height: 850 });
       await page.evaluate(async () => {
         await InternalDevToolkit.workspaceUi.back();
@@ -135,8 +160,21 @@ const root = path.join(__dirname, '..');
       await page.locator('#workspaceHistoryBtn').click();
       await checkCard('#recentList .quick-user-card', 'recent');
     }
+    // 把滚动和打开菜单放在同一帧，确保迟到的 scroll 事件不会关掉新菜单。
+    await page.setViewportSize({ width: 320, height: 520 });
+    const recent = page.locator('#recentList .quick-user-card').first();
+    const recentMenu = recent.locator('.quick-user-more-menu');
+    await recent.evaluate(el => {
+      workspaceMain.scrollTop = 24;
+      el.querySelector('.quick-user-more-btn').click();
+    });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.evaluate(() => workspaceMain.scrollTop), 24);
+    assert.equal(await recentMenu.isVisible(), true);
+    await page.evaluate(() => { workspaceMain.scrollTop = 40; });
+    await recentMenu.waitFor({ state: 'hidden' });
     assert.deepEqual(errors, []);
-    console.log('user card complete extension page tests passed: six scenes at 320/400/500px, duplicate account removal, aligned environment/port, one toolbar, contextual menus, clipboard and workspace navigation');
+    console.log('user card complete extension page tests passed: six scenes at seven widths, duplicate account removal, aligned environment/port, one toolbar, contextual menus, clipboard and workspace navigation');
   } finally {
     await context?.close();
     await fs.rm(profile, { recursive: true, force: true });

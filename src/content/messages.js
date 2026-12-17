@@ -38,6 +38,7 @@
       case 'APP_SAVE_CREDENTIALS': return 'appLoginCredentials';
       case 'APP_SAVE_TOKEN':
       case 'APP_CLEAR_TOKEN': return 'appLoginToken';
+      case 'OTHER_SAVE_CREDENTIALS': return 'otherLoginCredentials';
       case 'OTHER_SAVE_TOKEN':
       case 'OTHER_CLEAR_TOKEN': return 'otherLoginToken';
       default: return '';
