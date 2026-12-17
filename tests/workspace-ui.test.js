@@ -66,7 +66,8 @@ assert.match(popupHtml, /\.workspace-main\s*\{[\s\S]*scrollbar-width:\s*none;/, 
 assert.match(popupHtml, /\.workspace-main::\-webkit-scrollbar\s*\{[\s\S]*display:\s*none;/, '主体滚动区应隐藏 Chromium 滚动条');
 assert.match(popupHtml, /class="workspace-main sp-scroll"[^>]*>\s*<div class="c-scroll-card-wrap" inert>/);
 assert.equal(popupHtml.match(/class="c-dock-glider"/g).length, 1);
-assert.match(css, /\.c-dock\s*\{[^}]*grid-template-columns: repeat\(5, minmax\(0, 1fr\)\)/);
+assert.match(css, /\.c-dock\s*\{[^}]*grid-template-columns: repeat\(var\(--dock-count\), minmax\(0, 1fr\)\)/);
+assert.match(workspaceSource, /dock\.style\.setProperty\('--dock-count', definitions\.length\)/);
 assert.match(css, /\.utility-open \.workspace-dock\s*\{[^}]*translate3d\(-50%, 72px, 0\)[^}]*pointer-events: none/);
 assert.match(css, /@media \(max-width: 359px\)/);
 assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);

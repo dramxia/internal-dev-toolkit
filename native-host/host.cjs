@@ -22,12 +22,15 @@ process.stdin.on('data', (chunk) => {
     buffered = buffered.subarray(length + 4);
     queue = queue.then(async () => {
       let message;
+      // JSON.parse 的异常可能包含请求原文。丢弃格式错误的整条消息。
+      try { message = JSON.parse(body.toString('utf8')); }
+      catch { respond({ ok: false, error: '本机消息格式无效' }); return; }
       try {
-        message = JSON.parse(body.toString('utf8'));
         const result = await host.handle(message);
         respond({ id: message.id, ok: true, ...result });
       } catch (error) { respond({ id: message?.id, ok: false, error: error.message, code: error.code }); }
     });
   }
 });
-process.stdin.on('end', () => { queue.finally(() => process.exit(0)); });
+// 输入关闭后等排队任务和标准输出自然排空，避免截断较大的分支列表。
+process.stdin.on('end', () => { queue.finally(() => process.stdout.end()); });

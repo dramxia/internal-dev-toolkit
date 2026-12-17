@@ -3801,6 +3801,7 @@ if (typeof module !== 'undefined' && module.exports) {
   });
 
   const ICONS = Object.freeze({
+    service: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h1m-1 11h1"/></svg>',
     component: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/><path d="m10 9-3 3 3 3m4-6 3 3-3 3"/></svg>',
     admin: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10V7a5 5 0 0 1 10 0v3"/><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M12 14v3"/></svg>',
     relations: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="17" r="3"/><path d="M9.5 8.5l5 7M17 7h-5a5 5 0 0 0-5 5v2"/></svg>',
@@ -4078,6 +4079,7 @@ if (typeof module !== 'undefined' && module.exports) {
   function renderDock() {
     const dock = $('workspaceDock');
     if (!dock || dock.querySelector('.workspace-dock-item')) return;
+    dock.style.setProperty('--dock-count', definitions.length);
     for (const item of definitions) {
       const button = document.createElement('button');
       button.className = 'workspace-dock-item c-dock-btn';
@@ -4534,6 +4536,7 @@ if (typeof module !== 'undefined' && module.exports) {
   async function init() {
     definitions = buildWorkspaceDefinitions(ns.projects.PROJECTS);
     definitions.push({ id: 'component', feature: 'componentInspector', workspaceId: 'global:component', label: '组件定位', shortLabel: '定位', panelId: 'panel-component', path: '本地开发页面', projectId: '', projectName: '开发工具', contextProjectId: '', utilities: {} });
+    definitions.push({ id: 'service', feature: 'service', workspaceId: 'global:service', label: '服务', shortLabel: '服务', panelId: 'panel-service', path: '全部服务', projectId: '', projectName: 'KubeSphere', contextProjectId: '', utilities: {} });
     const validContexts = definitions.map((item) => item.contextProjectId).filter(Boolean);
     if (!validContexts.includes(ns.currentProject.getCachedProjectId())) {
       await ensureProjectContext(validContexts[0] || ns.projects.DEFAULT_PROJECT_ID);
@@ -4543,7 +4546,8 @@ if (typeof module !== 'undefined' && module.exports) {
     try {
       storedWorkspaceId = await readStoredWorkspace();
     } catch (_) {}
-    const workspace = selectInitialWorkspace(definitions, currentProjectId, storedWorkspaceId);
+    const workspace = selectInitialWorkspace(definitions, currentProjectId,
+      globalThis.location?.hash === '#service-runs' ? 'global:service' : storedWorkspaceId);
     renderDock();
     createUtilityScreens();
     bindShell();
@@ -12861,6 +12865,7 @@ IDT_COMPONENT_SETUP
     ns.workspaceUi?.registerFeatureLifecycle('otherLogin', ns.otherLoginUi);
     ns.workspaceUi?.registerFeatureLifecycle('appLogin', ns.appLoginUi);
     ns.workspaceUi?.registerFeatureLifecycle('componentInspector', ns.componentInspectorUi);
+    ns.workspaceUi?.registerFeatureLifecycle('service', ns.servicesUi);
     await ns.workspaceUi?.init();
     ns.ui.observeActions?.();
     ns.workspaceUi?.syncHeader();

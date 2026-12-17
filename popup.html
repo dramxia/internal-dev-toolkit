@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="src/popup/styles/accounts.css">
   <link rel="stylesheet" href="src/popup/styles/relations.css">
   <link rel="stylesheet" href="src/popup/styles/component.css">
+  <link rel="stylesheet" href="src/popup/styles/services.css">
 </head>
 <body>
 
@@ -759,6 +760,9 @@
         </div>
       </section>
     </div><!-- /panel-component -->
+    <div class="panel" id="panel-service" aria-hidden="true" inert>
+      <p class="list-empty" role="status">正在打开服务…</p>
+    </div>
     </div><!-- /panels -->
     <div class="settings-page">
       <section class="utility-screen" id="utility-settings" data-utility-id="settings" aria-label="设置" hidden>
@@ -816,6 +820,7 @@
     </form>
   </dialog>
 
+  <script src="services.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

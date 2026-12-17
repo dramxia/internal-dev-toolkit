@@ -751,5 +751,10 @@
   });
   chrome.runtime.onStartup.addListener(() => { restoreEnabledTabs().catch(() => {}); });
   chrome.runtime.onInstalled.addListener(() => { restoreEnabledTabs().catch(() => {}); });
-  ns.componentInspectorBackground = { readState, handle, nativeRequest };
+  // 发布操作复用安装和更新检查，长时间的 Git 请求使用单独的本机连接。
+  async function readyNativeHost() {
+    assertHostReady(await readyHost());
+    return HOST;
+  }
+  ns.componentInspectorBackground = { readState, handle, nativeRequest, readyNativeHost };
 })();

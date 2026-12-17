@@ -838,6 +838,7 @@
     ns.workspaceUi?.registerFeatureLifecycle('otherLogin', ns.otherLoginUi);
     ns.workspaceUi?.registerFeatureLifecycle('appLogin', ns.appLoginUi);
     ns.workspaceUi?.registerFeatureLifecycle('componentInspector', ns.componentInspectorUi);
+    ns.workspaceUi?.registerFeatureLifecycle('service', ns.servicesUi);
     await ns.workspaceUi?.init();
     ns.ui.observeActions?.();
     ns.workspaceUi?.syncHeader();

@@ -1391,10 +1391,10 @@ async function checkLayout(page, width, index) {
   assert.ok(data.same && data.hidden);
   assert.equal(data.index, index);
   assert.ok(Math.abs(data.glider - data.widths[0] * index) < .2);
-  assert.equal(data.widths.length, 5);
+  assert.equal(data.widths.length, 6);
   assert.ok(Math.max(...data.widths) - Math.min(...data.widths) < .1);
-  assert.ok(data.dockWidth <= 340 && data.center === width / 2);
-  if (width >= 440) assert.equal(data.dockWidth, 340);
+  assert.equal(data.dockWidth, Math.min(width - 24, width >= 440 ? 406 : 394));
+  assert.equal(data.center, width / 2);
   assert.equal(data.title, width < 360 ? '14.5px' : '15.5px');
   assert.equal(data.padding, '82px');
   assert.equal(data.overflow, 0);
@@ -1782,7 +1782,7 @@ async function checkLoginRaces(page, worker, prefix) {
       });
     }, { prefix, count, missing });
     await page.reload();
-    await expect(page.locator('.workspace-dock-item')).toHaveCount(5);
+    await expect(page.locator('.workspace-dock-item')).toHaveCount(6);
     await open();
     await expect(field('Account')).toHaveValue('current');
     await expect(token).toHaveText('sample-token-123');
@@ -2695,7 +2695,7 @@ async function verifyExtension(name, directory) {
     page.on('pageerror', err => errors.push(err.message));
     page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
     await page.goto(new URL('popup.html', worker.url()).href);
-    await expect(page.locator('.workspace-dock-item')).toHaveCount(5);
+    await expect(page.locator('.workspace-dock-item')).toHaveCount(6);
     await expect(page.locator('#account')).toBeVisible();
     const contract = fs.readFileSync(path.join(root, 'docs/ui-redesign-c4-spec.md'), 'utf8').split('## 7.')[1];
     const ids = Array.from(contract.matchAll(/#([a-zA-Z][\w-]*)/g), match => match[1]);
@@ -2712,11 +2712,11 @@ async function verifyExtension(name, directory) {
       };
     }, ids);
     report[name] = evidence;
-    assert.deepEqual(evidence.resources.map(([file]) => file), ['base', 'accounts', 'relations', 'component']
+    assert.deepEqual(evidence.resources.map(([file]) => file), ['base', 'accounts', 'relations', 'component', 'services']
       .map(file => 'src/popup/styles/' + file + '.css'));
     assert.ok(evidence.resources.every(([, count]) => count > 0));
     assert.deepEqual(evidence.computed, ['rgb(250, 250, 250)', '74px', '999px', '15px']);
-    assert.deepEqual(evidence.scripts, ['popup.js']);
+    assert.deepEqual(evidence.scripts, ['services.js', 'popup.js']);
     assert.ok(evidence.count > 90);
     assert.deepEqual(evidence.missing, []);
     assert.deepEqual(evidence.duplicate, []);

@@ -21,11 +21,12 @@ assert.match(
 const { readPopupHtml, readPopupCss } = require('./helpers/popup-fixture');
 const source = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
 assert.deepEqual([...source.matchAll(/<link rel="stylesheet" href="src\/popup\/styles\/(\w+)\.css">/g)].map(match => match[1]),
-  ['base', 'accounts', 'relations', 'component']);
+  ['base', 'accounts', 'relations', 'component', 'services']);
 const popupHtml = readPopupHtml();
 const css = readPopupCss();
 assert.match(popupHtml, /<script src="popup.js"><\/script>/);
-assert.equal((popupHtml.match(/<style>/g) || []).length, 4);
+assert.match(popupHtml, /<script src="services\.js"><\/script>/);
+assert.equal((popupHtml.match(/<style>/g) || []).length, 5);
 assert.match(popupHtml, /<meta name="viewport" content="width=device-width, initial-scale=1">/);
 assert.match(css, /body\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*100dvh;/s);
 assert.doesNotMatch(css, /body\s*\{[^}]*width:\s*420px;/s, '侧边栏页面不应保留固定 popup 宽度');

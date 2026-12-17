@@ -286,17 +286,17 @@ a { color: var(--ink); text-underline-offset: 2px; }
 .utility-close:hover { background: var(--subtle); color: var(--ink); }
 .c-inline-card > .section-block + .section-block { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--hair); }
 
-/* 五个常驻入口 */
+/* 入口和滑块按工作区数量等分，宽屏沿用原有的单项宽度。 */
 .c-dock {
   --active-idx: 0;
   position: fixed;
   z-index: 25;
   left: 50%;
   bottom: 12px;
-  width: min(330px, calc(100% - 24px));
+  width: min(calc(64px * var(--dock-count) + 10px), calc(100% - 24px));
   padding: 4px;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--dock-count), minmax(0, 1fr));
   border: 1px solid var(--hair);
   border-radius: 999px;
   background: var(--surface);
@@ -313,7 +313,7 @@ a { color: var(--ink); text-underline-offset: 2px; }
   position: absolute;
   inset: 4px auto 4px 4px;
   border-radius: 999px;
-  width: calc((100% - 8px) / 5);
+  width: calc((100% - 8px) / var(--dock-count));
   transform: translate3d(calc(var(--active-idx) * 100%), 0, 0);
   transition: transform 240ms var(--ease-silk);
   pointer-events: none;
@@ -544,7 +544,7 @@ dialog::backdrop { background: rgba(24, 23, 22, 0.28); }
   dialog { width: calc(100% - 24px); }
 }
 @media (min-width: 440px) {
-  .c-dock { width: 340px; }
+  .c-dock { width: min(calc(66px * var(--dock-count) + 10px), calc(100% - 24px)); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

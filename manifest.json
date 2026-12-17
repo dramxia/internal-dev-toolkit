@@ -17,7 +17,9 @@
     "cookies",
     "sidePanel",
     "nativeMessaging",
-    "webNavigation"
+    "webNavigation",
+    "alarms",
+    "notifications"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -48,6 +50,15 @@
         "styles.css"
       ],
       "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://kubesphere.hwzxs.com/*"
+      ],
+      "js": [
+        "ks-session.js"
+      ],
+      "run_at": "document_idle"
     },
     {
       "matches": [

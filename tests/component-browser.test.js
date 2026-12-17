@@ -444,7 +444,7 @@ renderRoute();
     await panel.screenshot({ path: path.join(repo, 'test-results/component-inspector-panel.png'), fullPage: true });
     await panel.setViewportSize({ width: 320, height: 750 });
     assert.equal(await panel.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '窄侧栏出现横向溢出');
-    assert.equal(await panel.locator('.workspace-dock-item').count(), 5);
+    assert.equal(await panel.locator('.workspace-dock-item').count(), 6);
     await panel.screenshot({ path: path.join(repo, 'test-results/component-inspector-narrow.png'), fullPage: true });
     // 页面地址在重连前就可能正确。禁用状态下调用 click() 会直接丢掉这次操作。
     try {

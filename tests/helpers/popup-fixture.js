@@ -12,7 +12,7 @@ function readFixture() {
     styles.push(css);
     return `<style>\n${css}\n</style>`;
   });
-  if (styles.length !== 4) throw new Error('popup.html 应按顺序加载四个本地样式文件');
+  if (styles.length !== 5) throw new Error('popup.html 应按顺序加载五个本地样式文件');
   return { html, css: styles.join('\n') };
 }
 

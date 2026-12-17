@@ -8414,7 +8414,12 @@ if (typeof module !== 'undefined' && module.exports) {
   });
   chrome.runtime.onStartup.addListener(() => { restoreEnabledTabs().catch(() => {}); });
   chrome.runtime.onInstalled.addListener(() => { restoreEnabledTabs().catch(() => {}); });
-  ns.componentInspectorBackground = { readState, handle, nativeRequest };
+  // 发布操作复用安装和更新检查，长时间的 Git 请求使用单独的本机连接。
+  async function readyNativeHost() {
+    assertHostReady(await readyHost());
+    return HOST;
+  }
+  ns.componentInspectorBackground = { readState, handle, nativeRequest, readyNativeHost };
 })();
 
 
@@ -9130,4 +9135,4999 @@ if (typeof module !== 'undefined' && module.exports) {
     dispatch(msg, sender, sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   });
+})();
+
+;
+(() => {
+  // src/kubesphere/mate/defaults.ts
+  var ORIGIN = "https://kubesphere.hwzxs.com";
+  function normalizeOpenMode(value) {
+    return value === "popup" || value === "window" ? value : "dock";
+  }
+  function normalizePipelineChecks(value) {
+    const checks = (saved) => ({
+      sonar: saved?.sonar === true,
+      semgrep: saved?.semgrep === true
+    });
+    return { deploy: checks(value?.deploy), package: checks(value?.package) };
+  }
+  var KEEP_ALIVE = {
+    enabled: true,
+    // 提前进入控制台的续签窗口，避免把唯一一次检查安排在到期边界。
+    minutes: 5,
+    // 首次确认会话失效时发送一次 Chrome 通知，可在偏好设置中关闭。
+    notifyOnExpiry: true,
+    minMinutes: 1,
+    maxMinutes: 1440,
+    // 周期事件迟到超过此毫秒数时，按唤醒补查处理，避免错过后再等待一整个周期。
+    wakeDelayMs: 6e4,
+    // 登录跳转后，每次只读复核与上一次检查完成之间的等待时间（毫秒）。
+    retryDelaysMs: [3e3, 15e3, 6e4],
+    // 缓存中暂时找不到令牌时，相对首次发现时间的只读复核时点（毫秒）。
+    recoveryOffsetsMs: [3e3, 15e3, 3e4],
+    // 保活记录的滚动保留时间，单位为毫秒。
+    historyMs: 24 * 60 * 6e4
+  };
+  var education = {
+    workspace: "learnking-pre",
+    cluster: "learnking-pre",
+    projectId: "anxun-aijnprv",
+    project: "\u9884\u751F\u4EA7\u73AF\u5883-AI\u6559\u80B2\u7248"
+  };
+  var zhique = {
+    workspace: "learnking-pre",
+    cluster: "learnking-pre",
+    projectId: "zhiquelpw5x",
+    project: "\u9884\u751F\u4EA7-\u77E5\u96C0"
+  };
+  var DEFAULT_CLUSTER = education.cluster;
+  var TEST_CLUSTER = "learnking-test";
+  var PRODUCTION_CLUSTER = "prd-cluster";
+  var PRODUCTION_WORKSPACE = "learnking-pro";
+  var DEFAULT_PROJECTS = [education, zhique];
+  function keyOf(project, pipeline) {
+    return [project.cluster, project.projectId, pipeline].join(":");
+  }
+  function initial(project, alias, pipeline, repository, workload) {
+    return {
+      ...project,
+      id: keyOf(project, pipeline),
+      alias,
+      pipeline,
+      repository,
+      ...workload && { workload },
+      favorite: false,
+      lastUsed: 0
+    };
+  }
+  var DEFAULT_SERVICES = [
+    initial(education, "homework", "anxun-ai-homework-java", "ai/homework", {
+      cluster: education.cluster,
+      namespace: "anxun-ai",
+      kind: "deployments",
+      name: "anxun-ai-homework-java"
+    }),
+    initial(education, "evaluation", "ai-evaluation-java", "ai/evaluation"),
+    initial(education, "huayun-fastgpt", "anxun-ai-fastgpt-java", "ai/huayun-fastgpt"),
+    initial(education, "huayun-tool", "anxun-ai-pandoc-java", "ai/huayun-tool"),
+    initial(zhique, "zhique", "zhique-java", "zhique/zhique")
+  ];
+  var POLICY = {
+    timeout: 18e3,
+    // 后台运行核权总预算、首次只读请求上限与单次重试间隔，单位为毫秒。
+    permissionTimeout: 1e4,
+    permissionAttempt: 4e3,
+    permissionRetryDelay: 350,
+    // 按需核验已完成的打包。批次须在本机桥 45 秒超时前返回，日志仅读入内存。
+    evidenceTimeout: 35e3,
+    logMaxBytes: 4 * 1024 * 1024,
+    logMaxPages: 8,
+    // 仅在用户主动登录后等待控制台渲染钉钉入口，超时后保留原生登录页面。
+    loginEntryWait: 8e3,
+    panelPoll: 1e4,
+    // 生产视图仅在面板可见时查询正在更新的部署，单位为毫秒。
+    rolloutPoll: 15e3,
+    // 同一面板核实当前账号后，可先展示最近一次完整目录的时限（毫秒）。每次进入仍重新读取。
+    observerTtl: 6e4,
+    alarmMinutes: 1,
+    pageSize: 50,
+    concurrency: 4,
+    historyLimit: 30,
+    prepareTimeout: 45e3,
+    // 流水线已发布后继续只读核实滚动更新，最多十分钟。
+    readinessTimeout: 10 * 6e4,
+    reconcileWindow: 18e4,
+    latestTtl: 6e4,
+    // 仅可见卡片回看最近运行。限制单卡片额外的阶段请求次数和总等待时间（毫秒）。
+    branchHistoryLimit: 20,
+    branchStageLimit: 3,
+    branchLookupTimeout: 4e3,
+    previewTtl: 3e5,
+    catalogTtl: 15 * 6e4
+  };
+
+  // src/kubesphere/mate/shared.ts
+  var KsError = class extends Error {
+    constructor(message, code = 0) {
+      super(message);
+      this.code = code;
+    }
+    code;
+  };
+  function describeError(e) {
+    if (e instanceof KsError) return e.message;
+    return "\u672A\u80FD\u786E\u8BA4 KubeSphere \u54CD\u5E94\uFF0C\u8BF7\u67E5\u770B\u539F\u751F\u9875\u9762\u5E76\u5237\u65B0";
+  }
+  async function parallel(items2, fn) {
+    const result = [];
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(items2.length, POLICY.concurrency) }, async () => {
+        while (next < items2.length) {
+          const i = next++;
+          result[i] = await fn(items2[i], i);
+        }
+      })
+    );
+    return result;
+  }
+  function object(value) {
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  }
+  function string(value) {
+    return typeof value === "string" ? value : "";
+  }
+  async function hash(value) {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (x) => x.toString(16).padStart(2, "0")).join("");
+  }
+
+  // src/kubesphere/mate/consoleTabs.ts
+  async function lastNormalWindow() {
+    const target2 = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => void 0);
+    return target2?.type === "normal" ? target2 : void 0;
+  }
+  async function openConsoleTab(url, active = true) {
+    if (url !== ORIGIN && !url.startsWith(ORIGIN + "/")) {
+      throw new KsError("\u8BF7\u4F7F\u7528\u5DF2\u914D\u7F6E\u7684 KubeSphere \u63A7\u5236\u53F0\u5730\u5740", 400);
+    }
+    const target2 = await lastNormalWindow();
+    if (target2?.id === void 0) {
+      if (!active) throw new KsError("\u8BF7\u5148\u6253\u5F00\u666E\u901A Chrome \u7A97\u53E3\uFF0C\u518D\u6838\u5BF9\u6D41\u6C34\u7EBF\u8FD0\u884C\u6743\u9650", 403);
+      const created = await chrome.windows.create({ type: "normal", focused: true, url });
+      const tab2 = created?.tabs?.[0];
+      if (!tab2) throw new KsError("\u65E0\u6CD5\u83B7\u53D6\u65B0\u6253\u5F00\u7684 KubeSphere \u63A7\u5236\u53F0\u6807\u7B7E\u9875");
+      return tab2;
+    }
+    const tab = await chrome.tabs.create({ windowId: target2.id, url, active });
+    if (active && !target2.focused) {
+      await chrome.windows.update(target2.id, {
+        focused: true,
+        ...target2.state === "minimized" && { state: "normal" }
+      });
+    }
+    return tab;
+  }
+
+  // src/kubesphere/mate/catalog.ts
+  var workloadTabs = ["resource-status", "revision-control", "monitors", "env", "events"];
+  function workloadKey(w) {
+    return [w.cluster, w.namespace, w.kind, w.name].join(":");
+  }
+  function isSegment(value) {
+    return typeof value === "string" && value.length <= 253 && value.split(".").every((part) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(part));
+  }
+  function segment(value) {
+    if (!isSegment(value)) {
+      throw new Error("\u96C6\u7FA4\u3001\u9879\u76EE\u6216\u8D44\u6E90\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u68C0\u67E5\u540D\u79F0\u548C\u8DEF\u5F84");
+    }
+    return value;
+  }
+  function directoryPath({ cluster, workspace }) {
+    if (!isSegment(cluster) || !isSegment(workspace)) throw new KsError("\u96C6\u7FA4\u6216\u4F01\u4E1A\u7A7A\u95F4\u6807\u8BC6\u65E0\u6548", 400);
+    return "/kapis/clusters/" + cluster + "/tenant.kubesphere.io/v1alpha2/workspaces/" + workspace + "/devops";
+  }
+  function pipelineBase(service) {
+    return `${ORIGIN}/${segment(service.workspace)}/clusters/${segment(service.cluster)}/devops/${segment(
+      service.projectId
+    )}/pipelines/${segment(service.pipeline)}`;
+  }
+  function pipelineUrl(service, tab = "pipeline") {
+    return `${pipelineBase(service)}/${tab === "activity" ? "activity" : "pipeline"}`;
+  }
+  function runUrl(service, runName) {
+    return `${pipelineBase(service)}/run/${segment(runName)}`;
+  }
+  function resourceKind(value) {
+    if (value !== "deployments" && value !== "statefulsets" && value !== "daemonsets") {
+      throw new Error("\u5DE5\u4F5C\u8D1F\u8F7D\u7C7B\u578B\u65E0\u6548\uFF0C\u8BF7\u9009\u62E9\u90E8\u7F72\u3001\u6709\u72B6\u6001\u526F\u672C\u96C6\u6216\u5B88\u62A4\u8FDB\u7A0B\u96C6");
+    }
+    return value;
+  }
+  function workloadUrl(workload, tab = "resource-status") {
+    if (!workloadTabs.includes(tab)) {
+      throw new Error("\u5DE5\u4F5C\u8D1F\u8F7D\u9875\u9762\u7C7B\u578B\u65E0\u6548");
+    }
+    const { cluster, namespace: namespace2, kind, name } = workload;
+    return `${ORIGIN}/clusters/${segment(cluster)}/projects/${segment(namespace2)}/${resourceKind(
+      kind
+    )}/${segment(name)}/${tab}`;
+  }
+  function mergeServices(existing, incoming) {
+    const services = /* @__PURE__ */ new Map();
+    for (const row of [...existing, ...incoming]) {
+      const id = keyOf(row, row.pipeline);
+      const saved = services.get(id);
+      if (!saved) {
+        services.set(id, { ...row, id });
+        continue;
+      }
+      if (!saved.repository && row.repository) {
+        saved.repository = row.repository;
+      }
+      if (!saved.workload && !saved.workloadMode && (row.workload || row.workloadMode)) {
+        saved.workload = row.workload;
+        saved.workloadMode = row.workloadMode;
+      }
+    }
+    return [...services.values()];
+  }
+  function normalize(text2) {
+    return text2.normalize("NFKC").toLowerCase().replace(/[\s_./-]+/g, "");
+  }
+  function indexWorkloads(items2) {
+    return items2.map((item) => ({ item, name: normalize(item.name) }));
+  }
+  function matchServiceWorkloads(services, items2) {
+    const index = indexWorkloads(items2);
+    return services.map((service) => {
+      if (service.workloadMode === "none" || service.workload && !service.workloadMode) return service;
+      const matches3 = index.filter(
+        ({ item }) => item.cluster === service.cluster && item.name === service.pipeline && (!service.namespace || item.namespace === service.namespace)
+      );
+      const workload = matches3.length === 1 ? matches3[0].item : void 0;
+      return { ...service, workloadMode: "auto", workload };
+    });
+  }
+  function isLabel(value) {
+    return typeof value === "string" && /^[\p{L}\p{N} _.()（）-]{1,200}$/u.test(value) && !!value.trim();
+  }
+  function projectKey(project) {
+    return `${project.cluster}:${project.projectId}`;
+  }
+
+  // src/kubesphere/mate/writeGuard.ts
+  function isRunnable(service) {
+    return service?.cluster === DEFAULT_CLUSTER && isSegment(service.workspace) && isSegment(service.projectId) && isSegment(service.pipeline) && service.id === keyOf(service, service.pipeline) && (service.workload === void 0 || service.workload?.cluster === DEFAULT_CLUSTER);
+  }
+  function assertRunnable(service) {
+    if (!isRunnable(service)) {
+      throw new KsError("\u90E8\u7F72\u548C\u6253\u5305\u987B\u4F7F\u7528\u9884\u751F\u4EA7\u96C6\u7FA4\u7684 DevOps \u6D41\u6C34\u7EBF\uFF0C\u8BF7\u6838\u5BF9\u670D\u52A1\u6807\u8BC6\u53CA\u5173\u8054\u8D1F\u8F7D", 403);
+    }
+  }
+  function runServiceId(path) {
+    if (typeof path !== "string") return;
+    const target2 = /^\/kapis\/clusters\/([a-z0-9.-]+)\/devops\.kubesphere\.io\/v1alpha3\/namespaces\/([a-z0-9.-]+)\/pipelines\/([a-z0-9.-]+)\/pipelineruns$/.exec(
+      path
+    );
+    if (!target2 || target2[1] !== DEFAULT_CLUSTER || !isSegment(target2[2]) || !isSegment(target2[3])) return;
+    return [target2[1], target2[2], target2[3]].join(":");
+  }
+  function writableRunPath(path, pagePath) {
+    const serviceId = runServiceId(path);
+    if (!serviceId) return false;
+    if (pagePath === void 0) return true;
+    const [, project, pipeline] = serviceId.split(":");
+    const workspace = pagePath.split("/")[1];
+    if (!isSegment(workspace)) return false;
+    const prefix = `/${workspace}/clusters/${DEFAULT_CLUSTER}/devops`;
+    return pagePath === `${prefix}/${project}/pipelines/${pipeline}/pipeline`;
+  }
+
+  // src/kubesphere/mate/runPermission.ts
+  function isRolePath(path) {
+    const m = /^\/kapis\/clusters\/([^/]+)\/iam\.kubesphere\.io\/v1alpha2\/devops\/([^/]+)\/members\/([^/]+)\/roles$/.exec(
+      path
+    );
+    if (m) return m[1] === DEFAULT_CLUSTER && isSegment(m[2]) && isSegment(m[3]);
+    const workspace = /^\/kapis\/iam\.kubesphere\.io\/v1alpha2\/workspaces\/([^/]+)\/workspacemembers\/([^/]+)\/workspaceroles$/.exec(
+      path
+    );
+    return !!workspace && isSegment(workspace[1]) && isSegment(workspace[2]);
+  }
+  function consoleSubject(html) {
+    const matches3 = html.matchAll(/\bwindow\.globals\s*=\s*JSON\.parse\(\s*`([^`]+)`\s*\)/g);
+    const data = matches3.next().value?.[1];
+    if (!data || !matches3.next().done) return "";
+    try {
+      const globals = object(JSON.parse(data));
+      if (!Object.keys(object(globals.ksConfig)).length || "oauthServers" in globals) return "";
+      return string(object(globals.user).username);
+    } catch {
+      return "";
+    }
+  }
+  function matches(values, expected) {
+    return Array.isArray(values) && values.every((v) => typeof v === "string") && (values.includes("*") || values.includes(expected));
+  }
+  function grantsRun(raw, pipeline) {
+    const { apiGroups, verbs, resources: resources2, resourceNames } = object(raw);
+    return matches(apiGroups, "devops.kubesphere.io") && matches(verbs, "create") && (matches(resources2, "pipelines/pipelineruns") || matches(resources2, "*/pipelineruns")) && (resourceNames === void 0 || Array.isArray(resourceNames) && resourceNames.every((name) => typeof name === "string") && (!resourceNames.length || resourceNames.includes(pipeline)));
+  }
+  function allowsCreation(roles, service) {
+    return roles.some((role) => {
+      const rules = object(role).rules;
+      return Array.isArray(rules) && rules.some((rule) => grantsRun(rule, service.pipeline));
+    });
+  }
+  async function probeRunPermission(service, explicit, deadline, get2) {
+    assertRunnable(service);
+    const until = Math.min(deadline ?? Infinity, Date.now() + POLICY.permissionTimeout);
+    if (Date.now() >= until) return "timeout";
+    if (explicit === true) return "pipeline";
+    if (explicit === false) return "restricted";
+    const read2 = async (path) => {
+      if (Date.now() >= until) return { status: 408 };
+      const first = await get2(path, Math.min(until, Date.now() + POLICY.permissionAttempt));
+      if (first.issue === "network" || first.issue === "timeout" || [502, 503, 504].includes(first.status)) {
+        if (Date.now() + POLICY.permissionRetryDelay >= until) return first;
+        await new Promise((resolve2) => setTimeout(resolve2, POLICY.permissionRetryDelay));
+        if (Date.now() < until) return get2(path, until);
+      }
+      return first;
+    };
+    const failure2 = (reply) => {
+      if (Date.now() >= until || reply.status === 408 || reply.issue === "timeout") return "timeout";
+      if (reply.status === 401 || reply.authFailure) return "session";
+      if (reply.status === 403) return "restricted";
+      if (reply.status === 404 || reply.status === 405) return "page";
+      if (reply.status !== 200) return "unavailable";
+    };
+    const identity = await read2("/oauth/userinfo");
+    const identityError = failure2(identity);
+    if (identityError) return identityError;
+    const user = object(identity.data).sub;
+    if (!isSegment(user)) return "unconfirmed";
+    const roles = await read2(
+      `/kapis/clusters/${service.cluster}/iam.kubesphere.io/v1alpha2/devops/${service.projectId}/members/${user}/roles`
+    );
+    const roleError = failure2(roles);
+    if (roleError) return roleError;
+    if (!Array.isArray(roles.data)) return "unconfirmed";
+    if (roles.data.some((role) => object(object(role).metadata).namespace !== service.projectId))
+      return "unconfirmed";
+    if (allowsCreation(roles.data, service)) return "project";
+    const seen = /* @__PURE__ */ new Set();
+    for (let page = 1; ; page++) {
+      const directory = await read2(directoryPath(service) + "?page=" + page + "&limit=" + POLICY.pageSize);
+      const directoryError = failure2(directory);
+      if (directoryError) return directoryError === "page" ? "unconfirmed" : directoryError;
+      const { items: items2, totalItems } = object(directory.data);
+      if (!Array.isArray(items2) || !items2.length || items2.length > POLICY.pageSize) return "unconfirmed";
+      for (const item of items2) {
+        const meta = object(object(item).metadata);
+        if (!isSegment(meta.name) || seen.has(meta.name)) return "unconfirmed";
+        seen.add(meta.name);
+      }
+      const owner = items2.find((item) => object(object(item).metadata).name === service.projectId);
+      if (owner) {
+        const label = object(object(object(owner).metadata).labels)["kubesphere.io/workspace"];
+        const namespace2 = object(object(owner).status).adminNamespace;
+        if (label !== void 0 && label !== service.workspace || namespace2 !== void 0 && namespace2 !== service.projectId)
+          return "unconfirmed";
+        break;
+      }
+      if (seen.size >= Number(totalItems) || totalItems == null && items2.length < POLICY.pageSize)
+        return "unconfirmed";
+    }
+    const parent = await read2(
+      `/kapis/iam.kubesphere.io/v1alpha2/workspaces/${service.workspace}/workspacemembers/${user}/workspaceroles`
+    );
+    const parentError = failure2(parent);
+    if (parentError) return parentError === "page" ? "unconfirmed" : parentError;
+    if (!Array.isArray(parent.data)) return "unconfirmed";
+    return allowsCreation(parent.data, service) ? "workspace" : "unconfirmed";
+  }
+
+  // src/kubesphere/mate/page.ts
+  var SESSION_PORT = "kubesphere:session";
+  function pageRequest(id, message, timeout = POLICY.timeout) {
+    return new Promise((resolve2) => {
+      const port = chrome.tabs.connect(id, { frameId: 0, name: SESSION_PORT });
+      const timer = setTimeout(() => finish2(), timeout);
+      function finish2(reply) {
+        clearTimeout(timer);
+        resolve2(reply);
+        port.disconnect();
+      }
+      port.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError;
+        finish2();
+      });
+      port.onMessage.addListener(finish2);
+      port.postMessage(message);
+    });
+  }
+
+  // src/kubesphere/mate/transport.ts
+  function authFailure(status, data) {
+    const error = object(data);
+    if ((status === 400 || status === 401) && error.error === "invalid_grant") return "grant";
+    if (status !== 401) return;
+    const message = string(error.message);
+    if (/\bjwt:\s*token is expired\b/i.test(message)) return "expired";
+    if (/\btoken not found in cache\b/i.test(message)) return "revoked";
+  }
+  async function rejectedReply(response) {
+    const status = response.status;
+    if ((status === 401 || status === 400) && response.headers.get("content-type")?.includes("json")) {
+      const failure2 = authFailure(status, await response.json().catch(() => null));
+      if (failure2) return { status, authFailure: failure2 };
+    }
+    return { status };
+  }
+  function isLogPath(path) {
+    const match = /^\/kapis\/clusters\/([a-z0-9.-]+)\/devops\.kubesphere\.io\/v1alpha2\/devops\/[a-z0-9.-]+\/pipelines\/[a-z0-9.-]+\/runs\/[1-9]\d*\/log\/\?start=\d+$/.exec(
+      path
+    );
+    return match?.[1] === DEFAULT_CLUSTER;
+  }
+  async function readLogPage(response) {
+    const headers = response.headers;
+    if (response.status !== 200 || !/^text\/plain\b/i.test(headers.get("content-type") ?? "") || !response.body)
+      return { status: 502 };
+    if (headers.get("x-file-size-limit-out")?.toLowerCase() === "true" || Number(headers.get("content-length")) > POLICY.logMaxBytes)
+      return { status: 413 };
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    let text2 = "";
+    for (; ; ) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > POLICY.logMaxBytes) {
+        await reader.cancel();
+        return { status: 413 };
+      }
+      text2 += decoder.decode(chunk.value, { stream: true });
+    }
+    const more = headers.get("x-more-data")?.toLowerCase();
+    if (more && !["true", "false"].includes(more)) return { status: 502 };
+    const next = more === "true" ? Number(headers.get("x-text-size")) : null;
+    if (next !== null && (!Number.isSafeInteger(next) || next <= 0)) return { status: 413 };
+    return { status: 200, data: { text: text2 + decoder.decode(), bytes, next } };
+  }
+  async function requestJSON({ path, body, deadline }, forPermission = false) {
+    const identity = body === void 0 && path === "/oauth/userinfo";
+    const log = body === void 0 && isLogPath(path);
+    const directory = !body && /^\/kapis\/clusters\/[a-z0-9.-]+\/tenant\.kubesphere\.io\/v1alpha2\/workspaces\/[a-z0-9.-]+\/devops\?page=\d+&limit=\d+$/.test(
+      path
+    );
+    if (!identity && !log && !directory && !(forPermission && body === void 0 && isRolePath(path)) && !/^\/kapis\/clusters\/[a-z0-9.-]+\/(devops|resources)\.kubesphere\.io\/v1alpha3\//.test(path) || path.includes("..") || body && !writableRunPath(path)) {
+      return { status: 400 };
+    }
+    try {
+      const timeout = deadline === void 0 ? POLICY.timeout : Math.min(POLICY.timeout, deadline - Date.now());
+      if (timeout <= 0) return { status: 408 };
+      const response = await fetch(ORIGIN + path, {
+        method: body ? "POST" : "GET",
+        credentials: "include",
+        referrerPolicy: "origin",
+        cache: "no-store",
+        redirect: "manual",
+        headers: log ? { Accept: "text/plain" } : { Accept: "application/json", "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : void 0,
+        signal: AbortSignal.timeout(timeout)
+      });
+      if (response.type === "opaqueredirect") return { status: 401, issue: "redirect" };
+      if (!response.ok) return await rejectedReply(response);
+      if (response.headers.get("content-type")?.includes("text/html")) {
+        if (identity && forPermission && response.status === 200) {
+          const sub = consoleSubject(await response.text());
+          if (sub) return { status: 200, data: { sub } };
+        }
+        return { status: 401, issue: "html" };
+      }
+      if (log) return await readLogPage(response);
+      const text2 = await response.text();
+      if (!text2.trim() && body) return { status: response.status };
+      const data = JSON.parse(text2);
+      const error = object(data);
+      if (error.status === "Failure" || Number(error.code) >= 400) {
+        const status = Number(error.code) || 500;
+        return { status, issue: "business", authFailure: authFailure(status, error) };
+      }
+      return { status: response.status, data: identity ? { sub: string(object(data).sub) } : data };
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "TimeoutError")
+        return { status: deadline === void 0 ? 0 : 408, issue: "timeout" };
+      return { status: 0, issue: error instanceof SyntaxError ? "invalid" : "network" };
+    }
+  }
+  function unwrap(reply) {
+    if (reply.status >= 200 && reply.status < 300) return reply.data;
+    const msg = {
+      401: "\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u767B\u5F55 KubeSphere \u540E\u5237\u65B0",
+      403: "\u5F53\u524D\u8D26\u53F7\u6CA1\u6709\u6B64\u9879\u76EE\u7684\u8BBF\u95EE\u6216\u8FD0\u884C\u6743\u9650",
+      404: "\u672A\u627E\u5230\u5BF9\u5E94\u8D44\u6E90\uFF0C\u8BF7\u68C0\u67E5\u9879\u76EE\u548C\u670D\u52A1\u5173\u8054",
+      400: "KubeSphere \u672A\u63A5\u53D7\u8BF7\u6C42\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u548C\u53C2\u6570",
+      409: "\u8BE5\u8FD0\u884C\u4E0E\u5DF2\u6709\u4EFB\u52A1\u51B2\u7A81\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u8BB0\u5F55",
+      408: "\u6253\u5305\u6838\u9A8C\u8D85\u65F6\uFF0C\u8BF7\u6309\u539F\u8BF7\u6C42\u7F16\u53F7\u91CD\u65B0\u67E5\u8BE2",
+      413: "\u8FD0\u884C\u65E5\u5FD7\u8D85\u51FA\u9650\u5236\u6216\u88AB\u622A\u65AD\uFF0C\u6682\u65F6\u65E0\u6CD5\u6838\u9A8C\u6253\u5305\u7ED3\u679C",
+      422: "\u6D41\u6C34\u7EBF\u53C2\u6570\u672A\u901A\u8FC7\u5E73\u53F0\u6821\u9A8C\uFF0C\u8BF7\u6838\u5BF9\u539F\u751F\u8868\u5355",
+      429: "KubeSphere \u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0"
+    };
+    throw new KsError(
+      msg[reply.status] ?? (reply.status ? "KubeSphere \u8FD4\u56DE\u5F02\u5E38\u72B6\u6001 " + reply.status : "\u8BF7\u6C42\u8D85\u65F6\u6216\u54CD\u5E94\u683C\u5F0F\u5F02\u5E38\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u548C\u767B\u5F55\u72B6\u6001"),
+      reply.status
+    );
+  }
+  async function viaPage(spec, tabId) {
+    try {
+      let id = tabId;
+      if (id === void 0) {
+        const pages2 = (await chrome.tabs.query({ url: ORIGIN + "/*" })).filter(
+          (t) => t.status === "complete" && !t.discarded && !t.frozen
+        );
+        id = (pages2.find((t) => t.active) ?? pages2[0])?.id;
+      }
+      if (id == null) return { status: 0 };
+      const timeout = spec.deadline === void 0 ? POLICY.timeout : Math.min(POLICY.timeout, spec.deadline - Date.now());
+      const expired = { status: spec.deadline === void 0 ? 0 : 408 };
+      if (timeout <= 0) return expired;
+      return await pageRequest(id, { action: "ks-request", spec }, timeout) ?? expired;
+    } catch {
+      return { status: 0 };
+    }
+  }
+  var grants = /* @__PURE__ */ new WeakSet();
+  async function call(spec, channel) {
+    if (spec.body) {
+      if (!writableRunPath(spec.path)) throw new KsError("\u53EA\u5141\u8BB8\u5411\u9884\u751F\u4EA7\u96C6\u7FA4\u7684\u6D41\u6C34\u7EBF\u8FD0\u884C\u5165\u53E3\u63D0\u4EA4", 403);
+      if (typeof channel === "number") return unwrap(await viaPage(spec, channel));
+      if (!channel || !grants.delete(channel) || channel.serviceId !== runServiceId(spec.path))
+        throw new KsError("\u7F3A\u5C11\u5F53\u524D\u6D41\u6C34\u7EBF\u7684\u6709\u6548\u8FD0\u884C\u6388\u6743\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 403);
+      const reply = await requestJSON(spec);
+      if (reply.status === 403) throw new KsError("KubeSphere \u62D2\u7EDD\u672C\u6B21\u6D41\u6C34\u7EBF\u8FD0\u884C\u8BF7\u6C42\uFF0C\u8BF7\u6838\u5BF9\u6743\u9650", 403);
+      if (reply.status === 408) throw new KsError("\u63D0\u4EA4\u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4", 408);
+      return unwrap(reply);
+    }
+    return unwrap(await readReply(spec.path, spec.deadline));
+  }
+  async function readReply(path, deadline, deferRedirect = false) {
+    const spec = deadline === void 0 ? { path } : { path, deadline };
+    return readWithFallback(spec, deferRedirect);
+  }
+  async function observerIdentity() {
+    return unwrap(await readWithFallback({ path: "/oauth/userinfo" }, false, true));
+  }
+  async function readForRun(path, deadline) {
+    return unwrap(await requestJSON({ path, deadline }));
+  }
+  async function subjectDigest(data) {
+    const subject = string(object(data).sub);
+    return subject.trim() ? hash(subject) : "";
+  }
+  async function runIdentity(deadline, channel) {
+    const spec = { path: "/oauth/userinfo", deadline };
+    const reply = typeof channel === "number" ? await viaPage(spec, channel) : await requestJSON(spec, true);
+    if (reply.status === 404 || reply.status === 405) return "";
+    return subjectDigest(unwrap(reply));
+  }
+  async function readWithFallback(spec, deferRedirect, acceptSubject = false) {
+    const direct = await requestJSON(spec, acceptSubject);
+    if (deferRedirect && direct.issue === "redirect") return direct;
+    if ([0, 401, 403].includes(direct.status) || direct.authFailure) {
+      const page = await viaPage(spec);
+      if (page.status >= 200 && page.status < 300 || page.authFailure) return page;
+      if (!direct.authFailure && [401, 403].includes(page.status)) return page;
+    }
+    return direct;
+  }
+  function inspectRunPermission(service, explicit, deadline, subject, onChange) {
+    return probeRunPermission(service, explicit, deadline, async (path, until) => {
+      const reply = await requestJSON({ path, deadline: until }, true);
+      if (path === "/oauth/userinfo" && subject !== void 0 && reply.status === 200 && await subjectDigest(reply.data) !== subject) {
+        await onChange?.();
+        throw new KsError("\u6838\u5BF9\u8FD0\u884C\u89D2\u8272\u65F6\u8D26\u53F7\u53D1\u751F\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
+      }
+      return reply;
+    });
+  }
+  async function permission(service, fn, explicit, deadline, subject, onChange) {
+    const result = await inspectRunPermission(service, explicit, deadline, subject, onChange);
+    if (result === "page") return pagePermission(pipelineUrl(service), fn, deadline);
+    if (result === "session")
+      throw new KsError("\u6838\u5BF9\u8FD0\u884C\u6743\u9650\u65F6\u65E0\u6CD5\u786E\u8BA4\u767B\u5F55\u4F1A\u8BDD\uFF0C\u8BF7\u68C0\u67E5 KubeSphere \u767B\u5F55\u72B6\u6001", 401);
+    if (result === "restricted") throw new KsError("\u8FD0\u884C\u6743\u9650\u68C0\u67E5\u88AB\u62D2\u7EDD\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 403);
+    if (result === "timeout") throw new KsError("\u540E\u53F0\u6838\u5BF9\u8FD0\u884C\u6743\u9650\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 408);
+    if (result === "unavailable") throw new KsError("\u8FD0\u884C\u6743\u9650\u63A5\u53E3\u6682\u4E0D\u53EF\u7528\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 503);
+    if (result !== "pipeline" && result !== "project" && result !== "workspace")
+      throw new KsError("\u65E0\u6CD5\u786E\u8BA4\u5F53\u524D\u8D26\u53F7\u5BF9\u8BE5\u6D41\u6C34\u7EBF\u7684\u8FD0\u884C\u6743\u9650\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 403);
+    const channel = Object.freeze({ serviceId: service.id });
+    grants.add(channel);
+    try {
+      return await fn(channel);
+    } finally {
+      grants.delete(channel);
+    }
+  }
+  var permissionUsers = /* @__PURE__ */ new Map();
+  async function pagePermission(url, fn, deadline) {
+    const users = permissionUsers.get(url) ?? 0;
+    permissionUsers.set(url, users + 1);
+    try {
+      const until = Math.min(deadline ?? Infinity, Date.now() + POLICY.timeout);
+      return await checkPermission(url, fn, users > 0, until);
+    } finally {
+      const remaining = (permissionUsers.get(url) ?? 1) - 1;
+      if (remaining) permissionUsers.set(url, remaining);
+      else permissionUsers.delete(url);
+    }
+  }
+  async function checkPermission(url, fn, fresh, deadline) {
+    const existing = fresh ? void 0 : (await chrome.tabs.query({ url, windowType: "normal" })).find(
+      (t) => t.url === url && !t.discarded && !t.frozen
+    );
+    const tab = existing ?? await openConsoleTab(url, false);
+    if (tab.id === void 0) throw new KsError("\u65E0\u6CD5\u6253\u5F00\u6D41\u6C34\u7EBF\u9875\u9762\u6838\u5BF9\u6743\u9650", 403);
+    const id = tab.id;
+    try {
+      while (Date.now() < deadline) {
+        const info = await chrome.tabs.get(id).catch(() => void 0);
+        if (!info) break;
+        if (info.status === "complete" && info.url && info.url !== "about:blank" && !info.pendingUrl) {
+          if (!string(info.url).startsWith(ORIGIN + "/") || info.url?.includes("/login"))
+            throw new KsError("\u8BF7\u5148\u5728 KubeSphere \u767B\u5F55", 401);
+          if (info.url !== url) break;
+          const timeLeft = deadline - Date.now();
+          if (timeLeft <= 0) break;
+          const state = await pageRequest(id, { action: "ks-can-run", url }, timeLeft).catch(() => null);
+          if (state === "allowed" && Date.now() < deadline) return await fn(id);
+          if (state === "denied") throw new KsError("\u539F\u751F\u9875\u9762\u660E\u786E\u62D2\u7EDD\u8FD0\u884C\u6743\u9650\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 403);
+          if (state === "timeout") break;
+          if (state === "login") throw new KsError("\u8BF7\u5148\u5728 KubeSphere \u767B\u5F55", 401);
+          if (!state && existing) return await checkPermission(url, fn, true, deadline);
+        }
+        await new Promise((resolve2) => setTimeout(resolve2, 300));
+      }
+      if (Date.now() >= deadline) throw new KsError("\u539F\u751F\u9875\u9762\u6838\u5BF9\u8FD0\u884C\u6743\u9650\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 408);
+      throw new KsError("\u539F\u751F\u9875\u9762\u672A\u80FD\u786E\u8BA4\u8FD0\u884C\u6743\u9650\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 403);
+    } finally {
+      if (!existing) {
+        const after = await chrome.tabs.get(id).catch(() => void 0);
+        if (after && !after.active && after.url === url) await chrome.tabs.remove(id).catch(() => {
+        });
+      }
+    }
+  }
+
+  // src/kubesphere/mate/targets.ts
+  function defaultTargets(mode) {
+    return { pre: mode === "deploy", test: false };
+  }
+  function isTestOnly(target2) {
+    return target2?.pre === false && target2.test === true;
+  }
+  function targetName({ pre, test }) {
+    return [pre && "\u9884\u751F\u4EA7", test && "\u72EC\u7ACB\u6D4B\u8BD5"].filter(Boolean).join("\u548C");
+  }
+  function taskTargets(task) {
+    return task.targets ?? defaultTargets(task.mode);
+  }
+  function isReleaseBatch(batch) {
+    return batch.mode === "package" && batch.tasks.every((task) => task.branch === "release" && !targetName(taskTargets(task)));
+  }
+  function batchTitle(batch) {
+    if (isReleaseBatch(batch)) return "\u751F\u4EA7\u6253\u5305";
+    const names = new Set(batch.tasks.map((t) => targetName(taskTargets(t))));
+    const [target2] = names;
+    if (names.size > 1) return batch.mode === "package" ? "\u6279\u91CF\u6253\u5305\u4E0E\u53D1\u5E03" : "\u6279\u91CF\u6784\u5EFA\u4E0E\u90E8\u7F72";
+    if (!target2) return "\u955C\u50CF\u6784\u5EFA";
+    return batch.mode === "package" ? "\u6253\u5305\u5E76\u53D1\u5E03\u5230" + target2 : target2 + "\u90E8\u7F72";
+  }
+
+  // src/kubesphere/mate/runstate.ts
+  var phaseText = {
+    submitting: "\u6B63\u5728\u63D0\u4EA4",
+    unknown: "\u63D0\u4EA4\u5F85\u6838\u5B9E",
+    queued: "\u6392\u961F\u4E2D",
+    running: "\u8FD0\u884C\u4E2D",
+    paused: "\u7B49\u5F85\u5BA1\u6838",
+    success: "\u6210\u529F",
+    failed: "\u5931\u8D25",
+    unverified: "\u7ED3\u679C\u5F85\u6838\u9A8C",
+    skipped: "\u5DF2\u8DF3\u8FC7"
+  };
+  function isActive(phase) {
+    return ["submitting", "unknown", "queued", "running", "paused"].includes(phase);
+  }
+  function fields(raw) {
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  }
+  function text(value) {
+    return typeof value === "string" ? value : "";
+  }
+  function annotation(value) {
+    if (typeof value !== "string") {
+      return fields(value);
+    }
+    try {
+      return fields(JSON.parse(value));
+    } catch {
+      return {};
+    }
+  }
+  var failed = /^(?:FAILURE|FAILED|ABORTED|ERROR|CANCELED|CANCELLED|UNSTABLE|TIMED_OUT|TIMEOUT)$/;
+  var cancelled = /^(?:ABORTED|CANCELED|CANCELLED)$/i;
+  var paused = /^(?:PAUSED|PAUSED_PENDING_INPUT|PENDING_INPUT|WAITING_FOR_INPUT|WAITING_FOR_APPROVAL)$/;
+  var running = /^(?:RUNNING|IN_PROGRESS|INPROGRESS)$/;
+  function readPhase(status, state, result) {
+    if ([status, result, state].some((value) => failed.test(value))) {
+      return "failed";
+    }
+    if (state === "SKIPPED" || result === "NOT_BUILT" || status === "SKIPPED") {
+      return "skipped";
+    }
+    if (paused.test(state) || paused.test(status)) {
+      return "paused";
+    }
+    if (running.test(state)) {
+      return "running";
+    }
+    if (state === "FINISHED" && result === "SUCCESS" || status === "SUCCEEDED" || status === "SUCCESS") {
+      return "success";
+    }
+    if (running.test(status)) {
+      return "running";
+    }
+    if (state === "FINISHED") {
+      return "unverified";
+    }
+    return "queued";
+  }
+  function parseRun(raw) {
+    const row = fields(raw);
+    const meta = fields(row.metadata);
+    const runName = text(meta.name);
+    if (!runName || !runName.split(".").every((part) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(part))) {
+      throw new Error("\u8FD0\u884C\u8BB0\u5F55\u7F3A\u5C11\u6709\u6548\u7684\u8FD0\u884C\u8D44\u6E90\u540D\uFF0C\u8BF7\u67E5\u770B\u539F\u751F\u8FD0\u884C\u8BB0\u5F55");
+    }
+    const tags = fields(meta.annotations);
+    const info = annotation(tags["devops.kubesphere.io/jenkins-pipelinerun-status"]);
+    const id = String(tags["devops.kubesphere.io/jenkins-pipelinerun-id"] || info.id || "");
+    const status = fields(row.status);
+    const phase = readPhase(
+      text(status.phase).toUpperCase(),
+      text(info.state).toUpperCase(),
+      text(info.result).toUpperCase()
+    );
+    const created = Date.parse(text(meta.creationTimestamp)) || Date.parse(text(info.enQueueTime)) || Date.parse(text(status.startTime)) || 0;
+    const duration = info.durationInMillis;
+    const spec = fields(row.spec);
+    const values = /* @__PURE__ */ Object.create(null);
+    let invalidParameters = false;
+    if (Array.isArray(spec.parameters)) {
+      for (const rawParam of spec.parameters) {
+        const { name, value } = fields(rawParam);
+        if (typeof name === "string" && name && (typeof value === "string" || typeof value === "boolean" || typeof value === "number")) {
+          if (Object.hasOwn(values, name)) invalidParameters = true;
+          values[name] = String(value);
+        } else {
+          invalidParameters = true;
+        }
+      }
+    }
+    return {
+      runName,
+      number: /^\d+$/.test(id) ? id : "",
+      phase,
+      created,
+      ...typeof duration === "number" && Number.isFinite(duration) && duration >= 0 && { duration },
+      values,
+      jenkinsfile: text(fields(fields(spec.pipelineSpec).pipeline).jenkinsfile),
+      ...invalidParameters && { invalidParameters },
+      ...phase === "failed" && [status.phase, info.result, info.state].some((value) => cancelled.test(text(value))) && {
+        cancelled: true
+      }
+    };
+  }
+  function parseStages(raw) {
+    const nodes2 = Array.isArray(raw) ? raw : fields(raw).items;
+    if (!Array.isArray(nodes2)) {
+      throw new Error("\u672A\u53D6\u5F97\u6709\u6548\u7684\u6D41\u6C34\u7EBF\u9636\u6BB5\u5217\u8868\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u8BE6\u60C5");
+    }
+    return nodes2.map((node) => {
+      const item = fields(node);
+      const name = text(item.displayName) || text(item.name);
+      if (!name || name.length > 160 || /[\r\n$@]|:\/\//.test(name)) {
+        throw new Error("\u6D41\u6C34\u7EBF\u9636\u6BB5\u7F3A\u5C11\u540D\u79F0\uFF0C\u65E0\u6CD5\u6838\u5BF9\u53D1\u5E03\u7ED3\u679C");
+      }
+      return { name, state: text(item.state).toUpperCase(), result: text(item.result).toUpperCase() };
+    });
+  }
+  function summary(run2) {
+    const { runName, number, phase, created, duration, stage } = run2;
+    return { runName, number, phase, created, duration, stage };
+  }
+  function skipped(stage) {
+    return stage.state === "SKIPPED" && ["", "NOT_BUILT", "SKIPPED"].includes(stage.result) || stage.result === "NOT_BUILT" && ["", "FINISHED"].includes(stage.state);
+  }
+  function completed(stage) {
+    return stage.state === "FINISHED" && stage.result === "SUCCESS";
+  }
+  function cancelledStages(stages) {
+    const failures = stages.flatMap(({ state, result }) => [state, result]).filter((value) => failed.test(value));
+    return failures.length > 0 && failures.every((value) => cancelled.test(value));
+  }
+  var release = /发布|部署|上线|deploy|rollout|release|install/i;
+  function deploymentResult(task, stages) {
+    const unique = (name, test) => {
+      const found = stages.filter((stage) => stage.name === name);
+      return found.length === 1 && test(found[0]);
+    };
+    if (!task.deployStages.length) return;
+    if (task.deployStages.every((name) => unique(name, completed))) return true;
+    if ([...task.deployStages, ...task.skippedStages ?? []].every((name) => unique(name, skipped)) && stages.every(
+      (stage) => !release.test(stage.name) || task.dependencyStages?.includes(stage.name) || skipped(stage)
+    )) return false;
+  }
+  function judge(task, run2, stages) {
+    if (task.run && task.run.runName !== run2.runName) {
+      throw new Error("\u8FD4\u56DE\u7684\u8FD0\u884C\u8BB0\u5F55\u4E0E\u8DDF\u8E2A\u76EE\u6807\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u672C\u6B21\u8FD0\u884C\u8BE6\u60C5");
+    }
+    const next = { ...task, run: summary(run2), phase: run2.phase, stage: void 0, note: void 0 };
+    const failing = stages.find((s) => failed.test(s.result) || failed.test(s.state));
+    if (run2.phase === "failed") {
+      return { ...next, stage: failing?.name, note: failing ? "\u9636\u6BB5\u6267\u884C\u5931\u8D25" : "\u6D41\u6C34\u7EBF\u5931\u8D25\u6216\u5DF2\u4E2D\u6B62" };
+    }
+    if (isActive(run2.phase)) {
+      const waiting = stages.find((s) => paused.test(s.state));
+      next.stage = waiting?.name || stages.find((s) => running.test(s.state))?.name;
+      if (waiting) {
+        next.phase = "paused";
+      }
+      return next;
+    }
+    if (run2.phase !== "success") {
+      return next;
+    }
+    const target2 = targetName(taskTargets(task));
+    const extra = stages.find(
+      (s) => release.test(s.name) && !task.dependencyStages?.includes(s.name) && (!target2 || !task.deployStages.includes(s.name)) && !skipped(s)
+    );
+    if (extra) {
+      const ran = completed(extra) || failed.test(extra.result) || running.test(extra.state);
+      return {
+        ...next,
+        phase: ran ? "failed" : "unverified",
+        stage: extra.name,
+        note: ran ? "\u51FA\u73B0\u975E\u9884\u671F\u7684\u53D1\u5E03\u64CD\u4F5C\uFF0C\u8BF7\u7ACB\u5373\u6838\u67E5\u8FD0\u884C\u8BE6\u60C5" : "\u65E0\u6CD5\u786E\u8BA4\u975E\u76EE\u6807\u53D1\u5E03\u9636\u6BB5\u5DF2\u8DF3\u8FC7"
+      };
+    }
+    if (failing) {
+      return { ...next, phase: "failed", stage: failing.name, note: "\u9636\u6BB5\u6267\u884C\u5931\u8D25" };
+    }
+    for (const name of task.skippedStages ?? []) {
+      const matching = stages.filter((stage) => stage.name === name);
+      if (matching.length !== 1 || !skipped(matching[0])) {
+        return { ...next, phase: "unverified", stage: name, note: "\u65E0\u6CD5\u786E\u8BA4\u975E\u76EE\u6807\u53D1\u5E03\u9636\u6BB5\u5DF2\u8DF3\u8FC7" };
+      }
+    }
+    const requireBuild = task.mode === "package" || !target2;
+    if (requireBuild && !task.buildStages.length)
+      return { ...next, phase: "unverified", note: "\u672A\u786E\u8BA4\u5BF9\u5E94\u7684\u955C\u50CF\u6784\u5EFA\u9636\u6BB5" };
+    if (target2 && !task.deployStages.length)
+      return { ...next, phase: "unverified", note: "\u672A\u786E\u8BA4\u5BF9\u5E94\u7684" + target2 + "\u53D1\u5E03\u9636\u6BB5" };
+    const expected = [...task.buildStages, ...task.scanStages ?? [], ...target2 ? task.deployStages : []];
+    for (const name of expected) {
+      const action = task.deployStages.includes(name) ? target2 + "\u53D1\u5E03" : task.scanStages?.includes(name) ? "\u4EE3\u7801\u68C0\u67E5" : "\u955C\u50CF\u6784\u5EFA";
+      const matching = stages.filter((s) => s.name === name);
+      const stage = matching[0];
+      if (matching.length !== 1 || !stage) {
+        return { ...next, phase: "unverified", stage: name, note: "\u672A\u80FD\u552F\u4E00\u5B9A\u4F4D" + action + "\u9636\u6BB5" };
+      }
+      if (skipped(stage)) {
+        return { ...next, phase: "skipped", stage: name, note: action + "\u9636\u6BB5\u5DF2\u8DF3\u8FC7" };
+      }
+      if (!completed(stage)) {
+        return { ...next, phase: "unverified", stage: name, note: "\u65E0\u6CD5\u786E\u8BA4" + action + "\u9636\u6BB5\u5DF2\u6210\u529F" };
+      }
+    }
+    return { ...next, note: target2 ? target2 + "\u53D1\u5E03\u6210\u529F" : "\u955C\u50CF\u6784\u5EFA\u6210\u529F" };
+  }
+
+  // src/kubesphere/mate/rollout.ts
+  function deploymentReady(status, desired) {
+    const conditions = Array.isArray(status.conditions) ? status.conditions.map(object) : [];
+    return Number.isSafeInteger(desired) && desired > 0 && status.replicas === desired && status.updatedReplicas === desired && status.readyReplicas === desired && status.availableReplicas === desired && (status.terminatingReplicas ?? 0) === 0 && (status.unavailableReplicas ?? 0) === 0 && !conditions.some(
+      (c) => c.type === "ReplicaFailure" && c.status === "True" || (c.type === "Available" || c.type === "Progressing") && c.status === "False"
+    );
+  }
+
+  // src/kubesphere/mate/api.ts
+  var api = (cluster, group = "devops") => "/kapis/clusters/" + cluster + "/" + group + ".kubesphere.io/v1alpha3/";
+  var pipelines = (p) => api(p.cluster) + "devops/" + p.projectId + "/pipelines";
+  var namespace = (s) => api(s.cluster) + "namespaces/" + s.projectId;
+  var runs = (s) => namespace(s) + "/pipelines/" + s.pipeline + "/pipelineruns";
+  var get = (path) => call({ path });
+  var badData = () => new KsError("\u63A7\u5236\u53F0\u8FD4\u56DE\u7684\u8D44\u6E90\u683C\u5F0F\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u5728\u539F\u9875\u9762\u6838\u5BF9", 502);
+  var maxPages = 500;
+  async function readPage(base2, page, size) {
+    const { items: items2, totalItems } = object(
+      await get(base2 + (base2.includes("?") ? "&" : "?") + "page=" + page + "&limit=" + size)
+    );
+    if (!Array.isArray(items2)) throw badData();
+    return { items: items2, totalItems };
+  }
+  async function pages(base2, map, limit = Infinity) {
+    const result = [];
+    const size = Math.min(POLICY.pageSize, limit);
+    let last = "";
+    for (let page = 1; page <= maxPages; page++) {
+      const reply = await readPage(base2, page, size);
+      const items2 = reply.items;
+      if (!items2.length) {
+        if (Number(reply.totalItems) > result.length) throw badData();
+        return result;
+      }
+      const first = object(object(items2[0]).metadata);
+      const k = string(first.namespace) + "/" + string(first.name);
+      if (k === last) throw new KsError("\u5217\u8868\u5206\u9875\u6CA1\u6709\u66F4\u65B0\uFF0C\u8BF7\u5728\u63A7\u5236\u53F0\u6838\u5BF9\u6570\u636E", 502);
+      last = k;
+      result.push(...items2.map(map));
+      if (result.length >= limit || result.length >= Number(reply.totalItems) || reply.totalItems == null && items2.length < size)
+        return result.slice(0, limit);
+    }
+    throw badData();
+  }
+  async function pingProject(project) {
+    if (!isSegment(project.cluster) || !isSegment(project.projectId)) throw badData();
+    const { status, issue, authFailure: authFailure2, data } = await readReply(pipelines(project) + "?page=1&limit=1");
+    return { status, issue, authFailure: authFailure2, valid: Array.isArray(object(data).items) };
+  }
+  async function discoverProjects(scope) {
+    const { cluster, workspace } = scope;
+    const rows = await pages(directoryPath(scope), (item) => {
+      const meta = object(object(item).metadata);
+      const owner = object(meta.labels)["kubesphere.io/workspace"];
+      if (owner !== void 0 && owner !== workspace) return null;
+      const projectId = meta.name;
+      if (!isSegment(projectId)) return null;
+      const prefix = string(meta.generateName).replace(/-$/, "");
+      const namespace2 = isSegment(prefix) ? prefix : projectId;
+      const alias = object(meta.annotations)["kubesphere.io/alias-name"];
+      const project = isLabel(alias) ? alias.trim() : namespace2;
+      return { cluster, workspace, projectId, namespace: namespace2, project };
+    });
+    const projects = rows.filter((row) => row !== null);
+    return { projects, skipped: rows.length - projects.length };
+  }
+  function repositoryHost(remote) {
+    try {
+      const host = /^(?:https?|ssh|git):\/\//i.test(remote) ? new URL(remote).hostname : /^[^@/:\s]+@([\w.-]+):/.exec(remote)?.[1];
+      const normalized = host?.toLowerCase();
+      return isSegment(normalized) ? normalized : null;
+    } catch {
+      return null;
+    }
+  }
+  function repoPath(url) {
+    const relative = url.trim().replace(/^[a-z]+:\/\/[^/]+\//i, "").replace(/^[^/]+@[^:]+:/, "").replace(/\.git$/i, "");
+    return relative.split("/").every((p) => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(p)) ? relative : "";
+  }
+  function annotation2(raw, key) {
+    try {
+      return object(JSON.parse(string(object(object(object(raw).metadata).annotations)[key])));
+    } catch {
+      return {};
+    }
+  }
+  function definition(raw) {
+    const record = object(raw), meta = object(record.metadata), spec = object(record.spec), pipe = object(spec.pipeline);
+    const stored = annotation2(raw, "pipeline.devops.kubesphere.io/jenkins-metadata").parameters;
+    const list = Array.isArray(pipe.parameters) ? pipe.parameters : [];
+    const params = list.map((v) => {
+      const p = object(v);
+      const name = string(p.name), def = p.default_value;
+      const kind = string(p.type);
+      const fallback = Array.isArray(stored) ? object(stored.find((x) => object(x).name === name)) : {};
+      if (kind === "choice") {
+        const choices = Array.isArray(p.choices) ? p.choices.map(string) : typeof def === "string" ? def.split(/\r?\n/).filter((s) => s !== "") : Array.isArray(fallback.choices) ? fallback.choices.map(string) : [];
+        return { name, kind, choices, value: choices[0] ?? "" };
+      }
+      if (kind === "boolean" && (typeof def === "boolean" || /^(false|true)$/i.test(string(def)))) {
+        return { name, kind, value: String(def).toLowerCase() === "true" };
+      }
+      if ((kind === "string" || kind === "text") && typeof def === "string") return { name, kind, value: def };
+      return { name, kind: kind === "password" ? "password" : "unknown", value: "" };
+    });
+    const git = params.find((p) => p.name === "GITURL");
+    const permissions = [record.canRun, object(record.permissions).run];
+    return {
+      name: string(meta.name),
+      projectId: string(meta.namespace),
+      cluster: string(meta.clusterName),
+      params,
+      file: string(pipe.jenkinsfile),
+      repository: repoPath(string(git?.value)),
+      type: string(spec.type),
+      // 只有明确的布尔授权可用于后台运行。字段缺失时还需查询项目权限，拒绝优先。
+      allowed: permissions.includes(false) ? false : permissions.includes(true) ? true : void 0,
+      invalidPermission: permissions.some((value) => value !== void 0 && typeof value !== "boolean"),
+      uid: string(meta.uid)
+    };
+  }
+  function discover(p) {
+    return pages(pipelines(p), (item) => {
+      const d = definition(item);
+      if (d.projectId !== p.projectId || !d.name || d.cluster && d.cluster !== p.cluster) throw badData();
+      const service = {
+        ...p,
+        id: keyOf(p, d.name),
+        alias: d.repository.split("/").pop() || d.name,
+        repository: d.repository,
+        pipeline: d.name,
+        lastUsed: 0,
+        favorite: false
+      };
+      pipelineUrl(service);
+      return service;
+    });
+  }
+  async function resourcePages(cluster, kind, map, onProgress) {
+    const base2 = api(cluster, "resources") + kind + "?sortBy=createTime";
+    if (kind !== "deployments" || cluster !== TEST_CLUSTER && cluster !== PRODUCTION_CLUSTER)
+      return pages(base2, map);
+    const seen = /* @__PURE__ */ new Set();
+    const incomplete = () => new KsError("\u5DE5\u4F5C\u8D1F\u8F7D\u5206\u9875\u53D1\u751F\u53D8\u5316\u6216\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u65B0\u6838\u5BF9", 502);
+    async function load2(page) {
+      const { items: items2, totalItems } = await readPage(base2, page, POLICY.pageSize);
+      const total2 = typeof totalItems === "string" && /^\d+$/.test(totalItems) ? Number(totalItems) : totalItems;
+      if (total2 != null && (typeof total2 !== "number" || !Number.isSafeInteger(total2) || total2 < items2.length))
+        throw incomplete();
+      const rows2 = items2.map((item) => {
+        const meta = object(object(item).metadata);
+        const key = string(meta.namespace) + "/" + string(meta.name);
+        if (seen.has(key)) throw incomplete();
+        seen.add(key);
+        return map(item);
+      });
+      return { rows: rows2, total: total2 };
+    }
+    const { rows, total } = await load2(1);
+    if (total == null) {
+      if (!rows.length) return rows;
+      let expected;
+      for (let page = 2; page <= maxPages; page++) {
+        onProgress?.({ rows: rows.slice(), total: expected });
+        const next = await load2(page);
+        if (next.total != null) {
+          if (expected != null && expected !== next.total) throw incomplete();
+          expected = next.total;
+        }
+        rows.push(...next.rows);
+        if (!next.rows.length || expected != null && rows.length >= expected) {
+          if (expected != null && expected !== rows.length) throw incomplete();
+          return rows;
+        }
+      }
+      throw incomplete();
+    }
+    if (rows.length === total) return rows;
+    const size = rows.length;
+    if (!size) throw incomplete();
+    const count2 = Math.ceil(total / size);
+    if (count2 > maxPages) throw incomplete();
+    const groups = [rows];
+    let loaded = 1;
+    onProgress?.({ rows: rows.slice(), total });
+    const pending = Array.from({ length: count2 - 1 }, (_, i) => i + 2);
+    let stopped = false;
+    await parallel(pending, async (page) => {
+      if (stopped) return;
+      try {
+        const next = await load2(page);
+        if (stopped) return;
+        const expected = Math.min(size, total - (page - 1) * size);
+        if (next.total != null && next.total !== total || next.rows.length !== expected) throw incomplete();
+        groups[page - 1] = next.rows;
+        loaded++;
+        if (loaded < count2) onProgress?.({ rows: groups.flat(), total });
+      } catch (error) {
+        stopped = true;
+        throw error;
+      }
+    });
+    return groups.flat();
+  }
+  function resources(cluster, kind) {
+    return resourcePages(cluster, kind, (item) => {
+      const meta = object(object(item).metadata);
+      if (meta.clusterName && meta.clusterName !== cluster) throw badData();
+      const w = { cluster, kind, namespace: string(meta.namespace), name: string(meta.name) };
+      workloadUrl(w);
+      return w;
+    });
+  }
+  async function details(s, deadline, submitting = false) {
+    pipelineUrl(s);
+    const path = pipelines(s) + "/" + s.pipeline;
+    const d = definition(submitting ? await readForRun(path, deadline) : await call({ path, deadline }));
+    if (d.name !== s.pipeline || d.projectId !== s.projectId || d.cluster && d.cluster !== s.cluster)
+      throw new KsError("\u6D41\u6C34\u7EBF\u4E0E\u5DF2\u4FDD\u5B58\u7684\u9879\u76EE\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65", 409);
+    if (d.allowed === false) throw new KsError("\u8D26\u53F7\u7F3A\u5C11\u6B64\u6D41\u6C34\u7EBF\u7684\u8FD0\u884C\u6743\u9650", 403);
+    if (d.invalidPermission) throw new KsError("\u6D41\u6C34\u7EBF\u7684\u8FD0\u884C\u6743\u9650\u683C\u5F0F\u5F02\u5E38\uFF0C\u65E0\u6CD5\u786E\u8BA4\u6388\u6743", 403);
+    if (d.type !== "pipeline" || !d.file)
+      throw new KsError("\u4EC5\u652F\u6301\u80FD\u8BFB\u53D6\u5B8C\u6574 Jenkinsfile \u7684\u666E\u901A\u6D41\u6C34\u7EBF\uFF0C\u8BF7\u4F7F\u7528\u539F\u751F\u9875\u9762", 422);
+    if (!d.repository || !s.repository || s.repository.replace(/\.git$/, "") !== d.repository)
+      throw new KsError("\u4ED3\u5E93\u672A\u7ED1\u5B9A\u6216\u4E0E GITURL \u4E0D\u7B26\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u670D\u52A1\u5173\u8054", 409);
+    return d;
+  }
+  function checkRun(raw, s) {
+    const meta = object(object(raw).metadata);
+    const ref2 = object(object(object(raw).spec).pipelineRef);
+    if (ref2.name !== s.pipeline || ref2.namespace && ref2.namespace !== s.projectId || meta.namespace !== s.projectId || meta.clusterName && meta.clusterName !== s.cluster)
+      throw badData();
+    return parseRun(raw);
+  }
+  function history(s, limit = 20) {
+    return pages(runs(s) + "?backward=false", (item) => checkRun(item, s), limit);
+  }
+  async function submissionHistory(s, deadline, options = {}) {
+    const { reconcileSince, packageMatch } = options;
+    const since = reconcileSince ?? Date.now() - 5e3;
+    const rows = [];
+    let candidate;
+    const seen = /* @__PURE__ */ new Set();
+    let total = null;
+    for (let page = 1; page <= maxPages; page++) {
+      const result = await readRunPage(s, page, deadline, reconcileSince === void 0);
+      if (page === 1) total = result.total;
+      if (total !== result.total) throw badData();
+      for (const row of result.records) {
+        if (seen.has(row.runName)) throw badData();
+        seen.add(row.runName);
+        if (row.phase === "success" && (!candidate || row.created > candidate.created) && packageMatch?.(row))
+          candidate = row;
+        if (page === 1 || isActive(row.phase) || row.created >= since) rows.push(row);
+      }
+      if (total === seen.size || total == null && !result.records.length) {
+        if (candidate && !rows.includes(candidate)) rows.push(candidate);
+        return rows;
+      }
+      if (!result.records.length || total !== null && seen.size > total) throw badData();
+    }
+    throw new KsError("\u5728\u9014\u8BB0\u5F55\u8FC7\u591A\uFF0C\u672A\u80FD\u5B8C\u6574\u6838\u5BF9\uFF0C\u8BF7\u5728\u63A7\u5236\u53F0\u786E\u8BA4", 409);
+  }
+  async function readRunPage(s, page, deadline, submitting = false) {
+    const path = runs(s) + "?backward=false&page=" + page + "&limit=" + POLICY.pageSize;
+    const { items: items2, totalItems } = object(
+      submitting ? await readForRun(path, deadline) : await call({ path, deadline })
+    );
+    if (!Array.isArray(items2) || items2.length > POLICY.pageSize) throw badData();
+    const total = typeof totalItems === "string" && /^\d+$/.test(totalItems) ? Number(totalItems) : totalItems;
+    if (total != null && (typeof total !== "number" || !Number.isSafeInteger(total) || total < items2.length))
+      throw badData();
+    const records = items2.map((item) => checkRun(item, s));
+    if (new Set(records.map((r) => r.runName)).size !== records.length)
+      throw new KsError("\u8FD0\u884C\u8BB0\u5F55\u5B58\u5728\u91CD\u590D\u9879\uFF0C\u8BF7\u4ECE\u7B2C\u4E00\u9875\u91CD\u65B0\u67E5\u8BE2", 502);
+    return { records, total: total ?? null };
+  }
+  async function historyPage(s, page, deadline, submitting = false) {
+    assertRunnable(s);
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(page * POLICY.pageSize))
+      throw new KsError("\u8BF7\u63D0\u4F9B\u6709\u6548\u7684\u8FD0\u884C\u8BB0\u5F55\u9875\u7801", 400);
+    const start2 = readRunPage(s, 1, deadline, submitting);
+    const [first, current] = await Promise.all([
+      start2,
+      page === 1 ? start2 : readRunPage(s, page, deadline, submitting)
+    ]);
+    const { records, total } = current;
+    const size = first.records.length;
+    const offset = (page - 1) * size;
+    const names = new Set(first.records.map((r) => r.runName));
+    if (total !== first.total || page > 1 && (!size || records.some((r) => names.has(r.runName))) || total != null && (size === 0 && total > 0 || records.length !== Math.min(size, total - offset))) {
+      throw new KsError("\u8FD0\u884C\u8BB0\u5F55\u5206\u9875\u53D1\u751F\u53D8\u5316\u6216\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u4ECE\u7B2C\u4E00\u9875\u91CD\u65B0\u67E5\u8BE2", 502);
+    }
+    const more = total == null ? records.length > 0 : offset + records.length < total;
+    return { records, total, first: first.records, nextPage: more ? page + 1 : null };
+  }
+  async function runInfo(s, name, deadline) {
+    const r = checkRun(await call({ path: namespace(s) + "/pipelineruns/" + name, deadline }), s);
+    if (r.runName !== name) throw badData();
+    return r;
+  }
+  async function nodes(s, name, deadline, submitting = false) {
+    const path = namespace(s) + "/pipelineruns/" + name + "/nodedetails";
+    return parseStages(submitting ? await readForRun(path, deadline) : await call({ path, deadline }));
+  }
+  async function packageLog(s, number, deadline) {
+    assertRunnable(s);
+    if (!/^[1-9]\d*$/.test(number)) throw badData();
+    const base2 = `/kapis/clusters/${s.cluster}/devops.kubesphere.io/v1alpha2/devops/${s.projectId}/pipelines/${s.pipeline}/runs/${number}/log/?start=`;
+    let start2 = 0;
+    let bytes = 0;
+    let log = "";
+    for (let i = 0; i < POLICY.logMaxPages; i++) {
+      const page = object(await call({ path: base2 + start2, deadline }));
+      if (typeof page.text !== "string" || typeof page.bytes !== "number") throw badData();
+      bytes += page.bytes;
+      if (bytes > POLICY.logMaxBytes) break;
+      log += page.text;
+      if (page.next === null) return log;
+      if (typeof page.next !== "number" || !Number.isSafeInteger(page.next) || page.next <= start2 || !page.bytes)
+        break;
+      start2 = page.next;
+    }
+    throw new KsError("\u8FD0\u884C\u65E5\u5FD7\u8FC7\u5927\u6216\u7EED\u8BFB\u4E0D\u5B8C\u6574\uFF0C\u65E0\u6CD5\u6838\u9A8C\u672C\u6B21\u6253\u5305", 413);
+  }
+  async function createRun(s, params, channel) {
+    assertRunnable(s);
+    const body = { parameters: params.map((p) => ({ name: p.name, value: String(p.value) })) };
+    const reply = await call({ path: runs(s), body }, channel);
+    const meta = object(object(reply).metadata);
+    const ref2 = object(object(object(reply).spec).pipelineRef);
+    if (meta.namespace && meta.namespace !== s.projectId || meta.clusterName && meta.clusterName !== s.cluster || ref2.name && ref2.name !== s.pipeline || ref2.namespace && ref2.namespace !== s.projectId)
+      return "";
+    return isSegment(meta.name) ? meta.name : "";
+  }
+
+  // src/kubesphere/mate/observeApi.ts
+  function listObjects(path, limit) {
+    return pages(path, object, limit);
+  }
+
+  // src/kubesphere/mate/deployments.ts
+  var WORKLOAD_CLUSTERS = [PRODUCTION_CLUSTER, DEFAULT_CLUSTER, TEST_CLUSTER];
+  function validateCluster(cluster) {
+    if (!WORKLOAD_CLUSTERS.includes(cluster)) throw new KsError("\u53EA\u652F\u6301\u67E5\u770B\u5DF2\u914D\u7F6E\u96C6\u7FA4\u7684\u90E8\u7F72", 400);
+  }
+  function base(cluster) {
+    validateCluster(cluster);
+    return "/kapis/clusters/" + cluster + "/resources.kubesphere.io/v1alpha3/";
+  }
+  function validNamespace(value) {
+    return isSegment(value) && value.length <= 63 && !value.includes(".");
+  }
+  function namespaced(w) {
+    if (w.kind !== "deployments" || !validNamespace(w.namespace) || !isSegment(w.name))
+      throw new KsError("\u90E8\u7F72\u540D\u79F0\u3001\u7C7B\u578B\u6216\u547D\u540D\u7A7A\u95F4\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u5DE5\u4F5C\u8D1F\u8F7D", 400);
+    return base(w.cluster) + "namespaces/" + w.namespace + "/";
+  }
+  function count(value) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0;
+  }
+  function items(value) {
+    return Array.isArray(value) ? value.map(object) : [];
+  }
+  function imageOf(record) {
+    const { name, image } = record;
+    if (isSegment(name) && typeof image === "string" && /^[a-z0-9._:/-]+(?:@sha\d+:[a-f0-9]+)?$/i.test(image))
+      return { container: name, image };
+  }
+  function snapshot(raw, cluster) {
+    const meta = object(raw.metadata);
+    const { namespace: namespace2, name } = meta;
+    if (!validNamespace(namespace2) || !isSegment(name) || raw.kind !== void 0 && raw.kind !== "Deployment" || meta.clusterName && meta.clusterName !== cluster)
+      throw new KsError("\u63A7\u5236\u53F0\u8FD4\u56DE\u7684\u90E8\u7F72\u6807\u8BC6\u65E0\u6548\uFF0C\u8BF7\u6838\u5BF9\u96C6\u7FA4\u548C\u547D\u540D\u7A7A\u95F4", 502);
+    const spec = object(raw.spec);
+    const status = object(raw.status);
+    const containers = items(object(object(spec.template).spec).containers);
+    const desired = count(spec.replicas);
+    const result = {
+      cluster,
+      namespace: namespace2,
+      name,
+      kind: "deployments",
+      uid: string(meta.uid),
+      desired,
+      images: containers.flatMap((container) => imageOf(container) ?? []),
+      phase: spec.paused === true ? "paused" : "unknown",
+      shortage: false,
+      observedAt: Date.now()
+    };
+    const generation = count(meta.generation);
+    const observed = count(status.observedGeneration);
+    if (!generation || observed === void 0 || observed > generation || meta.deletionTimestamp) return result;
+    result.generation = generation;
+    if (observed < generation) {
+      if (spec.paused !== true) result.phase = "waiting";
+      return result;
+    }
+    const replicas = count(status.replicas);
+    result.ready = count(status.readyReplicas);
+    result.available = count(status.availableReplicas);
+    result.updated = count(status.updatedReplicas);
+    const { ready, available, updated } = result;
+    const conditions = items(status.conditions);
+    const progress = conditions.find((c) => c.type === "Progressing");
+    const unavailable2 = conditions.find((c) => c.type === "Available" && c.status === "False");
+    const failure2 = conditions.find((c) => c.type === "ReplicaFailure" && c.status === "True");
+    const timeout = progress?.status === "False" && progress.reason === "ProgressDeadlineExceeded";
+    const reason2 = string((timeout ? progress : unavailable2 ?? failure2 ?? progress)?.reason);
+    if (/^[a-z][a-z0-9_-]*$/i.test(reason2)) result.reason = reason2;
+    if (desired === void 0) return result;
+    result.shortage = desired > 0 && (!!unavailable2 || available !== void 0 && available < desired);
+    if (spec.paused === true) return result;
+    const terminating = count(status.terminatingReplicas);
+    if (desired === 0) {
+      if (replicas === 0 && !terminating && !ready && !available && !updated) result.phase = "scaled";
+      else if (replicas || terminating) result.phase = "updating";
+    } else if (timeout) {
+      result.phase = "timeout";
+    } else if (progress?.status !== "False" && !failure2) {
+      if (deploymentReady(status, desired)) result.phase = "running";
+      else if (updated !== void 0 && updated < desired || replicas !== void 0 && replicas > desired || !!terminating || progress?.status === "True" && ["NewReplicaSetCreated", "FoundNewReplicaSet", "ReplicaSetUpdated"].includes(string(progress.reason)))
+        result.phase = "updating";
+    }
+    return result;
+  }
+  async function readDeployments(cluster, onProgress) {
+    validateCluster(cluster);
+    return resourcePages(cluster, "deployments", (row) => snapshot(object(row), cluster), onProgress);
+  }
+  async function readDeployment(w) {
+    const raw = await call({ path: namespaced(w) + "deployments/" + w.name });
+    const result = snapshot(object(raw), w.cluster);
+    if (result.namespace !== w.namespace || result.name !== w.name)
+      throw new KsError("\u8FD4\u56DE\u7684\u90E8\u7F72\u4E0E\u6240\u9009\u5DE5\u4F5C\u8D1F\u8F7D\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65", 409);
+    if ("uid" in w && w.uid && result.uid !== w.uid)
+      throw new KsError("\u5DE5\u4F5C\u8D1F\u8F7D\u6807\u8BC6\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u540E\u6838\u5B9E\u5173\u8054", 409);
+    return result;
+  }
+  function controller(meta, kind) {
+    const owners = items(meta.ownerReferences).filter((ref2) => ref2.controller === true);
+    const owner = owners[0];
+    if (owners.length === 1 && owner?.kind === kind && isSegment(owner.name) && string(owner.uid))
+      return { name: owner.name, uid: string(owner.uid) };
+  }
+  function relatedMetadata(row, d, kind) {
+    const meta = object(row.metadata);
+    if (row.kind !== void 0 && row.kind !== kind || meta.clusterName && meta.clusterName !== d.cluster || meta.namespace !== d.namespace || !isSegment(meta.name) || !string(meta.uid))
+      return;
+    return { meta, name: meta.name, uid: string(meta.uid) };
+  }
+  async function runningImages(d) {
+    const path = namespaced(d);
+    if (!d.uid) return [];
+    const sets = /* @__PURE__ */ new Map();
+    const images = /* @__PURE__ */ new Map();
+    try {
+      for (const row of await listObjects(path + "replicasets?sortBy=createTime")) {
+        const replicaSet = relatedMetadata(row, d, "ReplicaSet");
+        if (!replicaSet) continue;
+        const owner = controller(replicaSet.meta, "Deployment");
+        if (owner?.uid === d.uid && owner.name === d.name) sets.set(replicaSet.uid, replicaSet.name);
+      }
+      if (!sets.size) return [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const row of await listObjects(path + "pods?sortBy=createTime")) {
+        const pod = relatedMetadata(row, d, "Pod");
+        if (!pod || pod.meta.deletionTimestamp || seen.has(pod.uid)) continue;
+        const owner = controller(pod.meta, "ReplicaSet");
+        const status = object(row.status);
+        if (!owner || sets.get(owner.uid) !== owner.name || status.phase !== "Running") continue;
+        seen.add(pod.uid);
+        for (const container of items(status.containerStatuses)) {
+          const running2 = object(container.state).running;
+          const ref2 = imageOf(container);
+          if (!ref2 || !running2 || typeof running2 !== "object" || Array.isArray(running2)) continue;
+          const digest = string(container.imageID).match(/@sha256:[0-9a-f]{64}$/i)?.[0];
+          if (digest && !ref2.image.includes("@")) ref2.image += digest;
+          const key = ref2.container + "/" + ref2.image;
+          const previous = images.get(key);
+          if (previous) previous.count++;
+          else images.set(key, { ...ref2, count: 1 });
+        }
+      }
+      return [...images.values()];
+    } catch (error) {
+      if (error instanceof KsError && (error.code === 403 || error.code === 404)) return [];
+      throw error;
+    }
+  }
+  async function runningVersion(w, { ref: ref2, digest }) {
+    const d = await readDeployment(w);
+    if (!d.uid || !d.generation || !d.desired) return;
+    if (d.phase === "waiting" || d.phase === "updating") return false;
+    if (d.phase !== "running") return;
+    const repository = ref2.slice(0, ref2.lastIndexOf(":"));
+    const pinned = repository + "@" + digest;
+    const matches3 = (image) => image === ref2 || image === pinned || image === ref2 + "@" + digest;
+    const containers = d.images.filter((c) => matches3(c.image));
+    if (containers.length !== 1) return;
+    const name = containers[0].container;
+    const path = namespaced(d);
+    const sets = /* @__PURE__ */ new Map();
+    for (const row of await listObjects(path + "replicasets?sortBy=createTime")) {
+      const set = relatedMetadata(row, d, "ReplicaSet");
+      if (!set) continue;
+      const owner = controller(set.meta, "Deployment");
+      if (owner?.uid === d.uid && owner.name === d.name) sets.set(set.uid, set.name);
+    }
+    if (!sets.size) return;
+    const pods = /* @__PURE__ */ new Set();
+    for (const row of await listObjects(path + "pods?sortBy=createTime")) {
+      const pod = relatedMetadata(row, d, "Pod");
+      if (!pod) continue;
+      const owner = controller(pod.meta, "ReplicaSet");
+      if (!owner || sets.get(owner.uid) !== owner.name) continue;
+      if (pods.has(pod.uid) || pod.meta.deletionTimestamp) return;
+      pods.add(pod.uid);
+      const status = object(row.status);
+      const options = items(status.containerStatuses).filter((c) => c.name === name);
+      const container = options[0];
+      if (!container || options.length !== 1) return;
+      const image = imageOf(container);
+      const actual = string(container.imageID).replace(/^[a-z-]+:\/\//i, "");
+      if (!image || !matches3(image.image) || actual !== pinned && actual !== ref2 + "@" + digest) return;
+      const running2 = object(container.state).running;
+      if (status.phase !== "Running" || container.ready !== true || !running2 || typeof running2 !== "object" || Array.isArray(running2) || items(status.conditions).some((c) => c.type === "Ready" && c.status !== "True"))
+        return false;
+    }
+    if (pods.size !== d.desired) return;
+    const after = await readDeployment(d);
+    return after.generation === d.generation && after.phase === "running" && after.desired === d.desired;
+  }
+
+  // src/kubesphere/mate/gitCommand.ts
+  function* shellCommands(script) {
+    let words = [];
+    let word = "";
+    let quote = "";
+    let started = false;
+    for (let i = 0; i < script.length; i++) {
+      const c = script[i];
+      if (c === "\\" && quote !== "'" && i + 1 < script.length) {
+        const next = script[++i];
+        if (next !== "\n") {
+          word += next;
+          started = true;
+        }
+      } else if (quote) {
+        if (c === quote) quote = "";
+        else word += c;
+      } else if (c === '"' || c === "'" || c === "`") {
+        quote = c;
+        started = true;
+      } else if (c === "#" && !started) {
+        const end = script.indexOf("\n", i);
+        i = end < 0 ? script.length : end - 1;
+      } else if (/[\s;&|]/.test(c)) {
+        if (started) words.push(word);
+        word = "";
+        started = false;
+        if (words.length && /[;\n&|]/.test(c)) {
+          yield words;
+          words = [];
+        }
+      } else {
+        word += c;
+        started = true;
+      }
+    }
+    if (started && !quote) words.push(word);
+    if (words.length) yield words;
+  }
+  var fullCommit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+  function matchesBranch(ref2, branch) {
+    return ref2 === branch || ref2.replace(/^(?:\*\/|(?:refs\/remotes\/)?origin\/|refs\/heads\/)/, "") === branch;
+  }
+  var valueOptions = /* @__PURE__ */ new Set([
+    "--depth",
+    "--shallow-since",
+    "--shallow-exclude",
+    "--filter",
+    "--origin",
+    "--upload-pack",
+    "--reference",
+    "--reference-if-able",
+    "--separate-git-dir",
+    "--template",
+    "--jobs",
+    "--config",
+    "--bundle-uri",
+    "--server-option",
+    "--ref-format",
+    "--revision",
+    "--branch",
+    "--create",
+    "--force-create",
+    "--orphan",
+    "--conflict",
+    "--pathspec-from-file",
+    "--strategy",
+    "--strategy-option"
+  ]);
+  var shortValueOptions = { clone: "bocju", switch: "cC", checkout: "bB", pull: "jsX" };
+  function operands(name, args) {
+    let ref2;
+    let noCheckout = false;
+    const positional = [];
+    const shortValues = shortValueOptions[name];
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") {
+        if (name !== "checkout") positional.push(...args.slice(i + 1, i + 3));
+        break;
+      }
+      if (arg.startsWith("--")) {
+        const key = arg.split("=", 1)[0];
+        if (key === "--no-checkout" || key === "--bare" || key === "--mirror") noCheckout = true;
+        if (!valueOptions.has(key)) continue;
+        const value = arg.includes("=") ? arg.slice(key.length + 1) : args[++i];
+        if (["--branch", "--create", "--force-create", "--orphan"].includes(key)) ref2 = value;
+      } else if (arg.startsWith("-") && arg !== "-") {
+        for (let n = 1; n < arg.length; n++) {
+          const flag = arg[n];
+          if (flag === "n") noCheckout = true;
+          if (!shortValues.includes(flag)) continue;
+          const value = arg.slice(n + 1) || args[++i];
+          if (name === "switch" || flag === "b" || flag === "B") ref2 = value;
+          break;
+        }
+      } else positional.push(arg);
+    }
+    return { ref: ref2, noCheckout, positional };
+  }
+  function gitCommand(words) {
+    let i = 0;
+    while (/^(?:[A-Za-z_]\w*=|(?:env|command|exec)$)/.test(words[i] ?? "")) i++;
+    if (!/^(?:.*\/)?git$/.test(words[i++] ?? "")) return;
+    let elsewhere = false;
+    while (words[i]?.startsWith("-")) {
+      const flag = words[i++];
+      if (flag === "--help" || flag === "--version") return;
+      if (flag.startsWith("-C") || /^--(?:git-dir|work-tree)(?:=|$)/.test(flag)) {
+        const dir = flag.startsWith("-C") ? flag.slice(2) || words[i++] : flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : words[i++];
+        const local = flag.startsWith("--git-dir") ? /^(?:\.\/)?\.git\/?$/ : /^(?:\.\/?)?$/;
+        if (dir === void 0 || !local.test(dir)) elsewhere = true;
+      } else if (flag === "--bare") elsewhere = true;
+      else if (/^(?:-c|--config-env|--namespace|--super-prefix)$/.test(flag)) i++;
+    }
+    const name = words[i++];
+    if (!name) return;
+    const args = words.slice(i);
+    if (args[0] === "--help" || args[0] === "-h") return;
+    if (name === "rev-parse") {
+      if (elsewhere || !/^HEAD(?:\^\{commit\})?$/.test(args.at(-1) ?? "")) return;
+      const flags = args.slice(0, -1);
+      if (flags.every((f) => /^(?:--verify|--quiet|-q|--end-of-options|--short(?:=\d+)?)$/.test(f)))
+        return { kind: "head", short: flags.some((f) => f.startsWith("--short")) };
+      return;
+    }
+    if (name === "config" && args[0] === "remote.origin.url" && args[1])
+      return elsewhere ? { kind: "change" } : { kind: "origin", remote: args[1] };
+    if (["checkout", "switch", "clone", "pull"].includes(name)) {
+      const { ref: ref2, noCheckout, positional } = operands(name, args);
+      const [first, second] = positional;
+      if (name === "clone")
+        return { kind: "clone", remote: first?.replace(/\/$/, ""), ref: ref2, noCheckout, directory: second, elsewhere };
+      if (name === "pull") return { kind: "pull", remote: first, ref: second, elsewhere };
+      return { kind: "checkout", ref: ref2 ?? first, start: ref2 ? first : void 0, elsewhere };
+    }
+    if (/^(?:reset|merge|rebase|cherry-pick|restore|revert|apply|am|commit|read-tree)$/.test(name))
+      return { kind: "change" };
+  }
+
+  // src/kubesphere/mate/buildCheckout.ts
+  var timestamp = /^\[?(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?(?:Z| ?[+-]\d\d:?\d\d)?\]?\s+/;
+  var jenkinsRemote = /^(?:Cloning repository|Fetching upstream changes from)\s+(\S+)/;
+  var revision = /^Checking out Revision ([0-9a-f]{40}|[0-9a-f]{64}) \(([^)]+)\)/i;
+  var buildStage = /^\[Pipeline\]\s+\{\s+\((?:编译|构建|打包|build\b|compile\b|package\b)/i;
+  var buildCommand = /^(?:\++\s+)?(?:(?:docker(?: image| buildx)?|buildah|podman) (?:bud|build|push)|(?:npm|pnpm|yarn) (?:run )?build|(?:\.\/)?(?:mvnw?|gradlew?)|go build|make|cargo build)\b/;
+  var pushAnnouncement = /^The push refers to repository \[/;
+  var abbreviated = /^[0-9a-f]{7,64}$/i;
+  var directoryName = (path) => path === "/" ? path : path.replace(/^\.\//, "").replace(/\/$/, "") || ".";
+  function consoleLines(log) {
+    return log.split(/[\n\r]/).map(
+      (raw) => raw.replace(/\x1b\[[0-9;]*m/g, "").trim().replace(timestamp, "")
+    );
+  }
+  function buildCheckout(lines, repository, branch, host) {
+    const expected = repository.replace(/\.git$/i, "");
+    const matches3 = (remote) => !!expected && repoPath(remote) === expected && (!host || repositoryHost(remote) === host);
+    let matched = false;
+    let jenkins = false;
+    let selected = false;
+    let pull = false;
+    let inspectHead;
+    let next = "";
+    let commit = null;
+    let frozen;
+    let clone;
+    let conflict = false;
+    let observed = "";
+    function record(sha) {
+      const value = sha.toLowerCase();
+      if (observed && value !== observed) {
+        if (fullCommit.test(value) && fullCommit.test(observed)) conflict = true;
+        else if (!value.startsWith(observed) && !observed.startsWith(value)) conflict = true;
+      }
+      if (value.length > observed.length) observed = value;
+      return value;
+    }
+    function invalidate2() {
+      if (observed || matched && selected) conflict = true;
+      commit = null;
+      clone = void 0;
+      selected = jenkins = pull = false;
+    }
+    for (const line of lines) {
+      if (!line) continue;
+      if (inspectHead) {
+        if (inspectHead === "short") {
+          if (abbreviated.test(line)) record(line);
+        } else if (fullCommit.test(line)) commit = record(line);
+        else if (inspectHead === "full") invalidate2();
+        inspectHead = void 0;
+      }
+      if (buildStage.test(line) || buildCommand.test(line) || pushAnnouncement.test(line)) {
+        if (conflict || !commit || frozen && frozen !== commit) return null;
+        frozen = commit;
+      }
+      if (/^(?:\[Pipeline\]|Loading library |Cloning the remote Git repository)/.test(line)) jenkins = false;
+      const remote = jenkinsRemote.exec(line)?.[1];
+      const origin = /^(?:来自|From)\s+(\S+)/.exec(line)?.[1];
+      if (remote || origin) {
+        matched = matches3(remote ?? origin);
+        if (!matched) invalidate2();
+        jenkins = !!remote && matched;
+        continue;
+      }
+      if (line.startsWith("Checking out Revision ")) {
+        const match = revision.exec(line);
+        if (match && jenkins && matchesBranch(match[2], branch)) {
+          commit = record(match[1]);
+          selected = false;
+        } else invalidate2();
+        continue;
+      }
+      const moved = /^HEAD is now at ([0-9a-f]{7,64})\b/i.exec(line);
+      if (moved && matched && (selected || observed)) record(moved[1]);
+      const switched = /^(?:Switched to (?:a new )?branch|Already on) '([^']+)'/.exec(line);
+      if (switched && !matchesBranch(switched[1], branch)) invalidate2();
+      const trace = /^(?:\++|>)\s+(.+)$/.exec(line);
+      if (trace) {
+        pull = false;
+        next = "";
+        for (const words of shellCommands(trace[1])) {
+          inspectHead = void 0;
+          if (words[0] === "cd") {
+            const directory = directoryName(words[1] ?? "~");
+            if (directory === ".") continue;
+            matched = clone?.directory === directory;
+            selected = matched && !!clone?.selected;
+            clone = void 0;
+            jenkins = false;
+            commit = null;
+            continue;
+          }
+          const git = gitCommand(words);
+          if (!git) continue;
+          if ("elsewhere" in git && git.elsewhere) {
+            invalidate2();
+            matched = false;
+          } else if (git.kind === "origin") {
+            matched = jenkins = matches3(git.remote);
+            if (!matched) invalidate2();
+          } else if (git.kind === "clone") {
+            matched = !!git.remote && matches3(git.remote);
+            if (!matched || !git.remote || git.ref && !matchesBranch(git.ref, branch)) {
+              invalidate2();
+              continue;
+            }
+            commit = null;
+            jenkins = false;
+            const directory = directoryName(git.directory ?? repoPath(git.remote).split("/").at(-1));
+            const checkedOut = !git.noCheckout && !!git.ref;
+            matched = directory === ".";
+            selected = matched && checkedOut;
+            clone = matched ? void 0 : { directory, selected: checkedOut };
+          } else if (git.kind === "checkout") {
+            if (git.ref && fullCommit.test(git.ref) && commit === git.ref.toLowerCase()) continue;
+            if (git.ref && matchesBranch(git.ref, branch) && (!git.start || matchesBranch(git.start, branch))) {
+              selected = true;
+              commit = null;
+            } else invalidate2();
+          } else if (git.kind === "pull" && selected && (!git.remote || git.remote === "origin") && (!git.ref || matchesBranch(git.ref, branch))) {
+            commit = null;
+            pull = true;
+          } else if (git.kind === "head") {
+            if (matched && (selected || commit))
+              inspectHead = git.short ? "short" : line.startsWith(">") ? "jenkins" : "full";
+          } else invalidate2();
+        }
+        continue;
+      }
+      if (!pull) continue;
+      if (line.startsWith("[Pipeline]")) {
+        pull = false;
+        continue;
+      }
+      const range = /^(?:更新|Updating) [a-f0-9]{7,64}\.\.([a-f0-9]{7,64})$/i.exec(line);
+      if (range) next = range[1];
+      else if (next && matched && /^(?:Fast-forward|快进)$/.test(line)) {
+        commit = record(next);
+        pull = false;
+      }
+    }
+    return frozen ?? null;
+  }
+
+  // src/kubesphere/mate/packageLog.ts
+  var imageName = /^(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::\d{1,5})?\/)?[a-z0-9]+(?:(?:[./]|__?|-+)[a-z0-9]+)*$/;
+  var tagPattern = /^\w[\w.-]{0,127}$/;
+  var pushPattern = /^(?:\++\s+)?(?:docker(?: image)?|podman) push(?:\s+|$)/;
+  var digestPattern = /^(\w[\w.-]{0,127}): digest: (sha256:[a-f0-9]{64})(?: size: \d+)?$/;
+  var buildahPattern = /^(?:\++\s+)?buildah (bud|build|push)(?:\s+|$)/;
+  var buildahSteps = [
+    /^Getting image source signatures$/,
+    /^Copying config \S+/,
+    /^Writing manifest to image destination$/,
+    /^Storing signatures$/
+  ];
+  var failure = /^(?:denied:|unauthorized:|error:|failed to |fatal:|time=.* level=(?:error|fatal)\b)/i;
+  var boundary = /^(?:\[Pipeline\]|\++\s|(?:docker|buildah|podman) |Finished: )/;
+  function target(ref2) {
+    const colon = ref2.lastIndexOf(":");
+    const name = ref2.slice(0, colon);
+    const tag = ref2.slice(colon + 1);
+    if (colon > 0 && name.length <= 255 && imageName.test(name) && tagPattern.test(tag)) {
+      return { name, tag, announced: false };
+    }
+  }
+  function buildahOperation(line, push) {
+    if (/[;&|<>]/.test(line)) return;
+    const args = line.replace(buildahPattern, "");
+    const tags = Array.from(args.matchAll(/(?:^|\s)(?:-t\s+|--tag[ =])(\S+)/g));
+    const ref2 = push ? /^(?:--tls-verify=(?:true|false)\s+)?(\S+)(?:\s+docker:\/\/\1)?$/.exec(args)?.[1] : tags.length === 1 && tags[0][1];
+    if (!ref2 || !target(ref2)) return;
+    return { kind: push ? "push" : "build", ref: ref2, progress: push ? 0 : 2 };
+  }
+  function parsePackageLog(log, repository, host, branch = "release") {
+    const lines = typeof log === "string" ? consoleLines(log) : log;
+    const images = /* @__PURE__ */ new Map();
+    const built = /* @__PURE__ */ new Set();
+    let pending;
+    let operation;
+    let incomplete = false;
+    for (const line of lines) {
+      const failed2 = failure.test(line) || /^Finished: (?!SUCCESS$)/.test(line);
+      if (operation) {
+        if (!failed2 && !boundary.test(line)) {
+          if (buildahSteps[operation.progress]?.test(line)) operation.progress++;
+          continue;
+        }
+        const { kind, ref: ref2, progress } = operation;
+        const completed2 = !failed2 && progress === buildahSteps.length;
+        if (kind === "build") {
+          if (completed2) built.add(ref2);
+        } else if (completed2 && built.has(ref2)) {
+          if (!images.has(ref2)) images.set(ref2, { ref: ref2, digest: null, proof: "buildah-manifest" });
+        } else {
+          incomplete = true;
+        }
+        operation = void 0;
+      }
+      if (failed2 && (pending || images.size)) incomplete = true;
+      const command = buildahPattern.exec(line);
+      if (command) {
+        if (pending) incomplete = true;
+        pending = void 0;
+        const push = command[1] === "push";
+        operation = buildahOperation(line, push);
+        if (push && !operation) incomplete = true;
+        if (operation?.kind === "build") built.delete(operation.ref);
+        continue;
+      }
+      if (pushPattern.test(line)) {
+        if (pending) incomplete = true;
+        pending = /[;&|<>]/.test(line) ? void 0 : target(line.split(/\s+/).pop());
+        if (!pending) incomplete = true;
+        continue;
+      }
+      const announced = /^The push refers to repository \[([^\]]+)\]$/.exec(line)?.[1];
+      if (announced) {
+        if (pending && (pending.announced || pending.name !== announced) || announced.length > 255 || !imageName.test(announced)) {
+          incomplete = true;
+          pending = void 0;
+        } else {
+          pending = { name: announced, tag: pending?.tag, announced: true };
+        }
+        continue;
+      }
+      if (!pending) continue;
+      const receipt = digestPattern.exec(line);
+      if (receipt) {
+        const tag = receipt[1];
+        const ref2 = pending.name + ":" + tag;
+        const digest = receipt[2];
+        const previous = images.get(ref2)?.digest;
+        if (pending.tag && pending.tag !== tag || previous && previous !== digest) {
+          incomplete = true;
+        } else {
+          images.set(ref2, { ref: ref2, digest, proof: "digest" });
+        }
+        pending = void 0;
+      } else if (failed2 || boundary.test(line)) {
+        incomplete = true;
+        pending = void 0;
+      }
+    }
+    return {
+      checkedOutCommit: buildCheckout(lines, repository, branch, host),
+      images: [...images.values()],
+      pushComplete: images.size > 0 && !pending && !operation && !incomplete
+    };
+  }
+
+  // src/kubesphere/mate/clusterTarget.ts
+  function clusterEnvironment(body, literals) {
+    const environment = /* @__PURE__ */ new Map();
+    for (const line of body.split(/[;\r\n]/)) {
+      const assignment = /^\s*(\w+)\s*=\s*(.*?)\s*$/.exec(line);
+      if (!assignment) continue;
+      const [, name, expression] = assignment;
+      const literal = /^\x01(\d+)\x01$/.exec(expression) ?? (name === "KUBECONFIG" && /^credentials\s*\(\s*\x01(\d+)\x01\s*\)$/.exec(expression));
+      const value = literal ? literals[Number(literal[1])] : void 0;
+      environment.set(name, environment.has(name) ? void 0 : value);
+    }
+    return environment;
+  }
+  var contextSelector = /(?:--(?:kube-context|context|cluster)(?:=|\s+)|\b(?:use-context|set-cluster|set-context)\s+|\b(?:contextName|clusterName)\s*:\s*|\b(?:KUBE_CONTEXT|HELM_KUBECONTEXT)\s*=\s*)['"]?([^\s'";,)\]]*)/gi;
+  var configSelector = /(?:--kubeconfig(?:=|\s+)|\bKUBECONFIG\s*=\s*)['"]?([^\s'";,)\]]*)/gi;
+  var clusterVariable = /^\$(?:([A-Za-z_]\w*)|\{(?:env\.)?([A-Za-z_]\w*)\}|env\.([A-Za-z_]\w*))$/;
+  var bindings = /\b(withKubeConfig|kubeconfigFile|kubeconfigContent|file)\s*\(([^)]*)\)/gi;
+  function boundContent(destination, args) {
+    const id = /^\s*credentialsId\s*:\s*((?:pre|test)-cluster)\s*,\s*variable\s*:\s*KUBECONFIG_CONFIG\s*$/.exec(
+      args
+    )?.[1];
+    return destination === TEST_CLUSTER && id === "test-cluster" || destination === DEFAULT_CLUSTER && id === "pre-cluster";
+  }
+  function usesTemporaryTestConfig(steps2) {
+    const binding = /\bkubeconfigContent\s*\(([^)]*)\)/.exec(steps2);
+    if (!binding || !boundContent(TEST_CLUSTER, binding[1])) return false;
+    const assignment = /^\s*KUBECONFIG=\$\(mktemp \/tmp\/agent-test-kubeconfig\.XXXXXX\)\s*$/m.exec(steps2);
+    const write = /^\s*printf\s+'%s'\s+"\$KUBECONFIG_CONFIG"\s*>\s*"\$KUBECONFIG"\s*$/m.exec(steps2);
+    if (!assignment || !write || binding.index >= assignment.index || assignment.index >= write.index)
+      return false;
+    if (!/^\s*export KUBECONFIG\s*$/m.test(steps2.slice(assignment.index, write.index))) return false;
+    if (/\b(?:helm|kubectl)\s/.test(steps2.slice(0, write.index))) return false;
+    return (steps2.match(/\bKUBECONFIG\s*=/g)?.length ?? 0) === 1 && !/\bKUBECONFIG_CONFIG\s*=|\bunset\s+KUBECONFIG\b/.test(steps2) && !/\$KUBECONFIG\b/.test(steps2.slice(write.index + write[0].length));
+  }
+  function matchesCluster(destination, steps2, environment) {
+    const values = [...environment].flatMap(
+      ([name, value]) => value && new RegExp(String.raw`\b${name}\b`).test(steps2) ? [value] : []
+    );
+    const commands = [steps2, ...values].join("\n");
+    const clusters = [DEFAULT_CLUSTER, TEST_CLUSTER, PRODUCTION_CLUSTER];
+    if (clusters.some((cluster) => cluster !== destination && commands.toLowerCase().includes(cluster)))
+      return false;
+    if (/\b(?:prod(?:uction)?|prd)[-_](?:kubeconfig|cluster)\b/i.test(commands)) return false;
+    if (/--(?:kube-apiserver|server)(?:=|\s)|\bHELM_KUBEAPISERVER\s*=/.test(commands)) return false;
+    if (environment.has("HELM_KUBEAPISERVER")) return false;
+    const valueOf = (source) => {
+      const variable = clusterVariable.exec(source);
+      if (!variable) return source;
+      const name = variable[1] ?? variable[2] ?? variable[3];
+      if (new RegExp(String.raw`\b${name}\s*=`).test(steps2)) return;
+      return environment.get(name);
+    };
+    const validConfig = (value) => {
+      if (!value || !/^[\w./-]+$/.test(value)) return false;
+      const file = value.split("/").at(-1);
+      const short = destination === TEST_CLUSTER ? "test" : "pre";
+      return file === destination || file === destination + "-kubeconfig" || file === short + "-kubeconfig";
+    };
+    for (const key of ["KUBE_CONTEXT", "HELM_KUBECONTEXT"]) {
+      if (environment.has(key) && environment.get(key) !== destination) return false;
+    }
+    if (environment.has("KUBECONFIG") && !validConfig(environment.get("KUBECONFIG"))) return false;
+    for (const [, source] of commands.matchAll(contextSelector)) {
+      if (valueOf(source) !== destination) return false;
+    }
+    for (const [selector, source] of commands.matchAll(configSelector)) {
+      if (destination === TEST_CLUSTER && selector === "KUBECONFIG=$(mktemp" && usesTemporaryTestConfig(steps2))
+        continue;
+      if (!validConfig(valueOf(source))) return false;
+    }
+    for (const [, kind, args] of steps2.matchAll(bindings)) {
+      if (kind?.toLowerCase() === "file" && !/\bvariable\s*:\s*KUBECONFIG\b/.test(args)) continue;
+      if (kind?.toLowerCase() === "kubeconfigcontent" && boundContent(destination, args)) continue;
+      const id = /\bcredentialsId\s*:\s*([^\s,\]]+)/.exec(args)?.[1];
+      if (!id || !validConfig(valueOf(id))) return false;
+    }
+    return true;
+  }
+
+  // src/kubesphere/mate/frontendStages.ts
+  var dependencies = /^(?:装依赖|安装依赖|依赖安装|install\s+dependencies)$/i;
+  var build = /^(?:前端构建|构建前端|前端打包|打包前端|build frontend|frontend build)$/i;
+  var installCommand = /^(?:(?:pnpm|npm)\s+(?:install|i)|npm\s+ci|yarn\s+install)(?:\s+--(?:frozen-lockfile|no-frozen-lockfile|prefer-offline|offline|immutable|ignore-scripts|no-audit|no-fund|legacy-peer-deps))*$/;
+  var buildCommand2 = /^(?:pnpm|npm|yarn)\s+(?:run\s+)?build(?:[:-](?:pre|test|prod|production))?$/;
+  var setup = [
+    // Jenkins 按任务名隔离工作区。只允许指定的目录变量，拒绝命令替换及其他动态表达式。
+    /^cd\s+(["']?)(?:[\w./-]|\$(?:(?:WORKSPACE|JOB_BASE_NAME)\b|\{(?:WORKSPACE|JOB_BASE_NAME)\}))+\1$/,
+    /^(?:pnpm|npm|yarn)\s+config\s+set\s+registry\s+["']?https?:\/\/[\w./:-]+["']?$/,
+    /^echo\s+["']?(?:\d{1,3}\.){3}\d{1,3}(?:\s+[\w.-]+)+["']?\s*>>\s*\/etc\/hosts$/
+  ];
+  function frontendStage(name) {
+    if (dependencies.test(name.trim())) return "dependencies";
+    if (build.test(name.trim())) return "build";
+  }
+  function verifyFrontendSteps(kind, body, literals) {
+    const commands = [];
+    for (const [, index] of body.matchAll(/\x01(\d+)\x01/g)) {
+      if (/\$\{(?!(?:WORKSPACE|JOB_BASE_NAME)\})/.test(literals[Number(index)])) return false;
+    }
+    const rest = body.replace(/\bcontainer\s*\(\s*\x01\d+\x01\s*\)\s*(?=\{)/g, "").replace(
+      /\bwithCredentials\s*\(\s*\[\s*(?:(?:usernamePassword|string|file|sshUserPrivateKey)\s*\(\s*(?:\w+\s*:\s*\x01\d+\x01\s*,?\s*)+\)\s*,?\s*)+\]\s*\)\s*(?=\{)/g,
+      ""
+    ).replace(/\bsh(?:\s+\x01(\d+)\x01|\s*\(\s*\x01(\d+)\x01\s*\))/g, (_, bare, wrapped) => {
+      commands.push(...literals[Number(bare ?? wrapped)].split(/\r?\n/));
+      return "";
+    });
+    if (!/^[\s{};]*$/.test(rest)) return false;
+    const required = kind === "dependencies" ? installCommand : buildCommand2;
+    let matched = false;
+    for (const line of commands) {
+      const command = line.trim();
+      if (!command || command.startsWith("#")) continue;
+      if (required.test(command)) matched = true;
+      else if (!setup.some((pattern) => pattern.test(command))) return false;
+    }
+    return matched;
+  }
+
+  // src/kubesphere/mate/guards.ts
+  function tokenize(source) {
+    if (!source || source.includes("")) {
+      return;
+    }
+    const literals = [];
+    const literal = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"""(?:\\[\s\S]|(?!""")[^\\])*"""|'(?:\\[\s\S]|[^'\\\r\n])*'|"(?:\\[\s\S]|[^"\\\r\n])*"|\/\*|['"]/g;
+    let malformed = false;
+    const code = source.replace(literal, (part) => {
+      if (part === "/*" || part.length === 1) {
+        malformed = true;
+      }
+      if (part.startsWith("/")) {
+        return " ";
+      }
+      const quote = part.startsWith("'''") || part.startsWith('"""') ? 3 : 1;
+      literals.push(part.slice(quote, -quote));
+      return `${literals.length - 1}`;
+    });
+    if (!malformed) {
+      return { code, literals };
+    }
+  }
+  function argumentsOf(source, start2) {
+    let depth = 0;
+    let end = start2;
+    for (; end < source.length; end++) {
+      const c = source[end];
+      if (c === "(" || c === "[") depth++;
+      if (c === ")" || c === "]") {
+        if (depth === 0) break;
+        depth--;
+        if (depth === 0 && source[start2] === "(") break;
+      }
+      if (depth) continue;
+      if (c === ";" || c === "}") break;
+      if (c === "\n" && !source.slice(start2, end).trimEnd().endsWith(",")) break;
+    }
+    return source.slice(start2, end);
+  }
+  function shellScript(args, literals) {
+    const fields2 = args.replace(/^\(\s*/, "");
+    let depth = 0;
+    let start2 = 0;
+    for (let i = 0; i <= fields2.length; i++) {
+      const c = fields2[i];
+      if (c === "(" || c === "[") depth++;
+      if (c === ")" || c === "]") depth--;
+      if (depth || c !== "," && c !== void 0) continue;
+      const match = /^\s*(?:(script)\s*:\s*)?\x01(\d+)\x01\s*$/.exec(fields2.slice(start2, i));
+      if (match && (match[1] || start2 === 0)) {
+        const raw = literals[Number(match[2])];
+        return raw.replace(
+          /\\([nrt'"\\$])/g,
+          (_, escaped) => escaped === "n" ? "\n" : escaped === "r" ? "\r" : escaped === "t" ? "	" : escaped
+        );
+      }
+      start2 = i + 1;
+    }
+  }
+  function checkoutConflict(source, literals, branch, remote) {
+    const wrongBranch = (value) => branch && !value.includes("$") && !matchesBranch(value, branch);
+    const wrongRef = (value) => value && !fullCommit.test(value) && value !== "HEAD" && /^[\p{L}\p{N}_][\p{L}\p{N}_./+@-]*$/u.test(value) && wrongBranch(value);
+    const wrongRepo = (value) => {
+      if (!remote) return false;
+      const host = repositoryHost(value);
+      const path = repoPath(value);
+      if (value.includes("$") && !host && !path) return false;
+      return host && host !== repositoryHost(remote) || path && path !== repoPath(remote) || !value.includes("$") && (!host || !path);
+    };
+    for (const step of source.matchAll(/\b(git|checkout|sh)\b\s*/g)) {
+      const args = argumentsOf(source, step.index + step[0].length);
+      if (step[1] === "sh") {
+        const script = shellScript(args, literals);
+        if (!script) continue;
+        for (const words of shellCommands(script)) {
+          const git = gitCommand(words);
+          if (git?.kind === "checkout" && (wrongRef(git.ref) || wrongRef(git.start))) return true;
+          if (git?.kind === "clone") {
+            if (git.ref && wrongBranch(git.ref)) return true;
+            if (git.remote && wrongRepo(git.remote)) return true;
+          }
+          if (git?.kind === "pull") {
+            if (wrongRef(git.ref)) return true;
+            if (git.remote && repositoryHost(git.remote) && wrongRepo(git.remote)) return true;
+          }
+        }
+        continue;
+      }
+      const positional = step[1] === "git" && /^\(?\s*\x01(\d+)\x01/.exec(args);
+      if (positional && wrongRepo(literals[Number(positional[1])])) return true;
+      for (const field2 of args.matchAll(/\b(url|branch)\s*:\s*\x01(\d+)\x01(?=\s*(?:[,\])]|$))/g)) {
+        const value = literals[Number(field2[2])];
+        if (field2[1] === "url" ? wrongRepo(value) : wrongBranch(value)) return true;
+      }
+      for (const branches of args.matchAll(/\bbranches\s*:\s*\[([\s\S]*?)\]\s*\]/g))
+        for (const name of branches[1].matchAll(/\bname\s*:\s*\x01(\d+)\x01/g))
+          if (wrongBranch(literals[Number(name[1])])) return true;
+    }
+    return false;
+  }
+  function blocks(source) {
+    const found = [];
+    let depth = 0;
+    let start2 = 0;
+    let body = 0;
+    for (let index = 0; index < source.length; index++) {
+      if (source[index] === "{") {
+        if (depth === 0) {
+          body = index + 1;
+        }
+        depth++;
+      } else if (source[index] === "}") {
+        depth--;
+        if (depth < 0) {
+          return;
+        }
+        if (depth === 0) {
+          found.push({
+            header: source.slice(start2, body - 1).trim(),
+            body: source.slice(body, index)
+          });
+          start2 = index + 1;
+        }
+      }
+    }
+    if (!depth && !source.slice(start2).trim()) {
+      return found;
+    }
+  }
+  function directives(source) {
+    const parts = blocks(source);
+    if (!parts) return;
+    let agents = 0;
+    for (const part of parts) {
+      const prefix = /^agent\s+(?:any|none)(?:\s*;\s*|\s+)([a-zA-Z]+)$/.exec(part.header);
+      if (prefix) {
+        agents++;
+        part.header = prefix[1];
+      }
+      if (part.header === "agent") agents++;
+    }
+    return agents <= 1 ? parts : void 0;
+  }
+  var releaseName = /发布|部署|上线|deploy|rollout|release|install/i;
+  var releaseCall = /\b(?:helm|kubectl|kustomize|argocd|ansible-playbook|deploy|ssh(?!:\/\/)|scp|rsync|kubeconfig)\b|\bbuild\s+job\s*:|\b(?:load|httpRequest|evaluate)\b|\.sh\b/i;
+  var releaseParam = /\b(?:INSTALL|DEPLOY)[A-Z_]+/;
+  var buildName = /(?:构建|编译|上传|推送|打包).*(?:镜像|image)|(?:镜像|image).*(?:构建|编译|上传|推送|打包|build|push)|(?:build|push|docker|buildah).*image/i;
+  var knownStep = /拉代码|拉取代码|检出|代码分析|代码扫描|扫描报告|安全扫描|编译|单元测试|checkout|sonarqube|semgrep|^build$|^test$/i;
+  function scanKey(name) {
+    if (/semgrep/i.test(name)) return "semgrep-check";
+    if (/sonarqube|代码分析|代码扫描|扫描报告/i.test(name)) return "check-code";
+    if (/安全扫描/.test(name)) return "semgrep-check";
+  }
+  function matchesTarget(key, name, steps2, environment) {
+    const destination = key === "INSTALLTEST" ? TEST_CLUSTER : DEFAULT_CLUSTER;
+    if (releaseParam.test(steps2) || !matchesCluster(destination, steps2, environment)) return false;
+    if (key === "INSTALLPRE") {
+      return /预生产|预产|\bpre\b/i.test(name) && !/测试|正式|生产|prod(?:uction)?\b|prd\b|test\b/i.test(name.replace(/预生产/g, "")) && !/\btest[-_](?:kubeconfig|cluster)\b|\b(?:DOMAINTEST|CMDTEST)\b/i.test(steps2);
+    }
+    const testSteps = steps2.replace(/\bdeployment\.cmd(?=\s*=)/g, "");
+    return key === "INSTALLTEST" && /测试|\btest\b/i.test(name) && !/预产|正式|生产|prod(?:uction)?\b|prd\b|\bpre\b/i.test(name) && !/\bpre[-_](?:kubeconfig|cluster)\b|\b(?:DOMAIN|CMD)\b/i.test(testSteps);
+  }
+  function inspectStages(source, flags, mode, verifiedAbsent, armDisabled = false, targets2 = defaultTargets(mode), branch, requiredScans = /* @__PURE__ */ new Map(), remote) {
+    const reject = (error) => ({ error, deployStages: [], buildStages: [] });
+    const unknown = reject("\u65E0\u6CD5\u6838\u5B9E Jenkinsfile \u7684\u53D1\u5E03\u8DEF\u5F84\uFF0C\u8BF7\u4ECE\u539F\u751F\u6D41\u6C34\u7EBF\u6838\u5BF9\u5E76\u8FD0\u884C");
+    const tokens = tokenize(source);
+    if (!tokens) {
+      return unknown;
+    }
+    const { code, literals } = tokens;
+    const restore = (body) => body.replace(/\x01(\d+)\x01/g, (_, n) => literals[Number(n)]);
+    const skippedTest = !targets2.test && !flags.has("INSTALLTEST") && verifiedAbsent.includes("INSTALLTEST") && restore(code).match(/\bINSTALLTEST\b/g)?.length === 1;
+    const missingPre = !flags.has("INSTALLPRE");
+    const preReferences = restore(code).match(/\bINSTALLPRE\b/g)?.length ?? 0;
+    let fixedPre;
+    const top = blocks(code);
+    if (top?.length !== 1 || top[0]?.header !== "pipeline") {
+      return unknown;
+    }
+    const sections = directives(top[0].body);
+    if (!sections || sections.filter((b) => b.header === "stages").length !== 1) {
+      return unknown;
+    }
+    const bindings2 = sections.filter((section) => section.header === "environment");
+    if (bindings2.length > 1) return unknown;
+    const environment = clusterEnvironment(bindings2[0]?.body ?? "", literals);
+    for (const section of sections) {
+      if (!["stages", "agent", "parameters", "options", "tools", "environment", "triggers"].includes(
+        section.header
+      )) {
+        return unknown;
+      }
+      if (section.header === "environment" && /\b(?:BRANCH|GITURL)\s*=/.test(section.body))
+        return reject("\u6D41\u6C34\u7EBF\u73AF\u5883\u53D8\u91CF\u8986\u76D6\u6784\u5EFA\u5206\u652F\u6216\u4ED3\u5E93\uFF0C\u65E0\u6CD5\u786E\u8BA4\u6784\u5EFA\u7248\u672C");
+      if (section.header === "environment" && releaseParam.test(restore(section.body))) {
+        const assignment = /(?:^|[\n;])[ \t]*INSTALLPRE\s*=\s*\x01(\d+)\x01[ \t]*(?=[;\r\n]|$)/.exec(
+          section.body
+        );
+        const literal = assignment && literals[Number(assignment[1])];
+        if (missingPre && fixedPre === void 0 && assignment && (literal === "true" || literal === "false") && !releaseParam.test(restore(section.body.replace(assignment[0], "")))) {
+          fixedPre = literal === "true";
+          continue;
+        }
+        return reject("\u6D41\u6C34\u7EBF\u73AF\u5883\u53D8\u91CF\u53EF\u80FD\u8986\u76D6\u53D1\u5E03\u5F00\u5173\uFF0C\u65E0\u6CD5\u9A8C\u8BC1\u53D1\u5E03\u76EE\u6807");
+      }
+    }
+    const stages = blocks(sections.find((b) => b.header === "stages").body);
+    if (!stages?.length) {
+      return unknown;
+    }
+    const deployStages = [];
+    const confirmed = /* @__PURE__ */ new Set();
+    const buildStages = [];
+    const scanStages = [];
+    const scans = /* @__PURE__ */ new Set();
+    const dependencyStages = [];
+    const skippedStages = [];
+    const names = /* @__PURE__ */ new Set();
+    let prePolicy;
+    for (const stage of stages) {
+      const header = /^stage\s*\(\s*\x01(\d+)\x01\s*\)$/.exec(stage.header);
+      const name = header && literals[Number(header[1])];
+      if (!name || name.length > 160 || /[\r\n$@]|:\/\//.test(name) || names.has(name)) {
+        return unknown;
+      }
+      names.add(name);
+      const parts = directives(stage.body);
+      if (!parts || parts.some((p) => !["steps", "when", "agent", "options", "tools"].includes(p.header)) || parts.filter((p) => p.header === "steps").length !== 1 || parts.filter((p) => p.header === "when").length > 1) {
+        return reject("\u65E0\u6CD5\u8BC6\u522B\u9636\u6BB5\u300C" + name + "\u300D\u7684\u6267\u884C\u6307\u4EE4\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u6838\u5BF9");
+      }
+      const when = parts.find((p) => p.header === "when")?.body ?? "";
+      const rawSteps = parts.find((p) => p.header === "steps").body;
+      if (checkoutConflict(rawSteps, literals, branch, remote))
+        return reject("\u6D41\u6C34\u7EBF\u660E\u786E\u68C0\u51FA\u7684\u4ED3\u5E93\u6216\u5206\u652F\u4E0E\u672C\u6B21\u9009\u62E9\u4E0D\u7B26\uFF0C\u8BF7\u6838\u5BF9\u68C0\u51FA\u6B65\u9AA4");
+      const steps2 = restore(rawSteps);
+      const frontend = frontendStage(name);
+      if (frontend) {
+        if (when.trim() || releaseCall.test(steps2) || releaseParam.test(steps2) || !verifyFrontendSteps(frontend, rawSteps, literals))
+          return reject(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${name}\u300D\u7684\u524D\u7AEF\u6784\u5EFA\u547D\u4EE4\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
+        if (frontend === "dependencies") dependencyStages.push(name);
+        continue;
+      }
+      const publishes = releaseName.test(name) || releaseCall.test(steps2) || releaseCall.test(restore(when)) || releaseParam.test(steps2) || releaseParam.test(restore(when));
+      const condition = /^\s*environment\s+name\s*:\s*\x01(\d+)\x01\s*,\s*value\s*:\s*\x01(\d+)\x01\s*;?\s*$/.exec(when);
+      const key = condition && literals[Number(condition[1])];
+      const trigger = condition && literals[Number(condition[2])];
+      if (!publishes) {
+        const scan = scanKey(name);
+        if (scan && requiredScans.has(scan)) {
+          if (parts.some((part) => part.header === "when") && (key !== scan || trigger !== requiredScans.get(scan)))
+            return reject(`\u65E0\u6CD5\u786E\u8BA4\u9636\u6BB5\u300C${name}\u300D\u4F1A\u6309\u672C\u6B21\u68C0\u67E5\u8BBE\u7F6E\u6267\u884C\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u6761\u4EF6`);
+          scanStages.push(name);
+          if (!/报告|report/i.test(name)) scans.add(scan);
+        } else if (buildName.test(name)) {
+          const skipArm = armDisabled && /arm/i.test(name) && key === "DOCKERARM" && trigger === "true";
+          if (!skipArm) buildStages.push(name);
+        } else if (!knownStep.test(name)) {
+          return reject(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${name}\u300D\u7684\u7528\u9014\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
+        }
+        continue;
+      }
+      if (missingPre && /发布|部署|deploy|rollout/i.test(name) && matchesTarget("INSTALLPRE", name, steps2, environment)) {
+        const unconditional = !parts.some((p) => p.header === "when");
+        const preGate = key === "INSTALLPRE" && trigger === "true";
+        const branchGate = key === "BRANCH" && branch && trigger && /^[\w./-]+$/.test(trigger) && !/\bBRANCH\s*=|\bBRANCH\s*:/.test(restore(code));
+        const expectedReferences = (preGate ? 1 : 0) + (fixedPre === void 0 ? 0 : 1);
+        if (prePolicy || preReferences !== expectedReferences || !(unconditional || preGate || branchGate)) {
+          return reject(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${name}\u300D\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u6761\u4EF6\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
+        }
+        const enabled2 = unconditional ? true : branchGate ? branch === trigger : fixedPre;
+        prePolicy = enabled2 === void 0 ? "conditional" : enabled2 ? "fixed" : "skipped";
+        if (targets2.pre) {
+          if (enabled2 === false)
+            return {
+              ...reject("\u5F53\u524D\u914D\u7F6E\u4F1A\u8DF3\u8FC7\u9884\u751F\u4EA7\u53D1\u5E03\uFF0C\u8BF7\u6838\u5BF9\u5206\u652F\u6216\u9009\u62E9\u5176\u4ED6\u6D41\u6C34\u7EBF"),
+              blockReason: "pre-unavailable"
+            };
+          deployStages.push(name);
+          confirmed.add("INSTALLPRE");
+        } else {
+          if (enabled2 === true) return reject("\u5F53\u524D\u6D41\u6C34\u7EBF\u4F1A\u81EA\u52A8\u53D1\u5E03\u5230\u9884\u751F\u4EA7\uFF0C\u65E0\u6CD5\u6309\u672C\u6B21\u8981\u6C42\u5173\u95ED\u53D1\u5E03");
+          if (enabled2 === void 0)
+            return reject("\u7F3A\u5C11 INSTALLPRE\uFF0C\u65E0\u6CD5\u786E\u8BA4\u672C\u6B21\u8FD0\u884C\u4F1A\u8DF3\u8FC7\u9884\u751F\u4EA7\u53D1\u5E03\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u6761\u4EF6");
+          skippedStages.push(name);
+        }
+        continue;
+      }
+      if (skippedTest && key === "INSTALLTEST" && trigger === "true" && name === "\u53D1\u5E03\u5230\u6D4B\u8BD5\u73AF\u5883") {
+        if (!matchesTarget(key, name, steps2, environment))
+          return reject("\u7F3A\u5C11 INSTALLTEST\uFF0C\u4E14\u6D4B\u8BD5\u53D1\u5E03\u9636\u6BB5\u6307\u5411\u7684\u96C6\u7FA4\u65E0\u6CD5\u6838\u5B9E\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u6838\u5BF9");
+        skippedStages.push(name);
+        continue;
+      }
+      if (!key || !flags.has(key) || !trigger || !/^true$/i.test(trigger)) {
+        return reject(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${name}\u300D\u7684\u53D1\u5E03\u6761\u4EF6\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
+      }
+      const selected = key === "INSTALLPRE" && targets2.pre || key === "INSTALLTEST" && targets2.test;
+      if (selected || flags.get(key) === trigger) {
+        if (!selected || flags.get(key) !== trigger || !matchesTarget(key, name, steps2, environment)) {
+          return reject(`\u9636\u6BB5\u300C${name}\u300D\u7684\u53D1\u5E03\u76EE\u6807\u4E0E\u672C\u6B21\u64CD\u4F5C\u4E0D\u7B26`);
+        }
+        confirmed.add(key);
+        deployStages.push(name);
+      } else {
+        skippedStages.push(name);
+      }
+    }
+    if (targets2.pre && !confirmed.has("INSTALLPRE")) {
+      return { ...reject("\u672A\u786E\u8BA4\u53EF\u6267\u884C\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u53D1\u5E03\u6761\u4EF6"), blockReason: "pre-unavailable" };
+    }
+    if (targets2.test && !confirmed.has("INSTALLTEST")) {
+      return reject("\u672A\u786E\u8BA4\u53EF\u6267\u884C\u7684\u72EC\u7ACB\u6D4B\u8BD5\u53D1\u5E03\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u53D1\u5E03\u6761\u4EF6");
+    }
+    if ((mode === "package" || !deployStages.length) && !buildStages.length) {
+      return reject("\u672A\u786E\u8BA4\u955C\u50CF\u6784\u5EFA\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u914D\u7F6E");
+    }
+    for (const key of requiredScans.keys()) {
+      if (!scans.has(key)) {
+        const name = key === "check-code" ? "SonarQube \u4EE3\u7801\u5206\u6790" : "Semgrep \u5B89\u5168\u626B\u63CF";
+        return reject(`\u5DF2\u5F00\u542F ${name}\uFF0C\u4F46\u672A\u786E\u8BA4\u5BF9\u5E94\u7684\u626B\u63CF\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u914D\u7F6E`);
+      }
+    }
+    return { deployStages, buildStages, skippedStages, dependencyStages, scanStages, prePolicy };
+  }
+
+  // src/kubesphere/mate/template.ts
+  var standardParams = /* @__PURE__ */ new Set([
+    "BRANCH",
+    "GITURL",
+    "DOMAIN",
+    "DOMAINTEST",
+    "Replicas",
+    "PORT",
+    "URLPATH",
+    "CMD",
+    "CMDTEST",
+    "DOCKERFILE",
+    "DOCKERFILEARM",
+    "DOCKERARM",
+    "check-code",
+    "semgrep-check"
+  ]);
+  var deploymentSwitch = /^(?:INSTALL|DEPLOY)_?[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/;
+  var disabledSwitch = /^(?:false|fale)$/i;
+  var enabled = /^true$/i;
+  function branchError(branch) {
+    if (!branch) {
+      return "\u8BF7\u8F93\u5165 Git \u5206\u652F";
+    }
+    if (!/^[\p{L}\p{N}_][\p{L}\p{N}_./-]*$/u.test(branch) || /^(?:(?:FETCH_|ORIG_|MERGE_|REBASE_|CHERRY_PICK_)?HEAD$|refs\/)/.test(branch) || branch.includes("..") || branch.endsWith(".") || branch.split("/").some((section) => !section || section.startsWith(".") || section.endsWith(".lock"))) {
+      return "\u5206\u652F\u540D\u65E0\u6548\uFF0C\u5FEB\u6377\u8FD0\u884C\u4EC5\u652F\u6301\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u4E0B\u5212\u7EBF\u3001\u77ED\u6A2A\u7EBF\u3001\u70B9\u548C\u659C\u6760\u7EC4\u6210\u7684\u5E38\u89C4\u5206\u652F\u540D";
+    }
+  }
+  function switchValue(param, on) {
+    if (param.kind === "boolean") {
+      return on;
+    }
+    const matches3 = on ? enabled : disabledSwitch;
+    if (param.kind === "choice") {
+      const choices = param.choices ?? [];
+      const canonical2 = String(on);
+      if (choices.includes(canonical2)) {
+        return canonical2;
+      }
+      return choices.find((value) => matches3.test(value));
+    }
+    if (param.kind === "string" && typeof param.value === "string") {
+      if (matches3.test(param.value)) {
+        return param.value;
+      }
+      if (enabled.test(param.value) || disabledSwitch.test(param.value)) {
+        return String(on);
+      }
+    }
+  }
+  var optionNames = {
+    pre: "INSTALLPRE",
+    test: "INSTALLTEST",
+    arm: "DOCKERARM",
+    sonar: "check-code",
+    semgrep: "semgrep-check"
+  };
+  var optionKeys = Object.keys(optionNames);
+  function runControls(params, options, checks) {
+    return optionKeys.flatMap((key) => {
+      const name = optionNames[key];
+      const param = params.find((p) => p.name === name);
+      if (!param || !validDefault(param)) return [];
+      const choices = [true, false].filter((on) => switchValue(param, on) !== void 0);
+      if (key === "pre" && options.pre && !choices.includes(true)) return [];
+      const raw = String(checks[name] ?? param.value);
+      const value = options[key] ?? (enabled.test(raw) ? true : disabledSwitch.test(raw) ? false : void 0);
+      return [{ key, choices, value }];
+    });
+  }
+  function validDefault(param) {
+    switch (param.kind) {
+      case "boolean":
+        return typeof param.value === "boolean";
+      case "choice":
+        return typeof param.value === "string" && !!param.choices?.includes(param.value);
+      case "string":
+      case "text":
+        return typeof param.value === "string";
+      default:
+        return false;
+    }
+  }
+  function requestedChecks(params, intent) {
+    const checks = {};
+    for (const [name, on] of [
+      ["check-code", intent.sonar],
+      ["semgrep-check", intent.semgrep]
+    ]) {
+      const param = params.find((p) => p.name === name);
+      if (!param && (!on || intent.fromPreferences)) continue;
+      const value = param && switchValue(param, on);
+      if (intent.fromPreferences) {
+        checks[name] = value ?? null;
+        continue;
+      }
+      if (value === void 0) return { error: `\u65E0\u6CD5\u6309\u8981\u6C42${on ? "\u5F00\u542F" : "\u5173\u95ED"}\u68C0\u67E5\u53C2\u6570 ${name}` };
+      checks[name] = value;
+    }
+    return { checks };
+  }
+  function makeTemplate(definitions, jenkinsfile, mode, branch, verifiedAbsent = [], checks = {}, options) {
+    const params = [];
+    const reject = (error) => ({ params: [], error, deployStages: [], buildStages: [] });
+    if (mode !== "package" && mode !== "deploy") {
+      return reject("\u8BF7\u9009\u62E9\u90E8\u7F72\u5230\u9884\u751F\u4EA7\u6216\u751F\u4EA7\u6253\u5305");
+    }
+    const selected = mode === "package" && !options ? "release" : branch;
+    const targets2 = options ?? defaultTargets(mode);
+    if (options) {
+      if (typeof options.pre !== "boolean" || typeof options.test !== "boolean" || Object.entries(options).some(([k, v]) => !Object.hasOwn(optionNames, k) || typeof v !== "boolean")) {
+        return reject("\u672C\u6B21\u8FD0\u884C\u7684\u5F00\u5173\u914D\u7F6E\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9");
+      }
+      for (const key of optionKeys) {
+        if (key === "pre" || options[key] === void 0 || key === "test" && !options.test) continue;
+        if ((key === "sonar" || key === "semgrep") && options[key] === false) continue;
+        if (!definitions.some((p) => p.name === optionNames[key])) {
+          return reject(`\u6D41\u6C34\u7EBF\u672A\u63D0\u4F9B ${optionNames[key]} \u53C2\u6570\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u8FD0\u884C\u914D\u7F6E`);
+        }
+      }
+    }
+    const reason2 = branchError(selected);
+    if (reason2) {
+      return reject(reason2);
+    }
+    const names = /* @__PURE__ */ new Set();
+    const switches = /* @__PURE__ */ new Map();
+    const requiredScans = /* @__PURE__ */ new Map();
+    for (const definition2 of definitions) {
+      const param = { ...definition2 };
+      const { name, kind } = param;
+      if (!/^[\w-]{1,80}$/.test(name)) return reject("\u6D41\u6C34\u7EBF\u542B\u672A\u652F\u6301\u7684\u53C2\u6570\u540D\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5BF9");
+      if (names.has(name)) {
+        return reject(`\u6D41\u6C34\u7EBF\u53C2\u6570 ${name} \u91CD\u590D\uFF0C\u65E0\u6CD5\u786E\u8BA4\u751F\u6548\u503C`);
+      }
+      names.add(name);
+      if (kind === "password" || /password|token|secret|credential|api.?key/i.test(name)) {
+        return reject("\u6D41\u6C34\u7EBF\u542B\u654F\u611F\u53C2\u6570\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C");
+      }
+      if (!standardParams.has(name) && !deploymentSwitch.test(name)) {
+        return reject(`\u5C1A\u672A\u6838\u5B9E\u53C2\u6570 ${name} \u7684\u7528\u9014\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
+      }
+      if (!validDefault(param)) {
+        return reject(`\u53C2\u6570 ${name} \u7684\u7C7B\u578B\u3001\u9ED8\u8BA4\u503C\u6216\u9009\u9879\u4E0E\u5B9A\u4E49\u4E0D\u7B26`);
+      }
+      if (name === "BRANCH") {
+        if (kind !== "string" && (kind !== "choice" || !param.choices?.includes(selected))) {
+          return reject(`\u6D41\u6C34\u7EBF\u4E0D\u652F\u6301\u6240\u9009\u5206\u652F ${selected}`);
+        }
+        param.value = selected;
+      }
+      const optionKey = optionKeys.find((key) => optionNames[key] === name);
+      const override = optionKey && !deploymentSwitch.test(name) ? options?.[optionKey] : void 0;
+      if (override !== void 0) {
+        const value = switchValue(param, override);
+        if (value === void 0) {
+          return reject(`\u53C2\u6570 ${name} \u4E0D\u652F\u6301${override ? "\u5F00\u542F" : "\u5173\u95ED"}\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9`);
+        }
+        param.value = value;
+      } else if (name === "check-code" || name === "semgrep-check") {
+        const selectedCheck = checks[name];
+        const off = switchValue(param, false);
+        if (kind === "string" && typeof off === "string") {
+          const on = switchValue(param, true);
+          if (typeof on === "string") param.choices = [on, off];
+        }
+        if (selectedCheck === void 0) {
+          param.value = off ?? param.value;
+        } else if (selectedCheck !== null) {
+          const valid = kind === "boolean" && typeof selectedCheck === "boolean" || (kind === "choice" || kind === "string") && typeof selectedCheck === "string" && param.choices?.includes(selectedCheck);
+          if (!valid) return reject(`\u68C0\u67E5\u53C2\u6570 ${name} \u7684\u9009\u9879\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u5237\u65B0\u53C2\u6570`);
+          param.value = selectedCheck;
+        }
+      }
+      if ((name === "check-code" || name === "semgrep-check") && enabled.test(String(param.value))) {
+        requiredScans.set(name, String(param.value));
+      }
+      if (deploymentSwitch.test(name)) {
+        const on = name === "INSTALLPRE" && targets2.pre || name === "INSTALLTEST" && targets2.test;
+        const value = switchValue(param, on);
+        if (value === void 0) {
+          if (name === "INSTALLPRE" && on)
+            return {
+              ...reject("\u5F53\u524D\u6D41\u6C34\u7EBF\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u5F00\u5173\uFF08INSTALLPRE\uFF09\u6CA1\u6709\u53EF\u7528\u7684\u5F00\u542F\u9009\u9879"),
+              blockReason: "pre-unavailable"
+            };
+          return reject(`\u53C2\u6570 ${name} \u7F3A\u5C11\u53EF\u786E\u8BA4\u7684${on ? "\u5F00\u542F" : "\u5173\u95ED"}\u9009\u9879`);
+        }
+        param.value = value;
+        switches.set(name, String(value));
+      }
+      params.push(param);
+    }
+    if (!names.has("BRANCH")) {
+      return reject("\u6D41\u6C34\u7EBF\u672A\u63D0\u4F9B BRANCH \u53C2\u6570\uFF0C\u65E0\u6CD5\u6307\u5B9A\u6784\u5EFA\u5206\u652F");
+    }
+    const arm = params.find((p) => p.name === "DOCKERARM");
+    const armDisabled = arm !== void 0 && disabledSwitch.test(String(arm.value));
+    const result = inspectStages(
+      jenkinsfile,
+      switches,
+      mode,
+      verifiedAbsent,
+      armDisabled,
+      targets2,
+      selected,
+      requiredScans,
+      String(params.find((p) => p.name === "GITURL")?.value ?? "").trim()
+    );
+    return { params: result.error ? [] : params, ...result };
+  }
+
+  // src/kubesphere/mate/login.ts
+  function isLoginPage(url) {
+    if (!url?.startsWith(ORIGIN + "/")) return false;
+    const { pathname, hash: hash2 } = new URL(url);
+    return /^\/login\/?$/i.test(pathname) || /^#\/login(?:[/?]|$)/i.test(hash2);
+  }
+  async function activeLoginTab() {
+    const target2 = await lastNormalWindow();
+    if (target2?.id === void 0 || target2.state === "minimized") return;
+    const tabs = await chrome.tabs.query({ active: true, windowId: target2.id, url: ORIGIN + "/*" });
+    return tabs.find((tab) => isLoginPage(tab.url));
+  }
+  var opening;
+  function startDingTalk() {
+    opening ??= openEntry().finally(() => {
+      opening = void 0;
+    });
+    return opening;
+  }
+  function hasReceiver(id) {
+    return pageRequest(id, { action: "ks-login-ready" }, 1e3).catch(() => false);
+  }
+  async function openEntry() {
+    const existing = await activeLoginTab();
+    let id = existing?.id;
+    if (existing && id !== void 0 && await hasReceiver(id)) {
+      await chrome.windows.update(existing.windowId, { focused: true });
+    } else {
+      id = (await openConsoleTab(ORIGIN + "/")).id;
+    }
+    if (id === void 0) throw new KsError("\u65E0\u6CD5\u6253\u5F00 KubeSphere \u767B\u5F55\u9875\uFF0C\u8BF7\u4ECE\u63A7\u5236\u53F0\u767B\u5F55");
+    const deadline = Date.now() + POLICY.loginEntryWait;
+    while (Date.now() < deadline) {
+      const tab = await chrome.tabs.get(id).catch(() => void 0);
+      if (!tab || !tab.active) return "closed";
+      if (tab.status === "complete" && !tab.pendingUrl && tab.url?.startsWith(ORIGIN + "/") && await hasReceiver(id)) {
+        if (!isLoginPage(tab.url) && new URL(tab.url).pathname !== "/") return "console";
+        const result = await pageRequest(id, { action: "ks-dingtalk" }, 2e3).catch(
+          () => void 0
+        );
+        if (result !== "waiting") return result ?? "manual";
+      }
+      await new Promise((resolve2) => setTimeout(resolve2, 250));
+    }
+    return "manual";
+  }
+
+  // src/kubesphere/mate/sessionHealth.ts
+  var verifying = /* @__PURE__ */ new Map();
+  function pruneSessionHistory(state) {
+    const now = Date.now();
+    const recent = (at) => Number.isSafeInteger(at) && at > now - KEEP_ALIVE.historyMs && at <= now;
+    const last = state.keepAliveResult;
+    if (last && !recent(last.at)) delete state.keepAliveResult;
+    const retry = state.keepAliveRetry;
+    if (retry && (!state.keepAlive.enabled || !recent(retry.startedAt) || !Number.isSafeInteger(retry.nextAt) || retry.nextAt < retry.startedAt || retry.nextAt > now + Math.max(...KEEP_ALIVE.retryDelaysMs) || !Array.isArray(retry.responses) || !retry.responses.length || retry.responses.length > KEEP_ALIVE.retryDelaysMs.length || !retry.responses.every((item) => typeof item === "string") || !["timer", "startup", "wake"].includes(retry.source))) {
+      delete state.keepAliveRetry;
+    }
+    if (!Array.isArray(state.keepAliveHistory)) {
+      state.keepAliveHistory = last && recent(last.at) ? [{ source: "legacy", at: last.at, status: last.status }] : [];
+    } else {
+      state.keepAliveHistory = state.keepAliveHistory.filter((record) => recent(record?.at));
+    }
+    if (state.connection === "recovering") {
+      const pending = pendingRecovery(state);
+      if (!state.keepAlive.enabled || !pending?.nextAt || !KEEP_ALIVE.recoveryOffsetsMs.some((offset) => pending.at + offset === pending.nextAt)) {
+        expireSession(state, "\u4F1A\u8BDD\u590D\u6838\u5DF2\u4E2D\u65AD\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5\u6216\u767B\u5F55 KubeSphere");
+      }
+    }
+  }
+  function pendingRecovery(state) {
+    if (state.connection === "recovering")
+      return state.keepAliveHistory?.find((row) => row.status === "recovering");
+  }
+  function finishRecovery(state, record, status, reason2) {
+    delete record.nextAt;
+    record.status = status;
+    record.reason = reason2;
+    record.durationMs = Math.max(0, Date.now() - record.at);
+    if (status === "recovered") record.recoveredAt = state.lastSync;
+    if (state.keepAliveResult?.status === "recovering" && state.keepAliveResult.at === record.at) {
+      state.keepAliveResult = { at: Date.now(), status };
+    }
+  }
+  function expireSession(state, reason2, confirmed = true) {
+    const pending = pendingRecovery(state);
+    if (pending) finishRecovery(state, pending, confirmed ? "login" : "uncertain", reason2);
+    state.connection = confirmed ? "login" : "error";
+    state.warning = confirmed ? "\u8BF7\u767B\u5F55 KubeSphere\uFF0C\u767B\u5F55\u540E\u5C06\u81EA\u52A8\u540C\u6B65\u670D\u52A1\u3002" : reason2;
+  }
+  function linkSessionRecovery(state) {
+    const pending = pendingRecovery(state);
+    if (pending) {
+      finishRecovery(state, pending, "recovered", "\u6B64\u524D\u670D\u52A1\u7AEF\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u73B0\u5DF2\u91CD\u65B0\u540C\u6B65\u670D\u52A1");
+    } else if (state.connection === "login" || state.connection === "error") {
+      const status = state.connection === "login" ? "login" : "uncertain";
+      const login = state.keepAliveHistory?.find((row) => row.status === status);
+      if (login && !login.recoveredAt && login.at <= state.lastSync) login.recoveredAt = state.lastSync;
+      if (state.keepAliveResult?.status === status)
+        state.keepAliveResult = { at: state.lastSync, status: "recovered" };
+    }
+  }
+  function recordSession(state, event, stale = false) {
+    if (!stale) {
+      if (pendingRecovery(state)) return;
+      if (event.status === "recovering") {
+        if (state.keepAlive.enabled && state.connection !== "login") {
+          delete state.keepAliveRetry;
+          state.connection = "recovering";
+          state.warning = "\u6B63\u5728\u590D\u6838 KubeSphere \u4F1A\u8BDD\uFF0C\u6682\u65F6\u65E0\u6CD5\u63D0\u4EA4\u90E8\u7F72\u6216\u6253\u5305\u3002\u5DF2\u63D0\u4EA4\u7684\u4EFB\u52A1\u4F1A\u4FDD\u7559\u3002";
+          event.nextAt = event.at + KEEP_ALIVE.recoveryOffsetsMs[0];
+          event.responses ??= [event.response ?? "\u672A\u627E\u5230\u4F1A\u8BDD\u4EE4\u724C"];
+          event.retryCount ??= 0;
+          event.reason = "\u670D\u52A1\u7AEF\u6682\u65F6\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u6B63\u5728\u7B49\u5F85\u63A7\u5236\u53F0\u6062\u590D";
+        } else {
+          event.status = "login";
+        }
+      }
+      if (event.status === "login") expireSession(state, event.reason ?? "\u767B\u5F55\u5DF2\u5931\u6548");
+    }
+    if (!state.keepAlive.enabled) return;
+    const history2 = state.keepAliveHistory ??= [];
+    if (event.source === "timer" || event.source === "startup" || event.source === "wake") {
+      if (!stale) state.keepAliveResult = { at: event.at, status: event.status };
+    } else if (event.status !== "recovering" && history2.some(
+      (entry) => !entry.recoveredAt && event.at - entry.at < 6e4 && entry.source === event.source && entry.status === event.status && entry.response === event.response && entry.reason === event.reason
+    )) {
+      return;
+    }
+    history2.unshift(
+      stale ? { ...event, status: "superseded", reason: "\u4F1A\u8BDD\u5DF2\u66F4\u65B0\uFF0C\u672C\u6B21\u7ED3\u679C\u672A\u7528\u4E8E\u5224\u65AD\u767B\u5F55\u72B6\u6001" } : event
+    );
+  }
+  function responseLabel(reply) {
+    switch (reply.issue) {
+      case "redirect":
+        return "\u91CD\u5B9A\u5411";
+      case "html":
+        return "\u8FD4\u56DE\u7F51\u9875";
+      case "invalid":
+        return "\u683C\u5F0F\u5F02\u5E38";
+      case "network":
+        return "\u7F51\u7EDC\u5F02\u5E38";
+      case "timeout":
+        return "\u8D85\u65F6";
+    }
+    if (!Number.isInteger(reply.status) || reply.status < 100 || reply.status > 599) return "\u65E0\u6709\u6548\u72B6\u6001\u7801";
+    return (reply.issue === "business" ? "\u63A5\u53E3 " : "HTTP ") + reply.status;
+  }
+  function isPage(reply) {
+    return reply.issue === "redirect" || reply.issue === "html";
+  }
+  function failureReason(failure2) {
+    switch (failure2) {
+      case "expired":
+        return "JWT \u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere";
+      case "revoked":
+        return "\u670D\u52A1\u7AEF\u5DF2\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere";
+      case "grant":
+        return "\u670D\u52A1\u7AEF\u62D2\u7EDD\u7EED\u7B7E\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere";
+    }
+  }
+  async function queryIdentity(project, directoryValid = false) {
+    const reply = await readReply("/oauth/userinfo");
+    const response = responseLabel(reply);
+    const success = reply.status >= 200 && reply.status < 300;
+    const valid = success && !!string(object(reply.data).sub).trim();
+    const conflict = directoryValid && reply.status === 401 && !reply.authFailure;
+    if (project && (isPage(reply) || reply.status === 404 || success && !valid || conflict)) {
+      const probe = await pingProject(project);
+      const expired2 = !!probe.authFailure || probe.status === 401 && !isPage(probe);
+      const reason3 = probe.authFailure ? failureReason(probe.authFailure) : probe.valid ? "\u5DF2\u901A\u8FC7\u9879\u76EE\u63A5\u53E3\u786E\u8BA4\u767B\u5F55\u72B6\u6001" : expired2 ? "\u9879\u76EE\u63A5\u53E3\u786E\u8BA4\u9700\u8981\u767B\u5F55" : "\u9879\u76EE\u63A5\u53E3\u672A\u80FD\u786E\u8BA4\u767B\u5F55\u72B6\u6001";
+      return {
+        valid: probe.valid,
+        expired: expired2,
+        failure: probe.authFailure,
+        denied: probe.status === 403,
+        response: response + " \u2192 \u9879\u76EE " + responseLabel(probe),
+        reason: reason3,
+        page: isPage(probe) || isPage(reply)
+      };
+    }
+    const expired = !!reply.authFailure || reply.status === 401 && !isPage(reply);
+    let reason2 = "\u8EAB\u4EFD\u63A5\u53E3\u672A\u80FD\u786E\u8BA4\u767B\u5F55\u72B6\u6001";
+    if (valid) reason2 = "\u8EAB\u4EFD\u590D\u6838\u901A\u8FC7";
+    else if (reply.authFailure) reason2 = failureReason(reply.authFailure);
+    else if (expired) reason2 = "\u8EAB\u4EFD\u63A5\u53E3\u786E\u8BA4\u9700\u8981\u767B\u5F55";
+    else if (success) reason2 = "\u8EAB\u4EFD\u54CD\u5E94\u7F3A\u5C11\u6709\u6548\u7528\u6237\u6807\u8BC6";
+    return {
+      valid,
+      expired,
+      failure: reply.authFailure,
+      denied: reply.status === 403,
+      response,
+      reason: reason2,
+      page: isPage(reply)
+    };
+  }
+  function verifyIdentity(project, directoryValid = false) {
+    const key = project ? project.cluster + "/" + project.projectId + "/" + directoryValid : "";
+    const active = verifying.get(key);
+    if (active) return active;
+    const check2 = queryIdentity(project, directoryValid).finally(() => verifying.delete(key));
+    verifying.set(key, check2);
+    return check2;
+  }
+  async function verifySignal(source, project) {
+    const identity = await verifyIdentity(project);
+    const loginPage = source === "console";
+    const denied = loginPage && identity.denied;
+    return {
+      at: Date.now(),
+      source,
+      status: denied ? "login" : identityStatus(identity),
+      response: identity.response,
+      reason: denied ? "\u63A7\u5236\u53F0\u663E\u793A\u767B\u5F55\u9875\uFF0C\u8EAB\u4EFD\u63A5\u53E3\u62D2\u7EDD\u8BBF\u95EE" : (loginPage ? "\u68C0\u6D4B\u5230\u767B\u5F55\u9875\uFF0C" : "\u8BF7\u6C42\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C") + identity.reason
+    };
+  }
+  function identityStatus(identity) {
+    if (identity.valid) return "ok";
+    if (identity.failure === "revoked") return "recovering";
+    return identity.expired ? "login" : "error";
+  }
+
+  // src/kubesphere/mate/store.ts
+  var initial2 = {
+    projects: DEFAULT_PROJECTS,
+    pinnedProjects: [],
+    automaticProjects: [],
+    services: [],
+    workloads: [],
+    batches: [],
+    theme: "system",
+    keepAlive: {
+      enabled: false,
+      minutes: KEEP_ALIVE.minutes,
+      notifyOnExpiry: KEEP_ALIVE.notifyOnExpiry
+    },
+    lastSync: 0,
+    connection: "pending",
+    warning: "",
+    openMode: "dock",
+    pipelineChecks: normalizePipelineChecks()
+  };
+  function validKeepAlive(value) {
+    return typeof value?.enabled === "boolean" && Number.isInteger(value.minutes) && value.minutes >= KEEP_ALIVE.minMinutes && value.minutes <= KEEP_ALIVE.maxMinutes && (value.notifyOnExpiry === void 0 || typeof value.notifyOnExpiry === "boolean");
+  }
+  async function read() {
+    const data = await chrome.storage.local.get("mate");
+    const state = data.mate ?? structuredClone(initial2);
+    state.openMode = normalizeOpenMode(state.openMode);
+    state.pipelineChecks = normalizePipelineChecks(state.pipelineChecks);
+    if (!Array.isArray(state.pinnedProjects)) {
+      state.pinnedProjects = [];
+      state.lastSync = 0;
+    }
+    state.automaticProjects ??= [];
+    state.projects = state.projects.filter((p) => p.cluster === DEFAULT_CLUSTER);
+    state.services = state.services.filter(isRunnable);
+    state.workloads = state.workloads.filter((w) => w.cluster === DEFAULT_CLUSTER);
+    state.pinnedProjects = state.pinnedProjects.filter((key) => key.startsWith(DEFAULT_CLUSTER + ":"));
+    state.automaticProjects = state.automaticProjects.filter((key) => key.startsWith(DEFAULT_CLUSTER + ":"));
+    const saved = state.keepAlive;
+    if (!validKeepAlive(saved)) {
+      state.keepAlive = { ...initial2.keepAlive, enabled: saved === void 0 ? KEEP_ALIVE.enabled : false };
+    }
+    state.keepAlive.notifyOnExpiry ??= KEEP_ALIVE.notifyOnExpiry;
+    pruneSessionHistory(state);
+    if (state.services.some((svc) => !svc.workload && !svc.workloadMode)) {
+      state.services = matchServiceWorkloads(state.services, state.workloads);
+    }
+    return state;
+  }
+  var tail = Promise.resolve();
+  function expireAccount(state) {
+    state.accountEpoch = crypto.randomUUID();
+    delete state.accountSubject;
+    delete state.accountPageSubject;
+  }
+  function rememberAccount(state, digest) {
+    if (state.accountSubject !== void 0 && state.accountSubject !== digest) expireAccount(state);
+    state.accountSubject = digest;
+    state.accountEpoch ??= crypto.randomUUID();
+  }
+  function expireRunAccount(epoch) {
+    return change((state) => {
+      if (state.accountEpoch === epoch) expireAccount(state);
+    });
+  }
+  async function observeAccount(subject, pageEpoch) {
+    const before = await read();
+    const known = (s) => s.accountSubject || s.accountPageSubject;
+    const previous = known(before);
+    if (previous === subject || !previous && (!pageEpoch || !subject)) return;
+    await change((s) => {
+      if (s.accountEpoch !== (pageEpoch ?? before.accountEpoch)) return;
+      if (known(s) && known(s) !== subject) expireAccount(s);
+      else if (pageEpoch && !s.accountSubject && subject) s.accountPageSubject = subject;
+    });
+  }
+  async function runAccount(deadline, page) {
+    const before = page ? { accountEpoch: page.epoch, accountSubject: void 0 } : await read();
+    let subject;
+    try {
+      subject = await runIdentity(deadline, page?.id);
+    } catch (e) {
+      if (e instanceof KsError && e.code === 401) await expireRunAccount(before.accountEpoch);
+      throw e;
+    }
+    if (page) {
+      await observeAccount(subject, page.epoch);
+      return { subject, epoch: page.epoch };
+    }
+    let epoch = before.accountEpoch;
+    if (!epoch || before.accountSubject !== subject) {
+      await change((state) => {
+        if (state.accountEpoch !== before.accountEpoch && state.accountSubject !== subject)
+          throw new KsError("\u6838\u5BF9\u671F\u95F4\u767B\u5F55\u8D26\u53F7\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
+        rememberAccount(state, subject);
+        epoch = state.accountEpoch;
+      });
+    }
+    if (!epoch) throw new KsError("\u65E0\u6CD5\u6838\u5BF9\u767B\u5F55\u4F1A\u8BDD\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
+    return { subject, epoch };
+  }
+  function change(fn) {
+    const save2 = tail.then(async () => {
+      const state = await read();
+      const before = state.connection;
+      fn(state);
+      if (before !== state.connection && ["login", "denied", "recovering"].includes(state.connection))
+        expireAccount(state);
+      const live = (b) => b.noticePending || b.tasks.some((t) => isActive(t.phase) || t.readinessUntil || t.noticePending);
+      const completed2 = state.batches.filter((b) => !live(b)).sort((a, b) => (b.finished ?? b.started) - (a.finished ?? a.started));
+      const retained = new Set(completed2.slice(0, POLICY.historyLimit));
+      state.batches = state.batches.filter((b) => live(b) || retained.has(b));
+      await chrome.storage.local.set({ mate: state });
+    });
+    tail = save2.catch(() => {
+    });
+    return save2;
+  }
+  var tasksOf = (s) => s.batches.flatMap((b) => b.tasks);
+  async function checkLoginSignal(source) {
+    const before = await read();
+    if (before.connection === "recovering" && source !== "sync") return "recovering";
+    const event = await verifySignal(source, before.projects[0]);
+    await change((state) => {
+      if (state.connection !== before.connection || state.lastSync !== before.lastSync) return;
+      recordSession(state, event);
+      if (event.status === "error" && source === "sync" && state.connection !== "login" && !pendingRecovery(state)) {
+        if (state.connection === "pending") state.connection = "error";
+        state.warning = "\u65E0\u6CD5\u6838\u5B9E\u76EE\u5F55\u8BBF\u95EE\u72B6\u6001\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0\u3002";
+      }
+    });
+    return event.status;
+  }
+  var activeSync = null;
+  function sync() {
+    if (!activeSync)
+      activeSync = syncAll().finally(() => {
+        activeSync = null;
+      });
+    return activeSync;
+  }
+  async function syncAfterLogin() {
+    if (activeSync) await activeSync;
+    return sync();
+  }
+  var scopeKey = (p) => p.cluster + ":" + p.workspace;
+  async function syncDirectory(warnings) {
+    const known = (await read()).projects;
+    const scopes = [...new Map(known.map((p) => [scopeKey(p), p])).values()];
+    const complete = /* @__PURE__ */ new Set();
+    const entries = await parallel(scopes, async (scope) => {
+      try {
+        const { projects, skipped: skipped2 } = await discoverProjects(scope);
+        if (skipped2) warnings.push(scope.workspace + " \u6709 " + skipped2 + " \u4E2A\u547D\u540D\u7A7A\u95F4\u7684\u6807\u8BC6\u6216\u5F52\u5C5E\u5F02\u5E38");
+        else complete.add(scopeKey(scope));
+        return projects;
+      } catch (e) {
+        if (e instanceof KsError && e.code === 401) throw e;
+        warnings.push(scope.workspace + " \u547D\u540D\u7A7A\u95F4\u76EE\u5F55\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u4F7F\u7528\u672C\u5730\u5217\u8868\u3002" + describeError(e));
+        return [];
+      }
+    });
+    const found = new Map(entries.flat().map((p) => [projectKey(p), p]));
+    await change((s) => {
+      const automatic = new Set(s.automaticProjects);
+      const projects = /* @__PURE__ */ new Map();
+      for (const saved of s.projects) {
+        const key = projectKey(saved);
+        const remote = found.get(key);
+        if (automatic.has(key) && complete.has(scopeKey(saved)) && !remote) {
+          automatic.delete(key);
+          continue;
+        }
+        projects.set(
+          key,
+          remote ? { ...remote, project: automatic.has(key) ? remote.project : saved.project } : saved
+        );
+      }
+      for (const [key, p] of found) {
+        if (projects.has(key)) continue;
+        projects.set(key, p);
+        automatic.add(key);
+      }
+      s.projects = [...projects.values()];
+      s.automaticProjects = [...automatic];
+      const removed = s.services.filter((svc) => !projects.has(projectKey(svc)));
+      if (removed.length) s.inactiveServices = mergeServices(removed, s.inactiveServices ?? []);
+      s.services = s.services.filter((svc) => projects.has(projectKey(svc))).map((svc) => ({ ...svc, ...projects.get(projectKey(svc)) }));
+    });
+    return (await read()).projects;
+  }
+  async function syncAll() {
+    const before = await read();
+    const warnings = [];
+    let projects;
+    try {
+      projects = await syncDirectory(warnings);
+    } catch (e) {
+      if (!(e instanceof KsError && e.code === 401)) throw e;
+      if (await checkLoginSignal("sync") !== "ok") return;
+      warnings.push("\u547D\u540D\u7A7A\u95F4\u76EE\u5F55\u8BBF\u95EE\u53D7\u9650\uFF0C\u5DF2\u4F7F\u7528\u672C\u5730\u5217\u8868\u3002");
+      projects = (await read()).projects;
+    }
+    const clusters = [...new Set(projects.map((p) => p.cluster))];
+    let denied = 0, login = false, success = 0;
+    const results = await parallel(projects, async (p) => {
+      try {
+        const rows = await discover(p);
+        success++;
+        return rows;
+      } catch (e) {
+        const unauthorized = e instanceof KsError && e.code === 401;
+        if (unauthorized) login = true;
+        if (e instanceof KsError && e.code === 403) denied++;
+        warnings.push(
+          p.project + " \xB7 " + (unauthorized ? "\u9879\u76EE\u8BA4\u8BC1\u5931\u8D25" : describeError(e)) + "\uFF0C\u6682\u4E0D\u4F7F\u7528\u8BE5\u9879\u76EE\u7F13\u5B58"
+        );
+        return [];
+      }
+    });
+    const groups = clusters.flatMap(
+      (cluster) => ["deployments", "statefulsets", "daemonsets"].map((kind) => ({ cluster, kind }))
+    );
+    const assets = success ? await parallel(groups, async ({ cluster, kind }) => {
+      try {
+        return await resources(cluster, kind);
+      } catch (e) {
+        const unauthorized = e instanceof KsError && e.code === 401;
+        if (unauthorized) login = true;
+        if (kind === "deployments")
+          warnings.push(cluster + " \u5DE5\u4F5C\u8D1F\u8F7D \xB7 " + (unauthorized ? "\u8BA4\u8BC1\u5931\u8D25" : describeError(e)));
+        return void 0;
+      }
+    }) : [];
+    const restricted = projects.length > 0 && denied === projects.length;
+    const signal = login ? "sync" : restricted && await activeLoginTab() ? "console" : null;
+    const event = signal && await verifySignal(signal, projects[0]);
+    const subject = success ? await runIdentity().catch(() => void 0) : void 0;
+    await change((s) => {
+      if (pendingRecovery(s)?.at !== pendingRecovery(before)?.at || s.lastSync !== before.lastSync) return;
+      if (s.connection === "login" && before.connection !== "login") return;
+      if (event) {
+        recordSession(s, event);
+        if (event.status === "login" || event.status === "recovering") return;
+      }
+      if (pendingRecovery(s) && (!success || event && event.status !== "ok")) return;
+      if (success) {
+        s.lastSync = Date.now();
+        linkSessionRecovery(s);
+        if (before.accountEpoch === s.accountEpoch) {
+          if (subject !== void 0) rememberAccount(s, subject);
+          else if (s.accountSubject !== void 0) expireAccount(s);
+        }
+      }
+      s.connection = success ? "online" : restricted ? "denied" : "error";
+      s.warning = restricted ? "\u65E0\u6CD5\u8BBF\u95EE\u5DF2\u914D\u7F6E\u7684\u9879\u76EE\u3002\u8BF7\u5148\u767B\u5F55\uFF0C\u82E5\u5DF2\u767B\u5F55\u8BF7\u6838\u5BF9\u9879\u76EE\u6743\u9650\u3002" : [...new Set(warnings)].join("\u3002");
+      const current = new Map(s.projects.map((p) => [projectKey(p), p]));
+      const queried = new Set(projects.map(projectKey));
+      const rows = results.flat().filter((row) => current.has(projectKey(row)));
+      const discovered = new Map(rows.map((row) => [row.id, row]));
+      const active = new Set(rows.map((row) => row.id));
+      const saved = mergeServices(s.services, s.inactiveServices ?? []);
+      const inactive = (svc) => !active.has(svc.id) && (queried.has(projectKey(svc)) || !current.has(projectKey(svc)));
+      s.inactiveServices = saved.filter(inactive);
+      s.services = mergeServices(
+        saved.filter((svc) => !inactive(svc)),
+        rows
+      ).map((svc) => {
+        const fresh = discovered.get(svc.id);
+        return { ...svc, ...current.get(projectKey(svc)), ...fresh && { repository: fresh.repository } };
+      });
+      if (success) {
+        s.workloads = groups.flatMap(
+          ({ cluster, kind }, i) => assets[i] ?? s.workloads.filter((item) => item.cluster === cluster && item.kind === kind)
+        );
+        s.services = matchServiceWorkloads(s.services, s.workloads);
+      }
+    });
+  }
+
+  // src/kubesphere/mate/planner.ts
+  var canonical = (values) => Object.entries(values).sort(([a], [b]) => a.localeCompare(b));
+  var fingerprint = (values, file, configuration) => hash(configuration ? [canonical(values), file, configuration] : [canonical(values), file]);
+  var materialize = (params) => Object.fromEntries(params.map((p) => [p.name, String(p.value)]));
+  async function resolveTemplate(draft, d, intent, records, deadline, submitting = false) {
+    const { service: s, mode } = draft;
+    assertRunnable(s);
+    const branch = mode === "package" && !draft.options ? "release" : draft.branch.trim();
+    const params = d.params;
+    const selected = intent && requestedChecks(params, intent);
+    if (selected?.error) throw new KsError(selected.error, 422);
+    const checks = { ...selected?.checks ?? draft.checks };
+    const targets2 = draft.options ?? defaultTargets(mode);
+    const missingTest = !targets2.test && d.file.includes("INSTALLTEST") && !params.some((p) => p.name === "INSTALLTEST");
+    const resolve2 = (verified2) => makeTemplate(params, d.file, mode, branch, verified2, checks, draft.options);
+    let template = resolve2([]);
+    const probe = template.error && missingTest ? resolve2(["INSTALLTEST"]) : void 0;
+    if (probe && !probe.error) {
+      const until = deadline ?? Date.now() + POLICY.evidenceTimeout;
+      const recent = records ?? (await historyPage(s, 1, until, submitting)).records;
+      const switches = (values2) => JSON.stringify(canonical(values2).filter(([key]) => /^(?:INSTALL|DEPLOY)/i.test(key)));
+      const expected = switches(materialize(probe.params));
+      const matching = recent.filter(
+        (r) => !isActive(r.phase) && r.jenkinsfile === d.file && r.values.BRANCH === branch && switches(r.values) === expected
+      ).sort((a, b) => b.created - a.created);
+      const latest2 = matching[0];
+      const ambiguous = matching.length > 1 && (matching.some((r) => !r.created) || latest2?.created === matching[1]?.created);
+      template.error = "\u7F3A\u5C11 INSTALLTEST\uFF0C\u65E0\u6CD5\u4ECE\u6700\u8FD1\u4E00\u6B21\u540C\u914D\u7F6E\u8FD0\u884C\u786E\u8BA4\u6D4B\u8BD5\u53D1\u5E03\u5DF2\u8DF3\u8FC7\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u6838\u5BF9";
+      if (latest2?.phase === "success" && !latest2.invalidParameters && !ambiguous) {
+        const stages = await nodes(s, latest2.runName, until, submitting);
+        const test = stages.filter((n) => n.name === "\u53D1\u5E03\u5230\u6D4B\u8BD5\u73AF\u5883");
+        if (test.length === 1 && skipped(test[0])) template = { ...probe, reliesOnTestHistory: true };
+      }
+    }
+    for (const p of template.params) {
+      if (p.name === "check-code" && draft.options?.sonar !== void 0 || p.name === "semgrep-check" && draft.options?.semgrep !== void 0)
+        checks[p.name] = p.value;
+    }
+    const values = materialize(template.params);
+    const w = s.workload;
+    const configuration = await hash([
+      s.id,
+      s.workspace,
+      s.namespace,
+      w?.kind,
+      w?.namespace,
+      w?.name,
+      d.uid,
+      params
+    ]);
+    const signature = await fingerprint(values, d.file, configuration);
+    return { branch, checks, template, values, configuration, signature };
+  }
+  async function plan(draft, intent) {
+    const { service: s } = draft;
+    assertRunnable(s);
+    const deadline = Date.now() + POLICY.prepareTimeout;
+    const account = await runAccount(deadline);
+    const [d, history2] = await Promise.all([
+      details(s, deadline, true),
+      draft.mode === "package" ? void 0 : submissionHistory(s, deadline)
+    ]);
+    const { branch, checks, template, values, configuration, signature } = await resolveTemplate(
+      draft,
+      d,
+      intent,
+      history2,
+      deadline,
+      true
+    );
+    const params = d.params;
+    const expected = JSON.stringify(canonical(values));
+    const matches3 = (r) => !r.invalidParameters && r.jenkinsfile === d.file && JSON.stringify(canonical(r.values)) === expected;
+    const records = history2 ?? await submissionHistory(s, deadline, { packageMatch: matches3 });
+    const active = records.filter((r) => isActive(r.phase));
+    const duplicate = active.length === 1 && matches3(active[0]) ? active[0] : void 0;
+    const conflict = active.length && !duplicate ? "\u6B64\u6D41\u6C34\u7EBF\u6709\u5176\u4ED6\u5728\u9014\u8FD0\u884C\u6216\u53C2\u6570\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u8BB0\u5F55" : void 0;
+    const branchField = params.find((p) => p.name === "BRANCH");
+    const branches = branchField?.choices ?? [];
+    const preview = {
+      ...draft,
+      checks,
+      branch,
+      branches,
+      controls: draft.options ? runControls(template.error ? params : template.params, draft.options, checks) : void 0,
+      params: template.params.map((p) => {
+        if (p.name === "GITURL") return { name: p.name, kind: p.kind, value: s.repository };
+        if (/^(CMD|DOCKERFILE)/.test(p.name))
+          return { name: p.name, kind: p.kind, value: "\u6CBF\u7528\u6D41\u6C34\u7EBF\u914D\u7F6E\uFF08\u5185\u5BB9\u9690\u85CF\uFF09" };
+        return p;
+      }),
+      error: template.error ?? (template.prePolicy === "conditional" ? "\u65E0\u6CD5\u786E\u8BA4\u9884\u751F\u4EA7\u5F00\u5173\u662F\u5426\u5F00\u542F\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5B9E\u53D1\u5E03\u76EE\u6807" : conflict),
+      configuration,
+      prePolicy: template.prePolicy,
+      blockReason: template.blockReason,
+      deployStages: template.deployStages,
+      buildStages: template.buildStages,
+      skippedStages: template.skippedStages,
+      dependencyStages: template.dependencyStages,
+      scanStages: template.scanStages,
+      signature,
+      last: records[0] ? summary(records[0]) : void 0,
+      duplicate: duplicate ? summary(duplicate) : void 0
+    };
+    const git = params.filter((p) => p.name === "GITURL");
+    const host = git.length === 1 ? repositoryHost(String(git[0].value).trim()) : null;
+    const authorize = (confirmed, send, until = deadline) => {
+      const granted = async (channel) => {
+        const page = typeof channel === "number";
+        const check2 = async () => {
+          const { subject: current } = await runAccount(
+            until,
+            page ? { id: channel, epoch: account.epoch } : void 0
+          );
+          const key = await hash([current, account.epoch, page ? "page" : "direct"]);
+          const state = await read();
+          if (state.connection !== "online" || state.accountEpoch !== account.epoch || current !== account.subject && (!page || account.subject))
+            throw new KsError("\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
+          if (confirmed && confirmed !== key || preview.accountKey && preview.accountKey !== key)
+            throw new KsError("\u767B\u5F55\u8D26\u53F7\u3001\u4F1A\u8BDD\u6216\u8FD0\u884C\u6388\u6743\u6E20\u9053\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
+          preview.accountKey = key;
+        };
+        await check2();
+        if (send) await send(channel, check2);
+      };
+      return permission(
+        s,
+        granted,
+        d.allowed,
+        Math.min(deadline, until),
+        account.subject,
+        () => expireRunAccount(account.epoch)
+      );
+    };
+    return {
+      preview,
+      template,
+      previous: records.map((r) => r.runName),
+      candidate: draft.mode === "package" ? records.filter((r) => r.phase === "success" && matches3(r)).sort((a, b) => b.created - a.created)[0]?.runName : void 0,
+      host,
+      authorize
+    };
+  }
+  function inSubmissionWindow(task, run2) {
+    return !task.previous.includes(run2.runName) && run2.created >= task.started - 5e3 && run2.created <= task.started + POLICY.reconcileWindow;
+  }
+  async function locate(task, records) {
+    const candidates = records.filter((r) => inSubmissionWindow(task, r));
+    if (candidates.some((r) => r.invalidParameters || !r.jenkinsfile || !Object.keys(r.values).length))
+      return void 0;
+    const matches3 = await Promise.all(
+      candidates.map(
+        async (r) => await fingerprint(r.values, r.jenkinsfile, task.configuration) === task.signature ? r : void 0
+      )
+    );
+    const found = matches3.filter((r) => !!r);
+    return found.length === 1 ? found[0] : void 0;
+  }
+
+  // src/kubesphere/mate/packageEvidence.ts
+  function finished(lines) {
+    return lines.findLast((line) => line.length > 0) === "Finished: SUCCESS";
+  }
+  function serviceImage(ref2, pipeline, repository, number) {
+    const [name, tag] = ref2.slice(ref2.lastIndexOf("/") + 1).split(":");
+    return (name === pipeline || name === repository.split("/").pop()) && (!/^SNAPSHOT-\d+$/i.test(tag) || tag === "SNAPSHOT-" + number);
+  }
+  async function deploymentEvidence(task, run2, deadline) {
+    const { service } = task;
+    const remote = run2.values.GITURL?.trim() ?? "";
+    const host = repositoryHost(remote);
+    const repository = service.repository.replace(/\.git$/i, "");
+    if (!host || !repository || repoPath(remote) !== repository || !/^[1-9]\d*$/.test(run2.number) || run2.invalidParameters || run2.values.BRANCH !== task.branch || run2.phase !== "success" || !run2.jenkinsfile || await fingerprint(run2.values, run2.jenkinsfile, task.configuration) !== task.signature)
+      return;
+    const lines = consoleLines(await packageLog(service, run2.number, deadline));
+    if (!finished(lines)) return;
+    const result = parsePackageLog(lines, repository, host, task.branch);
+    const sha = result.checkedOutCommit;
+    const commit = sha?.length === 40 || sha?.length === 64 ? sha : void 0;
+    const matching = result.images.filter(
+      ({ ref: ref2 }) => serviceImage(ref2, service.pipeline, repository, run2.number)
+    );
+    const receipt = result.pushComplete && matching.length === 1 ? matching[0] : void 0;
+    const image = receipt?.digest ? { ref: receipt.ref, digest: receipt.digest } : void 0;
+    return { commit, image };
+  }
+  function unavailable(reason2) {
+    return {
+      status: "unavailable",
+      checkedOutCommit: null,
+      commitKind: null,
+      images: [],
+      pushComplete: false,
+      buildStages: [],
+      scanStages: [],
+      skippedStages: [],
+      missingEvidence: [reason2]
+    };
+  }
+  async function verifyPackage(task, deadline, detail) {
+    const { service, run: run2, skippedStages, buildStages } = task;
+    if (task.phase !== "success") return unavailable("\u6253\u5305\u5C1A\u672A\u6210\u529F\u5B8C\u6210");
+    if (task.mode !== "package" || task.branch !== "release" || !isRunnable(service) || !run2 || !isSegment(run2.runName) || !/^[1-9]\d*$/.test(run2.number) || !skippedStages || !buildStages.length || task.deployStages.length)
+      return unavailable("\u7F3A\u5C11\u6709\u6548\u7684\u6253\u5305\u7F16\u53F7\u3001\u5206\u652F\u6216\u9636\u6BB5\u4FE1\u606F");
+    const repository = service.repository.replace(/\.git$/i, "");
+    try {
+      const current = detail ?? await runInfo(service, run2.runName, deadline);
+      if (current.phase !== "success" || current.runName !== run2.runName || current.invalidParameters || current.number !== run2.number || !repository || repoPath(current.values.GITURL ?? "") !== repository || current.values.BRANCH !== task.branch || !current.jenkinsfile || await fingerprint(current.values, current.jenkinsfile, task.configuration) !== task.signature)
+        return unavailable("\u5B9E\u9645\u8FD0\u884C\u7F16\u53F7\u3001\u72B6\u6001\u3001\u4ED3\u5E93\u6216\u8FD0\u884C\u914D\u7F6E\u4E0E\u6253\u5305\u8BB0\u5F55\u4E0D\u4E00\u81F4");
+      const requestedScan = ["check-code", "semgrep-check"].some(
+        (name) => /^true$/i.test(current.values[name] ?? "")
+      );
+      if (requestedScan && !task.scanStages?.length) return unavailable("\u7F3A\u5C11\u672C\u6B21\u6253\u5305\u8981\u6C42\u7684\u626B\u63CF\u9636\u6BB5\u8BB0\u5F55");
+      const host = repositoryHost(current.values.GITURL.trim());
+      if (!host) return unavailable("\u65E0\u6CD5\u786E\u8BA4\u672C\u6B21\u8FD0\u884C\u7684\u4E1A\u52A1\u4ED3\u5E93\u4E3B\u673A");
+      const stages = await nodes(service, run2.runName, deadline);
+      const checked = judge(task, current, stages);
+      if (checked.phase !== "success") return unavailable(checked.note || "\u65E0\u6CD5\u6838\u5BF9\u955C\u50CF\u6784\u5EFA\u548C\u5404\u73AF\u5883\u53D1\u5E03\u9636\u6BB5");
+      const lines = consoleLines(await packageLog(service, run2.number, deadline));
+      if (!finished(lines)) return unavailable("\u672A\u53D6\u5F97\u5B8C\u6574\u7684\u6210\u529F\u8FD0\u884C\u65E5\u5FD7");
+      const parsed = parsePackageLog(lines, repository, host);
+      const commit = parsed.checkedOutCommit;
+      const full = commit?.length === 40 || commit?.length === 64;
+      if (parsed.images.length > 16) return unavailable("\u955C\u50CF\u56DE\u6267\u8FC7\u591A\uFF0C\u65E0\u6CD5\u6838\u5B9E\u672C\u6B21\u6253\u5305\u8303\u56F4");
+      const images = parsed.images.filter(
+        ({ ref: ref2 }) => serviceImage(ref2, service.pipeline, repository, run2.number)
+      );
+      const pushComplete = parsed.pushComplete && images.length > 0 && images.length === parsed.images.length;
+      const missingEvidence = [];
+      if (!commit) missingEvidence.push("\u672A\u80FD\u552F\u4E00\u786E\u8BA4\u4E1A\u52A1\u4ED3\u5E93\u6784\u5EFA\u524D\u7684\u68C0\u51FA\u63D0\u4EA4\u53F7");
+      if (!pushComplete) missingEvidence.push("\u955C\u50CF\u63A8\u9001\u56DE\u6267\u4E0D\u5B8C\u6574\u6216\u4E0E\u672C\u6B21\u670D\u52A1\u4E0D\u7B26");
+      return {
+        status: missingEvidence.length ? "partial" : full ? "complete" : "needs-git",
+        checkedOutCommit: commit,
+        commitKind: commit ? full ? "full" : "abbreviated" : null,
+        images,
+        pushComplete,
+        buildStages,
+        scanStages: task.scanStages ?? [],
+        skippedStages,
+        missingEvidence
+      };
+    } catch (error) {
+      if (error instanceof KsError && error.code === 401) return unavailable("\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u767B\u5F55\u540E\u67E5\u8BE2\u539F\u8BF7\u6C42");
+      if (error instanceof KsError && error.code === 403) return unavailable("\u65E0\u6743\u8BFB\u53D6\u672C\u6B21\u8FD0\u884C\u6216\u65E5\u5FD7");
+      if (error instanceof KsError && [408, 413].includes(error.code)) return unavailable(error.message);
+      return unavailable("\u672C\u6B21\u8FD0\u884C\u8BE6\u60C5\u3001\u9636\u6BB5\u6216\u65E5\u5FD7\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u6309\u539F\u8BF7\u6C42\u7F16\u53F7\u91CD\u65B0\u67E5\u8BE2");
+    }
+  }
+
+  // src/kubesphere/mate/testWorkload.ts
+  function targets(service) {
+    if (!isRunnable(service) || service.workloadMode === "none") return [];
+    const linked = service.workload;
+    if (linked && service.workloadMode !== "auto") return [{ ...linked, cluster: TEST_CLUSTER }];
+    const namespace2 = service.namespace?.replace(/-$/, "") || linked?.namespace;
+    if (!namespace2) return [];
+    const exact = {
+      cluster: TEST_CLUSTER,
+      namespace: namespace2,
+      kind: linked?.kind ?? "deployments",
+      name: service.pipeline
+    };
+    if (linked?.namespace === namespace2 && linked.name !== exact.name)
+      return [exact, { ...linked, cluster: TEST_CLUSTER }];
+    return [exact];
+  }
+  function resolveTestWorkloads(items2, services) {
+    const index = /* @__PURE__ */ new Map();
+    for (const item of items2) {
+      if (item.cluster !== TEST_CLUSTER) continue;
+      const key = workloadKey(item);
+      index.set(key, index.has(key) ? null : item);
+    }
+    const ranks = /* @__PURE__ */ new Map();
+    const bindings2 = /* @__PURE__ */ new Map();
+    for (const service of services) {
+      for (const [rank, target2] of targets(service).entries()) {
+        const item = index.get(workloadKey(target2));
+        if (item === void 0) continue;
+        if (!item) break;
+        const prior = ranks.get(item);
+        if (prior === void 0 || rank < prior) {
+          ranks.set(item, rank);
+          bindings2.set(item, service);
+        } else if (prior === rank) bindings2.delete(item);
+        break;
+      }
+    }
+    return bindings2;
+  }
+  async function testWorkload(service, services) {
+    const [target2] = targets(service);
+    if (!target2) return void 0;
+    const list = await resources(TEST_CLUSTER, target2.kind);
+    const catalog = services.filter((s) => s.id !== service.id);
+    catalog.push(service);
+    for (const [workload, linked] of resolveTestWorkloads(list, catalog))
+      if (linked === service) return workload;
+  }
+
+  // src/kubesphere/mate/mateRequests.ts
+  function sameService(a, b) {
+    return b && a.id === b.id && a.workspace === b.workspace && a.namespace === b.namespace && a.repository === b.repository && a.alias === b.alias && a.pipeline === b.pipeline && a.workload?.cluster === b.workload?.cluster && a.workload?.namespace === b.workload?.namespace && a.workload?.kind === b.workload?.kind && a.workload?.name === b.workload?.name && a.cluster === b.cluster && a.projectId === b.projectId;
+  }
+  function checkTarget(state, service) {
+    assertRunnable(service);
+    const matches3 = state.services.filter((s) => s.id === service.id);
+    if (matches3.length !== 1 || !sameService(service, matches3[0]))
+      throw new KsError("\u670D\u52A1\u5173\u8054\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8", 409);
+    const active = state.batches.find(
+      (b) => b.tasks.some((t) => t.service.id === service.id && (isActive(t.phase) || t.readinessUntil))
+    );
+    if (active) throw new KsError(service.alias + " \u5DF2\u5728\u8FD0\u884C\u4E2D\u5FC3\u8DDF\u8E2A\uFF0C\u8BF7\u6838\u5BF9\u5DF2\u6709\u6279\u6B21 " + active.id, 409);
+  }
+
+  // src/kubesphere/mate/notices.ts
+  var FOLLOW = "ks-follow";
+  var NOTICE_PREFIX = "ks-run-";
+  var following = (t) => isActive(t.phase) || !!t.readinessUntil;
+  function finish(batch, task) {
+    if (following(task)) return;
+    task.finished = Date.now();
+    if (batch.tasks.length > 1 && task.phase !== "success") task.noticePending = true;
+    if (!batch.tasks.some(following)) {
+      batch.finished = task.finished;
+      batch.noticePending = true;
+    }
+  }
+  async function publish(batch, task) {
+    const single = task ?? (batch.tasks.length === 1 ? batch.tasks[0] : void 0);
+    const ok = batch.tasks.filter((t) => t.phase === "success").length;
+    const title = batchTitle(batch) + (single ? " \xB7 " + phaseText[single.phase] : "\u8DDF\u8E2A\u7ED3\u675F");
+    const message = single ? single.service.alias + " \xB7 " + (single.note || phaseText[single.phase]) : "\u5171 " + batch.tasks.length + " \u9879\uFF0C\u6210\u529F " + ok + " \u9879\uFF0C\u9700\u5173\u6CE8 " + (batch.tasks.length - ok) + " \u9879\u3002";
+    const id = NOTICE_PREFIX + batch.id + (task ? "-" + batch.tasks.indexOf(task) : "");
+    await chrome.notifications.create(id, {
+      type: "basic",
+      iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+      title,
+      message
+    });
+    await change((state) => {
+      const saved = state.batches.find((b) => b.id === batch.id);
+      const target2 = task ? saved?.tasks.find((t) => t.service.id === task.service.id) : saved;
+      if (target2) delete target2.noticePending;
+    });
+  }
+  var tail2 = Promise.resolve();
+  function badge() {
+    const next = tail2.then(async () => {
+      const state = await read();
+      const n = tasksOf(state).filter(following).length;
+      let pending = false;
+      for (const b of state.batches) {
+        for (const t of b.tasks)
+          if (t.noticePending)
+            await publish(b, t).catch(() => {
+              pending = true;
+            });
+        if (b.noticePending)
+          await publish(b).catch(() => {
+            pending = true;
+          });
+      }
+      if (n || pending) {
+        if (!await chrome.alarms.get(FOLLOW))
+          await chrome.alarms.create(FOLLOW, { periodInMinutes: POLICY.alarmMinutes });
+      } else await chrome.alarms.clear(FOLLOW);
+      await Promise.allSettled([
+        chrome.action.setBadgeText({ text: n ? String(n) : state.connection === "login" ? "!" : "" }),
+        chrome.action.setBadgeBackgroundColor({ color: "#D64613" })
+      ]);
+    });
+    tail2 = next.catch(() => {
+    });
+    return next;
+  }
+
+  // src/kubesphere/mate/jobs.ts
+  var busy = /* @__PURE__ */ new Set();
+  var checking = /* @__PURE__ */ new Set();
+  var verifiedForReadiness = /* @__PURE__ */ new Set();
+  var operationKey = (item) => item.service.id;
+  function assertSessionForSubmit(state) {
+    if (state.connection === "recovering")
+      throw new KsError("\u6B63\u5728\u590D\u6838 KubeSphere \u4F1A\u8BDD\uFF0C\u8BF7\u6062\u590D\u5728\u7EBF\u540E\u91CD\u65B0\u786E\u8BA4\u90E8\u7F72\u6216\u6253\u5305", 409);
+    if (state.connection === "login") throw new KsError("\u8BF7\u767B\u5F55 KubeSphere \u540E\u91CD\u65B0\u68C0\u67E5\u90E8\u7F72\u6216\u6253\u5305\u8BF7\u6C42", 401);
+    if (state.connection === "denied") throw new KsError("\u5F53\u524D\u8D26\u53F7\u65E0\u9879\u76EE\u8BBF\u95EE\u6743\u9650\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55\u6216\u5237\u65B0", 403);
+    if (state.connection !== "online") throw new KsError("\u5F53\u524D\u8FDE\u63A5\u5F02\u5E38\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5\u540E\u786E\u8BA4\u90E8\u7F72\u6216\u6253\u5305", 409);
+  }
+  async function update(batchId, task, beforeSend = false) {
+    await change((s) => {
+      if (beforeSend) {
+        assertSessionForSubmit(s);
+        const current = s.services.find((item) => item.id === task.service.id);
+        if (!sameService(task.service, current)) throw new KsError("\u670D\u52A1\u5DF2\u4E0B\u7EBF\u6216\u5173\u8054\u5DF2\u66F4\u65B0\uFF0C\u672A\u53D1\u9001\u8BF7\u6C42", 409);
+      }
+      const b = s.batches.find((x) => x.id === batchId);
+      const i = b?.tasks.findIndex((t) => t.service.id === task.service.id) ?? -1;
+      const old = b?.tasks[i];
+      if (!b || !old || !following(old) || beforeSend && old.phase !== "submitting") {
+        if (beforeSend) throw new KsError("\u90E8\u7F72\u6216\u6253\u5305\u4EFB\u52A1\u5DF2\u5931\u6548\uFF0C\u672A\u53D1\u9001\u8BF7\u6C42", 409);
+        return;
+      }
+      if (old.run && old.run.runName !== task.run?.runName) {
+        if (task.run || old.phase !== "queued" || !task.previous.includes(old.run.runName)) return;
+      }
+      b.tasks[i] = task;
+      finish(b, task);
+    });
+  }
+  function unverified(task, note) {
+    return { ...task, phase: "unverified", note, readinessUntil: void 0 };
+  }
+  async function refreshReadiness(task, services) {
+    const target2 = taskTargets(task);
+    const test = isTestOnly(target2);
+    const next = { ...task, stage: "\u6838\u5BF9\u65B0\u7248\u672C\u5B9E\u4F8B" };
+    if (test && !next.testWorkload)
+      next.testWorkload = await testWorkload(task.service, services).catch(() => void 0);
+    const workload = target2.pre ? task.service.workload : next.testWorkload;
+    if (!workload || workload.kind !== "deployments" || task.service.namespace && workload.namespace !== task.service.namespace)
+      return unverified(next, "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u672A\u627E\u5230\u53EF\u552F\u4E00\u6838\u5B9E\u7684\u76EE\u6807\u90E8\u7F72\uFF0C\u8BF7\u6838\u5BF9\u547D\u540D\u7A7A\u95F4");
+    if (!next.image || !next.checkedOutCommit || !next.deployed || next.expectedCommit && next.checkedOutCommit !== next.expectedCommit)
+      return unverified(next, "\u7F3A\u5C11\u672C\u6B21\u6784\u5EFA\u7684\u63D0\u4EA4\u6216\u63A8\u9001\u955C\u50CF\u6458\u8981\uFF0C\u65E0\u6CD5\u6838\u5B9E\u8FD0\u884C\u7248\u672C");
+    next.ready = await runningVersion(workload, next.image).catch(() => void 0);
+    if (next.ready === true)
+      return {
+        ...next,
+        phase: "success",
+        readinessUntil: void 0,
+        note: "\u5DF2\u6838\u5B9E\u6784\u5EFA\u7248\u672C\u3001\u53D1\u5E03\u9636\u6BB5\u548C\u5168\u90E8\u5C31\u7EEA\u5B9E\u4F8B\u7684\u955C\u50CF\u6458\u8981"
+      };
+    if (next.ready === void 0)
+      return unverified(next, "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u5F53\u524D\u5B9E\u4F8B\u5F52\u5C5E\u3001\u955C\u50CF\u7248\u672C\u6216\u5C31\u7EEA\u8BC1\u636E\u4E0D\u8DB3\uFF0C\u8BF7\u6838\u5BF9\u662F\u5426\u4ECD\u8FD0\u884C\u65E7\u7248\u672C");
+    const until = task.readinessUntil ?? Date.now() + POLICY.readinessTimeout;
+    if (Date.now() >= until) return unverified(next, "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u65B0\u7248\u672C\u5B9E\u4F8B\u672A\u5728\u9884\u671F\u65F6\u95F4\u5185\u5168\u90E8\u5C31\u7EEA");
+    return { ...next, phase: "running", readinessUntil: until, note: "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u7B49\u5F85\u65B0\u7248\u672C\u5B9E\u4F8B\u5168\u90E8\u5C31\u7EEA" };
+  }
+  async function track(task, services) {
+    const readinessUntil = task.readinessUntil;
+    if (readinessUntil) {
+      task = { ...task, readinessUntil: void 0, checkedOutCommit: void 0, image: void 0, ready: void 0 };
+    }
+    const s = task.service;
+    const selected = task.run ?? await locate(
+      task,
+      await submissionHistory(s, Date.now() + POLICY.evidenceTimeout, { reconcileSince: task.started - 5e3 })
+    );
+    if (!selected) return { ...task, phase: "unknown", note: "\u672A\u80FD\u552F\u4E00\u5339\u914D\u672C\u6B21\u8FD0\u884C\uFF0C\u6B63\u5728\u56DE\u67E5\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002" };
+    let run2;
+    try {
+      run2 = await runInfo(s, selected.runName);
+    } catch (error) {
+      if (!task.run || !(error instanceof KsError) || error.code !== 404) throw error;
+      const missingCount = (task.missingCount ?? 0) + 1;
+      if (missingCount < 3)
+        return { ...task, missingCount, note: "\u672A\u627E\u5230\u539F\u8FD0\u884C\uFF0C\u7A0D\u540E\u7EE7\u7EED\u67E5\u8BE2\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4" };
+      return {
+        ...task,
+        missingCount,
+        phase: "unknown",
+        note: "\u8FDE\u7EED\u672A\u627E\u5230\u539F\u8FD0\u884C\uFF0C\u4ECD\u5728\u67E5\u8BE2\u539F\u8BB0\u5F55\u3002\u8BF7\u5230\u63A7\u5236\u53F0\u6838\u5B9E\u540E\u624B\u52A8\u7ED3\u675F\u8DDF\u8E2A\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002"
+      };
+    }
+    if (!task.reused && !inSubmissionWindow(task, run2)) {
+      if (task.phase === "queued" && !selected.number && run2.created)
+        return {
+          ...task,
+          previous: [...task.previous, run2.runName],
+          run: void 0,
+          phase: "unknown",
+          note: "\u56DE\u6267\u65F6\u95F4\u4E0D\u7B26\uFF0C\u672A\u80FD\u552F\u4E00\u5339\u914D\u672C\u6B21\u8FD0\u884C\uFF0C\u6B63\u5728\u56DE\u67E5\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002"
+        };
+      return unverified(task, "\u65E0\u6CD5\u6838\u5B9E\u539F\u8FD0\u884C\u7684\u521B\u5EFA\u65F6\u95F4\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u8BE6\u60C5");
+    }
+    const matches3 = !run2.invalidParameters && !!run2.jenkinsfile && await fingerprint(run2.values, run2.jenkinsfile, task.configuration) === task.signature;
+    if (selected.number && selected.number !== run2.number || (run2.phase === "success" || task.expectedCommit && run2.phase === "failed") && !matches3)
+      return unverified(
+        { ...task, run: summary(run2) },
+        "\u5B9E\u9645\u8FD0\u884C\u7F16\u53F7\u3001\u5B9A\u4E49\u6216\u53C2\u6570\u4E0E\u786E\u8BA4\u65F6\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u8BE6\u60C5"
+      );
+    const stages = await nodes(s, run2.runName).catch(() => []);
+    const next = judge(task, run2, stages);
+    delete next.missingCount;
+    if (next.mode === "deploy" && matches3) {
+      const deployed = deploymentResult(task, stages);
+      if (task.deployed === true || deployed === true) next.deployed = true;
+      else if (deployed === false) next.deployed = false;
+      else delete next.deployed;
+      if (run2.phase === "failed") {
+        if (next.deployed === true) next.note = "\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F\uFF0C\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u5B9E\u9645\u7248\u672C\u548C\u5B9E\u4F8B";
+        else if (deployed === false) next.retrySafe = true;
+        else return unverified(next, "\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u65E0\u6CD5\u786E\u8BA4\u53D1\u5E03\u9636\u6BB5\u662F\u5426\u5DF2\u751F\u6548\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C");
+      }
+    }
+    if (run2.phase !== "success") return next;
+    const deadline = Date.now() + POLICY.evidenceTimeout;
+    if (next.mode === "package") {
+      if (next.phase !== "success") return next;
+      const evidence3 = await verifyPackage(next, deadline, run2);
+      if (evidence3.status !== "complete")
+        return unverified(next, evidence3.missingEvidence.join("\uFF0C") || "\u65E0\u6CD5\u6838\u5B9E\u5B8C\u6574\u7684\u6253\u5305\u63D0\u4EA4\u53F7");
+      next.checkedOutCommit = evidence3.checkedOutCommit;
+      return next;
+    }
+    const evidence2 = await deploymentEvidence(next, run2, deadline).catch(() => void 0);
+    next.checkedOutCommit = evidence2?.commit;
+    next.image = evidence2?.image;
+    if (next.phase !== "success") return next;
+    if (!next.checkedOutCommit || !next.buildStages.length)
+      return unverified(next, "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u7F3A\u5C11\u5B9E\u9645\u6784\u5EFA\u7684\u5B8C\u6574\u68C0\u51FA\u63D0\u4EA4\u6216\u6784\u5EFA\u9636\u6BB5\u8BC1\u636E");
+    if (task.expectedCommit && next.checkedOutCommit !== task.expectedCommit)
+      return unverified(next, "\u5B9E\u9645\u68C0\u51FA\u63D0\u4EA4\u4E0E\u6307\u5B9A\u7248\u672C\u4E0D\u4E00\u81F4\uFF0C\u76EE\u6807\u5206\u652F\u53EF\u80FD\u5DF2\u88AB\u5176\u4ED6\u4EBA\u66F4\u65B0");
+    return refreshReadiness({ ...next, readinessUntil }, services);
+  }
+  async function check(batch, t, services) {
+    const key = batch + "|" + t.service.id;
+    if (t.phase === "submitting" || busy.has(operationKey(t)) || checking.has(key)) return;
+    checking.add(key);
+    try {
+      const next = t.readinessUntil && verifiedForReadiness.has(key) ? await refreshReadiness(t, services) : await track(t, services);
+      await update(batch, next);
+      if (next.readinessUntil) verifiedForReadiness.add(key);
+      else verifiedForReadiness.delete(key);
+    } catch (e) {
+      if (e instanceof KsError && e.code === 401) await checkLoginSignal("task").catch(() => {
+      });
+      await update(batch, { ...t, missingCount: void 0, note: describeError(e) + "\uFF0C\u7A0D\u540E\u7EE7\u7EED\u67E5\u8BE2" });
+    } finally {
+      checking.delete(key);
+    }
+  }
+  var polling = /* @__PURE__ */ new Map();
+  function pollMode(mode) {
+    const current = polling.get(mode);
+    if (current) return current;
+    const started = pollOnce(mode).finally(() => polling.delete(mode));
+    polling.set(mode, started);
+    return started;
+  }
+  async function poll() {
+    await Promise.all([pollMode("deploy"), pollMode("package")]);
+    await badge();
+  }
+  async function pollOnce(mode) {
+    const state = await read();
+    if (state.connection === "recovering" || state.connection === "login") return;
+    const live = state.batches.filter((b) => b.mode === mode).flatMap((b) => b.tasks.filter(following).map((t) => ({ batch: b.id, t })));
+    await parallel(live, async ({ batch, t }) => check(batch, t, state.services));
+  }
+  async function submitOne(batch, task, input, deadline) {
+    const checkDeadline = () => {
+      if (deadline && Date.now() >= deadline) throw new KsError("\u6279\u6B21\u51C6\u5907\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 408);
+    };
+    const s = task.service;
+    let sent = false;
+    try {
+      checkDeadline();
+      const fresh = await plan({
+        service: s,
+        branch: task.branch,
+        checks: input.checks,
+        mode: task.mode,
+        options: input.options
+      });
+      const { preview, template, previous } = fresh;
+      if (!input.accountKey) throw new KsError("\u7F3A\u5C11\u786E\u8BA4\u65F6\u7684\u767B\u5F55\u4F1A\u8BDD\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8", 409);
+      if (preview.error || preview.signature !== task.signature || preview.configuration !== input.configuration) {
+        throw new KsError(preview.error || "\u8FD0\u884C\u53C2\u6570\u6216\u6D41\u6C34\u7EBF\u5B9A\u4E49\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
+      }
+      task = {
+        ...task,
+        previous,
+        skippedStages: template.skippedStages,
+        scanStages: template.scanStages,
+        dependencyStages: template.dependencyStages,
+        buildStages: template.buildStages,
+        deployStages: template.deployStages
+      };
+      if (preview.duplicate) {
+        if (task.expectedCommit || input.duplicate && input.duplicate.runName !== preview.duplicate.runName)
+          throw new KsError("\u5728\u9014\u8FD0\u884C\u5DF2\u53D8\u5316\uFF0C\u8BF7\u6838\u5B9E\u5DF2\u6709\u4EFB\u52A1\uFF0C\u672A\u91CD\u590D\u90E8\u7F72", 409);
+        await fresh.authorize(input.accountKey, void 0, deadline);
+        task = {
+          ...task,
+          run: preview.duplicate,
+          phase: preview.duplicate.phase,
+          reused: true,
+          note: "\u5DF2\u8DDF\u8E2A\u5DF2\u6709\u8FD0\u884C"
+        };
+      } else {
+        if (input.duplicate) throw new KsError("\u4E4B\u524D\u7684\u8FD0\u884C\u5DF2\u7ED3\u675F\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8\u540E\u51B3\u5B9A\u662F\u5426\u542F\u52A8", 409);
+        checkDeadline();
+        const send = async (channel, verify) => {
+          checkDeadline();
+          task = { ...task, started: Date.now(), phase: "unknown", note: "\u6B63\u5728\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u5DF2\u53D7\u7406" };
+          await update(batch, task, true);
+          await verify();
+          checkDeadline();
+          sent = true;
+          const name = await createRun(s, template.params, channel);
+          if (name && !previous.includes(name))
+            task = {
+              ...task,
+              phase: "queued",
+              note: void 0,
+              run: { runName: name, number: "", phase: "queued", created: task.started }
+            };
+        };
+        await fresh.authorize(input.accountKey, send, deadline);
+      }
+      await update(batch, task);
+    } catch (e) {
+      const code = e instanceof KsError ? e.code : 0;
+      const uncertain = sent && ![400, 403, 404, 422, 429].includes(code);
+      if (code === 401) await checkLoginSignal("task").catch(() => {
+      });
+      await update(batch, {
+        ...task,
+        phase: uncertain ? "unknown" : "failed",
+        retrySafe: !uncertain,
+        note: describeError(e) + (uncertain ? "\uFF0C\u6B63\u5728\u6838\u5B9E\u662F\u5426\u5DF2\u53D7\u7406" : "")
+      });
+    } finally {
+      busy.delete(operationKey(task));
+    }
+  }
+  async function submit(previews, releaseJobId) {
+    const mode = previews[0]?.mode;
+    if (!mode || !["deploy", "package"].includes(mode) || new Set(previews.map((p) => p.service.id)).size !== previews.length)
+      throw new KsError("\u8BF7\u6309\u540C\u4E00\u79CD\u64CD\u4F5C\u91CD\u65B0\u786E\u8BA4\u6709\u6548\u670D\u52A1", 400);
+    if (releaseJobId && (mode !== "deploy" || previews.length !== 1 || !previews[0].expectedCommit || !previews[0].options?.pre || previews[0].options?.test))
+      throw new KsError("\u4E00\u952E\u53D1\u5E03\u53EA\u80FD\u63D0\u4EA4\u5DF2\u6838\u5B9E\u76EE\u6807\u7248\u672C\u7684\u5355\u9879\u9884\u751F\u4EA7\u90E8\u7F72", 400);
+    const started = Date.now();
+    const tasks = previews.map((p) => {
+      const { service, branch, expectedCommit, signature, options } = p;
+      if (p.mode !== mode || p.error || !signature || !options || (mode === "package" ? branch !== "release" || options.pre || options.test : options.pre === options.test))
+        throw new KsError("\u90E8\u7F72\u76EE\u6807\u6216\u6784\u5EFA\u53C2\u6570\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8", 400);
+      return {
+        service,
+        branch,
+        mode,
+        started,
+        expectedCommit,
+        signature,
+        configuration: p.configuration,
+        targets: { pre: options.pre, test: options.test },
+        phase: "submitting",
+        previous: [],
+        buildStages: [],
+        deployStages: []
+      };
+    });
+    const b = { id: crypto.randomUUID(), releaseJobId, mode, started, tasks };
+    await change((s) => {
+      assertSessionForSubmit(s);
+      if (releaseJobId) {
+        const ids = s.releaseJobIds ??= [];
+        if (ids.includes(releaseJobId) || s.batches.some((batch) => batch.releaseJobId === releaseJobId))
+          throw new KsError("\u8BE5\u4E00\u952E\u4EFB\u52A1\u5DF2\u6709\u6279\u6B21\uFF0C\u8BF7\u67E5\u8BE2\u539F\u4EFB\u52A1", 409);
+        ids.push(releaseJobId);
+      }
+      for (const task of tasks) {
+        checkTarget(s, task.service);
+        const current = s.services.find((svc) => svc.id === task.service.id);
+        if (current.lastUsed !== task.service.lastUsed)
+          throw new KsError("\u9884\u89C8\u540E\u5DF2\u6709\u5176\u4ED6\u7A97\u53E3\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u672C\u6B21\u4EFB\u52A1", 409);
+        if (busy.has(operationKey(task))) throw new KsError("\u672C\u6B21\u4EFB\u52A1\u6B63\u5728\u8DDF\u8E2A\u4E2D\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3", 409);
+      }
+      s.batches.unshift(b);
+      for (const svc of s.services) if (tasks.some((t) => t.service.id === svc.id)) svc.lastUsed = started;
+    });
+    tasks.forEach((t) => busy.add(operationKey(t)));
+    const execute2 = async () => {
+      try {
+        await badge();
+      } catch {
+        await Promise.allSettled(
+          tasks.map(async (task) => {
+            busy.delete(operationKey(task));
+            await update(b.id, {
+              ...task,
+              phase: "failed",
+              retrySafe: true,
+              note: "\u540E\u53F0\u8DDF\u8E2A\u542F\u52A8\u5931\u8D25\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42"
+            });
+          })
+        );
+        await badge();
+        return;
+      }
+      await parallel(tasks, async (t, i) => {
+        await submitOne(b.id, t, previews[i], started + POLICY.previewTtl).catch(() => {
+        });
+      });
+      await pollMode(mode);
+      await badge();
+    };
+    void execute2().catch(() => console.warn("\u540E\u53F0\u8FD0\u884C\u72B6\u6001\u66F4\u65B0\u4E2D\u65AD\uFF0C\u8BF7\u5728\u8FD0\u884C\u4E2D\u5FC3\u6838\u5BF9\u539F\u6279\u6B21"));
+    return b.id;
+  }
+  async function resolve(batchId, id, name) {
+    const task = (await read()).batches.find((b) => b.id === batchId)?.tasks.find((t) => t.service.id === id);
+    if (!task || task.phase !== "unknown" || busy.has(operationKey(task)) || checking.has(batchId + "|" + id))
+      throw new KsError("\u5F53\u524D\u4EFB\u52A1\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5", 409);
+    const key = operationKey(task);
+    busy.add(key);
+    try {
+      if (name) {
+        if (task.run && name !== task.run.runName)
+          throw new KsError("\u4EC5\u53EF\u6838\u5B9E\u5DF2\u8DDF\u8E2A\u7684\u539F\u8FD0\u884C\uFF0C\u4E0D\u80FD\u6539\u4E3A\u5176\u4ED6\u4EFB\u52A1", 409);
+        runUrl(task.service, name);
+        const run2 = await runInfo(task.service, name);
+        if (task.run?.number && task.run.number !== run2.number || !await locate(task, [run2]))
+          throw new KsError("\u6B64\u8BB0\u5F55\u7684\u7F16\u53F7\u3001\u53C2\u6570\u3001\u811A\u672C\u6216\u65F6\u95F4\u4E0E\u672C\u6B21\u63D0\u4EA4\u4E0D\u5339\u914D", 409);
+        await update(batchId, { ...task, missingCount: void 0, run: summary(run2), phase: "queued" });
+      } else {
+        await update(batchId, {
+          ...task,
+          phase: "unverified",
+          note: task.run ? "\u624B\u52A8\u7ED3\u675F\u8DDF\u8E2A\uFF0C\u672A\u786E\u8BA4\u539F\u8FD0\u884C\u7ED3\u679C" : "\u624B\u52A8\u7ED3\u675F\u8DDF\u8E2A\uFF0C\u672A\u786E\u8BA4\u5E73\u53F0\u53D7\u7406\u60C5\u51B5"
+        });
+      }
+    } finally {
+      busy.delete(key);
+    }
+    await badge();
+  }
+  async function recover() {
+    const state = await read();
+    if (tasksOf(state).some((t) => t.phase === "submitting")) {
+      await change((s) => {
+        for (const b of s.batches) {
+          for (const t of b.tasks) {
+            if (t.phase !== "submitting" || busy.has(operationKey(t))) continue;
+            t.phase = "skipped";
+            t.retrySafe = true;
+            t.note = "\u63D0\u4EA4\u524D\u6D4F\u89C8\u5668\u5DF2\u9000\u51FA\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u53C2\u6570";
+            finish(b, t);
+          }
+        }
+      });
+    }
+    if (tasksOf(state).some(following)) await badge().catch(() => {
+    });
+    await poll();
+  }
+
+  // src/kubesphere/mate/popup.ts
+  async function openRunCenter() {
+    await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html#service-runs") });
+  }
+
+  // src/kubesphere/mate/deployedBranch.ts
+  var releaseName2 = /发布|部署|上线|\b(?:deploy(?:ment)?|rollout|release)\b/i;
+  var imageName2 = /(?:构建|编译|上传|推送|打包).*镜像|镜像.*(?:构建|上传|推送)|(?:build|push).*image|docker (?:build|push)/i;
+  var buildStep = /拉取?代码|检出|装依赖|代码分析|扫描|编译|单元测试|checkout|sonar|semgrep|^build$|^test$/i;
+  function stageCluster(name) {
+    if (!releaseName2.test(name)) return;
+    const pre = /预生产|预产|\bpre\b/i.test(name);
+    const test = /测试|\btest\b/i.test(name);
+    const prod = /生产|正式|\b(?:prod(?:uction)?|prd)\b/i.test(name.replace(/预生产/g, ""));
+    if (Number(pre) + Number(test) + Number(prod) !== 1) return;
+    return pre ? DEFAULT_CLUSTER : test ? TEST_CLUSTER : PRODUCTION_CLUSTER;
+  }
+  function branchOf(run2) {
+    const branch = run2.values.BRANCH?.trim().replace(/^refs\/heads\//, "");
+    if (branch && !run2.invalidParameters && !branchError(branch)) return branch;
+  }
+  function disabled(run2, cluster) {
+    const flag = cluster === DEFAULT_CLUSTER ? "INSTALLPRE" : cluster === TEST_CLUSTER ? "INSTALLTEST" : "";
+    return !!flag && !run2.invalidParameters && disabledSwitch.test(run2.values[flag] ?? "");
+  }
+  async function readLatest(service, first, deadline) {
+    if (first.values.BRANCH || first.invalidParameters) return first;
+    const detail = await runInfo(service, first.runName, deadline).catch(() => void 0);
+    if (!detail) return first;
+    return {
+      ...detail,
+      number: first.number || detail.number,
+      created: first.created || detail.created,
+      values: { ...first.values, ...detail.values }
+    };
+  }
+  function outcome(run2, stages) {
+    const releases = stages.filter((stage) => releaseName2.test(stage.name));
+    const allSkipped = releases.length > 0 && releases.every(skipped);
+    if (run2.phase === "success" && !run2.invalidParameters) {
+      const published = [DEFAULT_CLUSTER, TEST_CLUSTER, PRODUCTION_CLUSTER].filter((cluster) => {
+        const matches3 = releases.filter((stage) => stageCluster(stage.name) === cluster);
+        return matches3.length > 0 && matches3.every(completed) && !disabled(run2, cluster);
+      });
+      if (published.length) return { published };
+      const executed = stages.filter((stage) => !skipped(stage));
+      if ((!releases.length || allSkipped) && executed.some(({ name }) => imageName2.test(name)) && executed.every(
+        (stage) => completed(stage) && (imageName2.test(stage.name) || buildStep.test(stage.name))
+      )) {
+        return "image";
+      }
+    }
+    if (allSkipped) return "skipped";
+  }
+  async function findDeployment(service, rows, cluster, latest2, deadline) {
+    let checked = 0;
+    for (const run2 of rows) {
+      const current = run2.runName === latest2.runName;
+      const candidate = run2.phase === "success" && !disabled(run2, cluster);
+      if (!candidate && !(current && (run2.phase === "success" || run2.phase === "failed"))) continue;
+      if (++checked > POLICY.branchStageLimit || Date.now() >= deadline) return;
+      const stages = await nodes(service, run2.runName, deadline).catch(() => []);
+      if (current) {
+        if (run2.phase === "failed" && cancelledStages(stages)) latest2.cancelled = true;
+        latest2.outcome = outcome(run2, stages);
+      }
+      const matches3 = stages.filter((stage) => stageCluster(stage.name) === cluster);
+      if (!candidate) {
+        if (run2.phase === "success" && matches3.some((stage) => !skipped(stage))) return;
+        continue;
+      }
+      if (!stages.length) return;
+      if (!matches3.length || matches3.every(skipped)) continue;
+      if (!matches3.every(completed) || run2.invalidParameters) return;
+      const detail = current || run2.values.BRANCH ? run2 : await runInfo(service, run2.runName, deadline);
+      if (detail.phase !== "success" || disabled(detail, cluster)) return;
+      const branch = branchOf(detail);
+      if (!branch) return;
+      return {
+        branch,
+        cluster,
+        runName: run2.runName,
+        number: run2.number || detail.number,
+        created: run2.created || detail.created
+      };
+    }
+  }
+  async function latestForCard(service, cluster) {
+    const rows = [...await history(service, cluster ? POLICY.branchHistoryLimit : 1)];
+    rows.sort((a, b) => b.created - a.created);
+    const first = rows[0];
+    if (!first) return null;
+    const deadline = Date.now() + POLICY.branchLookupTimeout;
+    const current = await readLatest(service, first, deadline);
+    const latest2 = { ...summary(current), branch: branchOf(current) };
+    if (current.cancelled) latest2.cancelled = true;
+    if (cluster) {
+      rows[0] = current;
+      latest2.deployment = await findDeployment(service, rows, cluster, latest2, deadline).catch(() => void 0);
+    }
+    return latest2;
+  }
+
+  // src/kubesphere/mate/observation.ts
+  function validateCluster2(cluster) {
+    if (!WORKLOAD_CLUSTERS.includes(cluster)) throw new KsError("\u8BF7\u9009\u62E9\u5DF2\u914D\u7F6E\u7684\u96C6\u7FA4\u67E5\u770B\u5DE5\u4F5C\u8D1F\u8F7D", 400);
+  }
+  function workspaceFor(cluster) {
+    if (cluster === PRODUCTION_CLUSTER) return PRODUCTION_WORKSPACE;
+    if (cluster === DEFAULT_CLUSTER) return DEFAULT_PROJECTS[0].workspace;
+    throw new KsError("\u6D4B\u8BD5\u73AF\u5883\u4F7F\u7528\u9884\u751F\u4EA7\u5171\u4EAB\u6D41\u6C34\u7EBF\uFF0C\u8BF7\u4ECE\u9884\u751F\u4EA7\u96C6\u7FA4\u8BFB\u53D6\u8FD0\u884C\u8BB0\u5F55", 400);
+  }
+  async function pipelineIndex(cluster) {
+    const { projects, skipped: skipped2 } = await discoverProjects({ cluster, workspace: workspaceFor(cluster) });
+    const warnings = skipped2 ? ["\u90E8\u5206\u9879\u76EE\u6807\u8BC6\u4E0D\u53EF\u7528"] : [];
+    const services = await parallel(projects, async (project) => {
+      try {
+        return await discover(project);
+      } catch (error) {
+        if (error instanceof KsError && error.code === 401) throw error;
+        warnings.push(
+          project.project + (error instanceof KsError && error.code === 403 ? " \u65E0\u6D41\u6C34\u7EBF\u67E5\u770B\u6743\u9650" : " \u6D41\u6C34\u7EBF\u8BFB\u53D6\u5931\u8D25")
+        );
+        return [];
+      }
+    });
+    return { projects, services: services.flat(), warnings };
+  }
+  async function namespaces(cluster) {
+    const rows = await listObjects(
+      "/kapis/clusters/" + cluster + "/resources.kubesphere.io/v1alpha3/namespaces"
+    );
+    return rows.flatMap((item) => {
+      const meta = object(item.metadata);
+      const id = meta.name;
+      if (!isSegment(id) || meta.clusterName && meta.clusterName !== cluster) return [];
+      const alias = object(meta.annotations)["kubesphere.io/alias-name"];
+      return [
+        {
+          cluster,
+          workspace: cluster === TEST_CLUSTER ? "" : workspaceFor(cluster),
+          projectId: id,
+          namespace: id,
+          project: isLabel(alias) ? alias : id
+        }
+      ];
+    });
+  }
+  async function observe(request) {
+    switch (request.action) {
+      case "identity": {
+        const digest = await subjectDigest(await observerIdentity());
+        await observeAccount(digest);
+        return digest;
+      }
+      case "namespaces":
+      case "deployments":
+      case "pipelines":
+        validateCluster2(request.cluster);
+        if (request.action === "namespaces") return namespaces(request.cluster);
+        if (request.action === "deployments") return readDeployments(request.cluster);
+        return pipelineIndex(request.cluster);
+      case "detail":
+      case "images": {
+        const d = request.deployment;
+        validateCluster2(d.cluster);
+        workloadUrl(d);
+        if (d.kind !== "deployments") throw new KsError("\u4EC5\u652F\u6301\u67E5\u770B\u90E8\u7F72\u7C7B\u578B\u7684\u5DE5\u4F5C\u8D1F\u8F7D", 400);
+        return request.action === "detail" ? readDeployment(d) : runningImages(d);
+      }
+      case "latest":
+      case "history": {
+        const p = request.pipeline;
+        validateCluster2(p.cluster);
+        pipelineUrl(p);
+        if (p.workspace !== workspaceFor(p.cluster) || keyOf(p, p.pipeline) !== p.id)
+          throw new KsError("\u6D41\u6C34\u7EBF\u6240\u5C5E\u96C6\u7FA4\u6216\u9879\u76EE\u4E0D\u5339\u914D", 400);
+        if (request.action === "latest") {
+          const target2 = request.shared && p.cluster === DEFAULT_CLUSTER ? TEST_CLUSTER : p.cluster;
+          const last = await latestForCard(p, target2);
+          return last ? [last] : [];
+        }
+        return (await history(p)).map(summary);
+      }
+      default:
+        throw new KsError("\u672A\u77E5\u7684\u5DE5\u4F5C\u8D1F\u8F7D\u67E5\u8BE2", 400);
+    }
+  }
+
+  // src/kubesphere/mate/packageHistory.ts
+  function matchRun(run2, values, file) {
+    if (run2.jenkinsfile && run2.jenkinsfile !== file) return "different";
+    if (run2.invalidParameters) return "unknown";
+    const fields2 = Object.entries(run2.values);
+    if (fields2.some(([key, value]) => values[key] !== value)) return "different";
+    if (!run2.jenkinsfile || fields2.length !== Object.keys(values).length) return "unknown";
+    return "exact";
+  }
+  async function packageHistory(service, intent, { page = 1, runName }, options) {
+    assertRunnable(service);
+    if (runName !== void 0 && !isSegment(runName)) throw new KsError("\u6253\u5305\u8FD0\u884C\u8D44\u6E90\u540D\u65E0\u6548", 400);
+    const deadline = Date.now() + POLICY.evidenceTimeout;
+    const [definition2, source] = await Promise.all([
+      details(service, deadline),
+      runName ? runInfo(service, runName, deadline) : historyPage(service, page, deadline)
+    ]);
+    const draft = { service, mode: "package", branch: "release", checks: {}, options };
+    const { template, values, configuration, signature } = await resolveTemplate(
+      draft,
+      definition2,
+      intent,
+      "first" in source ? source.first : void 0,
+      deadline
+    );
+    if (template.error) throw new KsError(template.error, 422);
+    const target2 = {
+      serviceId: service.id,
+      pipeline: service.pipeline,
+      repository: definition2.repository,
+      repositoryHost: repositoryHost(values.GITURL?.trim() ?? ""),
+      branch: draft.branch,
+      sonar: /^true$/i.test(values["check-code"] ?? ""),
+      semgrep: /^true$/i.test(values["semgrep-check"] ?? ""),
+      signature
+    };
+    const describe = (run3) => ({
+      number: run3.number || null,
+      runName: run3.runName,
+      url: runUrl(service, run3.runName),
+      phase: run3.phase,
+      created: run3.created || null,
+      match: matchRun(run3, values, definition2.file)
+    });
+    if ("records" in source) {
+      const { records, total, nextPage } = source;
+      const times = records.map((r) => r.created);
+      return {
+        ...target2,
+        page,
+        nextPage,
+        total,
+        scanned: records.length,
+        firstRunName: records[0]?.runName ?? null,
+        lastRunName: records.at(-1)?.runName ?? null,
+        oldestCreated: times.length && times.every(Boolean) ? Math.min(...times) : null,
+        runs: records.filter((r) => isActive(r.phase) || r.phase === "success").map(describe).filter((r) => r.match !== "different")
+      };
+    }
+    const run2 = describe(source);
+    if (run2.match !== "exact" || run2.phase !== "success") return { ...target2, run: run2 };
+    const verification = await verifyPackage(
+      {
+        service,
+        mode: draft.mode,
+        branch: draft.branch,
+        started: source.created,
+        phase: source.phase,
+        run: summary(source),
+        signature,
+        configuration,
+        previous: [],
+        buildStages: template.buildStages,
+        scanStages: template.scanStages,
+        dependencyStages: template.dependencyStages,
+        deployStages: template.deployStages,
+        skippedStages: template.skippedStages
+      },
+      deadline,
+      source
+    );
+    return { ...target2, run: { ...run2, verification } };
+  }
+
+  // src/kubesphere/platform.ts
+  function serviceById(state, id) {
+    const matches3 = state.services.filter((s) => s.id === id);
+    if (matches3.length !== 1) throw new KsError("\u672A\u627E\u5230\u552F\u4E00\u7684\u670D\u52A1\uFF0C\u8BF7\u5237\u65B0\u540E\u6838\u5BF9\u9879\u76EE\u548C\u6D41\u6C34\u7EBF", 404);
+    const service = matches3[0];
+    assertRunnable(service);
+    return service;
+  }
+  var prepared = /* @__PURE__ */ new WeakMap();
+  async function preparePre(target2) {
+    const { serviceId, branch, host, repository, expectedCommit } = target2;
+    const invalid = typeof branch === "string" ? branchError(branch) : "\u8BF7\u9009\u62E9\u76EE\u6807\u5206\u652F";
+    if (invalid) throw new KsError(invalid, 400);
+    if (expectedCommit !== void 0 && (typeof expectedCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(expectedCommit)))
+      throw new KsError("\u9700\u8981\u5B8C\u6574\u7684\u76EE\u6807\u63D0\u4EA4\u53F7\u624D\u80FD\u9884\u53D1\u5E03", 400);
+    const state = await read();
+    assertSessionForSubmit(state);
+    const service = serviceById(state, serviceId);
+    checkTarget(state, service);
+    if (!host || !repository || repository !== service.repository)
+      throw new KsError("\u672C\u673A\u4ED3\u5E93\u4E0E\u670D\u52A1\u76EE\u5F55\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u5173\u8054", 409);
+    const fresh = await plan({
+      service,
+      branch,
+      mode: "deploy",
+      checks: {},
+      options: { pre: true, test: false },
+      expectedCommit
+    });
+    const { preview, template } = fresh;
+    if (host !== fresh.host) throw new KsError("\u672C\u673A\u4ED3\u5E93\u4E3B\u673A\u4E0E\u6D41\u6C34\u7EBF GITURL \u4E0D\u4E00\u81F4", 409);
+    if (preview.error) throw new KsError(preview.error, 409);
+    if (preview.duplicate) throw new KsError("\u6D41\u6C34\u7EBF\u5DF2\u6709\u5728\u9014\u4EFB\u52A1\uFF0C\u8BF7\u5F85\u5176\u7ED3\u675F\u540E\u518D\u6838\u5BF9\u76EE\u6807\u7248\u672C", 409);
+    const pre = template.params.find((p) => p.name === "INSTALLPRE");
+    const others = template.params.filter((p) => /^(INSTALL|DEPLOY)/.test(p.name) && p !== pre);
+    if (!pre || !/^true$/i.test(String(pre.value)) || !template.deployStages.length || template.reliesOnTestHistory || others.some((p) => !disabledSwitch.test(String(p.value))))
+      throw new KsError("\u65E0\u6CD5\u9501\u5B9A\u72EC\u7ACB\u9884\u751F\u4EA7\u5F00\u5173\uFF0C\u8BF7\u6838\u5BF9 INSTALLPRE \u548C\u5176\u4ED6\u73AF\u5883\u5F00\u5173", 409);
+    if (!template.buildStages.length) throw new KsError("\u672A\u786E\u8BA4\u672C\u6B21\u9884\u53D1\u5E03\u7684\u955C\u50CF\u6784\u5EFA\u9636\u6BB5", 409);
+    await fresh.authorize();
+    const latest2 = await read();
+    assertSessionForSubmit(latest2);
+    checkTarget(latest2, service);
+    preview.params = preview.params.filter(
+      (p) => /^(?:BRANCH$|INSTALL|DEPLOY|DOCKERARM$|check-code$|semgrep-check$)/.test(p.name)
+    );
+    if (expectedCommit)
+      prepared.set(preview, { snapshot: structuredClone(preview), expires: Date.now() + POLICY.previewTtl });
+    return preview;
+  }
+  async function submitPre(preview, jobId) {
+    const entry = prepared.get(preview);
+    prepared.delete(preview);
+    if (!entry || entry.expires <= Date.now() || !entry.snapshot.expectedCommit || JSON.stringify(entry.snapshot) !== JSON.stringify(preview))
+      throw new KsError("\u9884\u751F\u4EA7\u6838\u9A8C\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u63D0\u4EA4\u548C\u914D\u7F6E", 409);
+    if (typeof jobId !== "string" || !/^[a-zA-Z0-9_.:-]{1,256}$/.test(jobId))
+      throw new KsError("\u4E00\u952E\u4EFB\u52A1\u7F16\u53F7\u65E0\u6548", 400);
+    return submit([entry.snapshot], jobId);
+  }
+
+  // src/kubesphere/platform-gate.ts
+  var tail3 = Promise.resolve();
+  function withServiceGate(fn) {
+    const result = tail3.then(fn);
+    tail3 = result.then(
+      () => {
+      },
+      () => {
+      }
+    );
+    return result;
+  }
+
+  // src/kubesphere/release/model.ts
+  function requireValue(value, message) {
+    if (!value) throw new Error(message);
+  }
+  function field(value, label) {
+    requireValue(
+      typeof value === "string" && value.trim() && !/[\u0000-\u001f\u007f]/.test(value),
+      "\u8BF7\u68C0\u67E5" + label
+    );
+    return value;
+  }
+  function ref(value) {
+    const name = field(value, "\u5206\u652F\u540D\u79F0");
+    requireValue(!/^-|^@?$|\.\.|@\{|[ ~^:?*[\]\\]|(?:^|\/)\.|\.lock(?:\/|$)|\/\/|^\/|[./]$/.test(name), "\u5206\u652F\u540D\u79F0\u65E0\u6548");
+    return name;
+  }
+  function isCommit(value) {
+    return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+  }
+  function safeText(text2) {
+    if (typeof text2 !== "string" || !/[\u4e00-\u9fff]/.test(text2) || /:\/\/|[^\s]+@[^\s]+:|(?:cookie|authorization|bearer|token|password|secret)[\s:=]/i.test(text2)) {
+      return "\u64CD\u4F5C\u672A\u5B8C\u6210\uFF0C\u8BF7\u6838\u5BF9\u672C\u673A\u548C\u8FD0\u884C\u4E2D\u5FC3\u7684\u8BB0\u5F55";
+    }
+    return text2.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 1024);
+  }
+  var reason = (error) => safeText(error instanceof Error ? error.message : void 0);
+  var sameRepository = (a, b) => a.repoId === b.repoId || a.path === b.path || a.host === b.host && a.repository === b.repository;
+  function checkIdentity(binding, info) {
+    requireValue(info?.target === binding.target, "\u76EE\u6807\u5206\u652F\u4E0E\u5173\u8054\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
+    requireValue(
+      info.repoId === binding.repoId && info.path === binding.path && info.host === binding.host && info.repository === binding.repository && info.remote === binding.remote,
+      "\u672C\u673A\u76EE\u5F55\u6216\u8FDC\u7A0B\u4ED3\u5E93\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u6D4B\u8BD5\u5173\u8054"
+    );
+  }
+  function serviceKey(service) {
+    const w = service.workload;
+    return JSON.stringify([
+      service.id,
+      service.cluster,
+      service.workspace,
+      service.projectId,
+      service.pipeline,
+      service.repository,
+      service.alias,
+      w?.cluster,
+      w?.namespace,
+      w?.kind,
+      w?.name
+    ]);
+  }
+
+  // src/kubesphere/release/native.ts
+  var Interrupted = class extends Error {
+  };
+  async function native(action, payload = {}) {
+    const runtime = globalThis.InternalDevToolkit;
+    const host = await runtime.componentInspectorBackground.readyNativeHost();
+    const port = chrome.runtime.connectNative(host);
+    const id = crypto.randomUUID();
+    const minutes = action === "ksCommit" ? 20 : 5;
+    let timer;
+    try {
+      return await new Promise((resolve2, reject) => {
+        timer = setTimeout(() => reject(new Interrupted("\u672C\u673A\u64CD\u4F5C\u8D85\u65F6\uFF0C\u8BF7\u5148\u6838\u5BF9\u5B9E\u9645\u7ED3\u679C")), minutes * 6e4);
+        port.onDisconnect.addListener(() => {
+          void chrome.runtime.lastError;
+          reject(new Interrupted("\u672C\u673A\u8FDE\u63A5\u4E2D\u65AD\uFF0C\u8BF7\u5148\u6838\u5BF9\u5B9E\u9645\u7ED3\u679C"));
+        });
+        port.onMessage.addListener((message) => {
+          if (message?.id !== id) return;
+          if (message.ok === true) resolve2(message);
+          else if (["KS_PUSH_UNCERTAIN", "KS_DSH_UNCERTAIN", "KS_DSH_UNVERIFIED"].includes(message.code)) {
+            reject(new Interrupted(safeText(message.error)));
+          } else reject(new Error(safeText(message.error)));
+        });
+        port.postMessage({ ...payload, id, action });
+      });
+    } finally {
+      clearTimeout(timer);
+      port.disconnect();
+    }
+  }
+  function displayInfo(info) {
+    const {
+      repoId,
+      path,
+      host,
+      repository,
+      remote,
+      remotes,
+      branches,
+      branch,
+      head,
+      staged,
+      unstaged,
+      untracked,
+      ahead,
+      indexTree,
+      target: target2,
+      targetHead,
+      targetContainsSource
+    } = info;
+    return {
+      repoId,
+      path,
+      host,
+      repository,
+      remote,
+      remotes,
+      branches,
+      branch,
+      head,
+      staged,
+      unstaged,
+      untracked,
+      ahead,
+      indexTree,
+      target: target2,
+      targetHead,
+      targetContainsSource
+    };
+  }
+  async function inspect(repoId, remote, target2, online = false) {
+    const { info } = await native("ksInspect", {
+      repoId: field(repoId, "\u672C\u673A\u76EE\u5F55"),
+      ...remote && { remote: field(remote, "\u8FDC\u7A0B\u540D\u79F0") },
+      ...target2 && { target: ref(target2) },
+      online
+    });
+    requireValue(
+      info?.repoId === repoId && (!remote || info.remote === remote) && typeof info.path === "string" && info.path.startsWith("/") && typeof info.host === "string" && /^[\w.-]+$/.test(info.host) && typeof info.repository === "string" && info.repository && !/[:@?#\\\s]/.test(info.repository) && Array.isArray(info.remotes) && info.remotes.includes(info.remote) && Array.isArray(info.branches),
+      "\u672C\u673A\u76EE\u5F55\u6216\u8FDC\u7A0B\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u68C0\u67E5\u6240\u9009 Git \u4ED3\u5E93"
+    );
+    if (online || target2 !== void 0) {
+      requireValue(target2 && info.target === target2, "\u65E0\u6CD5\u6838\u5B9E\u672C\u673A\u68C0\u67E5\u7684\u76EE\u6807\u5206\u652F\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
+    }
+    if (online) {
+      requireValue(
+        info.branch && isCommit(info.head) && isCommit(info.indexTree) && isCommit(info.targetHead) && (info.targetContainsSource === void 0 || typeof info.targetContainsSource === "boolean") && [info.staged, info.unstaged, info.untracked, info.ahead].every((n) => Number.isSafeInteger(n) && n >= 0),
+        "\u65E0\u6CD5\u6838\u5B9E\u5F53\u524D\u5206\u652F\u3001\u6682\u5B58\u5185\u5BB9\u6216\u8FDC\u7AEF\u76EE\u6807\u7248\u672C"
+      );
+      requireValue(info.branch !== target2, "\u8BF7\u5207\u6362\u5230\u529F\u80FD\u5206\u652F\uFF0C\u6E90\u5206\u652F\u548C\u76EE\u6807\u5206\u652F\u4E0D\u80FD\u76F8\u540C");
+    }
+    return info;
+  }
+
+  // src/kubesphere/release/checks.ts
+  function evidence(preview) {
+    return {
+      serviceKey: serviceKey(preview.service),
+      signature: preview.signature,
+      configuration: preview.configuration,
+      accountKey: preview.accountKey
+    };
+  }
+  async function previewPre(binding, previous, expectedCommit) {
+    const { serviceId, target: branch, host, repository } = binding;
+    const preview = await preparePre({ serviceId, branch, host, repository, expectedCommit });
+    requireValue(!preview.error && !preview.duplicate && preview.signature && (preview.accountKey === void 0 || typeof preview.accountKey === "string" && preview.accountKey) && preview.service.id === serviceId && preview.service.repository === repository && preview.mode === "deploy" && preview.branch === branch && preview.expectedCommit === expectedCommit && preview.options?.pre === true && preview.options.test === false, "\u65E0\u6CD5\u6838\u5B9E\u72EC\u7ACB\u9884\u751F\u4EA7\u76EE\u6807\u548C\u90E8\u7F72\u53C2\u6570");
+    if (previous) {
+      requireValue(previous.accountKey === preview.accountKey, "\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
+      requireValue(previous.signature === preview.signature && previous.configuration === preview.configuration && previous.serviceKey === serviceKey(preview.service), "\u670D\u52A1\u3001\u6D41\u6C34\u7EBF\u5B9A\u4E49\u6216\u8FD0\u884C\u53C2\u6570\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
+    }
+    return preview;
+  }
+  async function validate(input) {
+    requireValue(input && typeof input.id === "string", "\u8BF7\u68C0\u67E5\u9879\u76EE\u5173\u8054");
+    const { id, repoId, remote, path, host, repository, confirm } = input;
+    const name = field(input.name, "\u9879\u76EE\u663E\u793A\u540D").trim();
+    const serviceId = field(input.serviceId, "\u9884\u751F\u4EA7\u670D\u52A1");
+    const target2 = ref(input.target);
+    requireValue(["inherit", "always", "never"].includes(confirm), "\u8BF7\u9009\u62E9\u786E\u8BA4\u65B9\u5F0F");
+    const binding = { id, name, repoId, path, host, repository, remote, target: target2, serviceId, confirm };
+    const info = await inspect(repoId, field(remote, "\u8FDC\u7A0B\u540D\u79F0"), target2, true);
+    checkIdentity(binding, info);
+    const preview = await previewPre(binding);
+    return { info, binding, preview };
+  }
+  function checkSnapshot(before, after) {
+    const keys = ["branch", "head", "indexTree", "staged", "ahead", "target", "targetHead"];
+    requireValue(keys.every((key) => before[key] === after[key]), "\u5206\u652F\u3001\u63D0\u4EA4\u3001\u6682\u5B58\u5185\u5BB9\u6216\u76EE\u6807\u7248\u672C\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
+  }
+  async function lockSource(binding, info) {
+    const { info: result } = await native("ksCommit", { info, target: binding.target });
+    checkIdentity(binding, result);
+    if (info.staged) {
+      requireValue(isCommit(result.head) && result.head !== info.head, "\u65E0\u6CD5\u6838\u5B9E\u6682\u5B58\u5185\u5BB9\u5DF2\u63D0\u4EA4\uFF0C\u8BF7\u6838\u5BF9\u529F\u80FD\u5206\u652F");
+      checkSnapshot({ ...info, head: result.head, staged: 0, ahead: 0 }, result);
+    } else {
+      checkSnapshot(info, result);
+    }
+    return result;
+  }
+  async function verifyRemote(job, info) {
+    checkIdentity(job.binding, info);
+    requireValue(info.target === job.target, "\u539F\u4EFB\u52A1\u7684\u76EE\u6807\u5206\u652F\u4E0E\u672C\u673A\u68C0\u67E5\u7ED3\u679C\u4E0D\u4E00\u81F4");
+    requireValue(isCommit(job.commit), "\u672A\u53D6\u5F97\u5B8C\u6574\u7684\u9884\u671F\u76EE\u6807\u63D0\u4EA4");
+    const { verified: verified2 } = await native("ksVerify", { info, target: job.target, commit: job.commit });
+    requireValue(verified2 === true, "\u65E0\u6CD5\u6838\u5B9E\u8FDC\u7AEF\u76EE\u6807\u4E0E\u9884\u671F\u63D0\u4EA4\u4E00\u81F4\uFF0C\u5DF2\u505C\u6B62\u90E8\u7F72");
+  }
+
+  // src/kubesphere/release/jobs.ts
+  var titles = {
+    check: "\u6838\u5BF9\u672C\u673A\u548C\u9884\u751F\u4EA7\u6743\u9650",
+    source: "\u9501\u5B9A\u529F\u80FD\u5206\u652F\u63D0\u4EA4",
+    merge: "\u5408\u5E76\u5E76\u63A8\u9001\u76EE\u6807\u5206\u652F",
+    verify: "\u6838\u5BF9\u8FDC\u7AEF\u7248\u672C\u548C\u90E8\u7F72\u53C2\u6570",
+    submit: "\u63D0\u4EA4\u9884\u751F\u4EA7\u6D41\u6C34\u7EBF",
+    build: "\u6838\u5BF9\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4",
+    deploy: "\u6838\u5BF9\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5",
+    ready: "\u6838\u5BF9\u65B0\u7248\u672C\u5B9E\u4F8B\u5C31\u7EEA"
+  };
+  var steps = Object.keys(titles);
+  var deploymentSucceeded = (job) => job.steps[steps.indexOf("deploy")]?.status === "success";
+  function createJob(binding, branch, evidence2, retry) {
+    const job = {
+      id: crypto.randomUUID(),
+      name: binding.name,
+      bindingId: binding.id,
+      serviceId: binding.serviceId,
+      target: binding.target,
+      branch,
+      binding,
+      started: Date.now(),
+      ...evidence2,
+      phase: "check",
+      status: "running",
+      canRetry: false,
+      steps: steps.map((key) => ({ title: titles[key], status: "pending" }))
+    };
+    if (retry) {
+      job.retryOf = retry.id;
+      job.commit = retry.commit;
+      job.sourceCommit = retry.sourceCommit;
+      setStep(job, "source", "skipped", "\u4EC5\u91CD\u8BD5\u90E8\u7F72\uFF0C\u6CBF\u7528\u539F\u63D0\u4EA4");
+      setStep(job, "merge", "skipped", "\u4E0D\u518D\u5408\u5E76\u6216\u63A8\u9001");
+    }
+    setStep(job, "check", "running");
+    return job;
+  }
+  function setStep(job, key, status, note) {
+    const step = job.steps[steps.indexOf(key)];
+    if (step.status === status && step.note === note) return;
+    step.status = status;
+    step.at = Date.now();
+    if (note) step.note = note;
+    else delete step.note;
+  }
+  function stop(job, error, status = "failed", canRetry = false) {
+    job.phase = "done";
+    job.status = status;
+    job.finished = Date.now();
+    job.error = error;
+    job.canRetry = canRetry;
+    if (!job.batchId) job.noticePending = true;
+    for (const step of job.steps) {
+      if (step.status === "running") Object.assign(step, { status, at: job.finished, note: error });
+      if (step.status === "pending") Object.assign(step, { status: "skipped", at: job.finished });
+    }
+  }
+  var inFlight = (task) => isActive(task.phase) || !!task.readinessUntil;
+  function isPre(task) {
+    return task.mode === "deploy" && (!task.targets || task.targets.pre === true && task.targets.test === false);
+  }
+  function verified(task, commit) {
+    return isPre(task) && task.phase === "success" && !task.readinessUntil && task.run?.phase === "success" && !!task.run.runName && task.checkedOutCommit === commit && (!task.expectedCommit || task.expectedCommit === commit) && task.deployed === true && task.ready === true && !!task.image?.digest && !!task.image.ref;
+  }
+  function alreadyDeployed(state, batches, binding, commit) {
+    if (!isCommit(commit)) return false;
+    const same = (serviceId, target2) => serviceId === binding.serviceId && target2 === binding.target;
+    return state.jobs.some(
+      (job) => same(job.serviceId, job.target) && job.binding.host === binding.host && job.binding.repository === binding.repository && job.status === "success" && job.commit === commit
+    ) || batches.some((b) => b.tasks.some(
+      (t) => same(t.service.id, t.branch) && t.service.repository === binding.repository && verified(t, commit)
+    ));
+  }
+  function matches2(job, batch) {
+    const [t] = batch.tasks;
+    return batch.releaseJobId === job.id && (!job.batchId || batch.id === job.batchId) && batch.mode === "deploy" && batch.tasks.length === 1 && t && isPre(t) && t.service.id === job.serviceId && serviceKey(t.service) === job.serviceKey && t.branch === job.target && t.signature === job.signature && isCommit(job.commit) && t.expectedCommit === job.commit;
+  }
+  function linkedBatch(job, batches) {
+    const found = batches.filter((b) => b.releaseJobId === job.id);
+    if (found.length === 1 && matches2(job, found[0])) return found[0];
+  }
+  function canRetryFailure(job, task) {
+    return task.phase === "failed" && task.retrySafe === true && !inFlight(task) && !task.deployed && !deploymentSucceeded(job) && (!task.run || task.run.phase === "failed") && (!task.checkedOutCommit || task.checkedOutCommit === job.commit);
+  }
+  function retryable(job, state, batches) {
+    if (!job.canRetry || job.status !== "failed" || !job.batchId || !isCommit(job.commit)) return false;
+    const current = state.bindings.find((b) => b.id === job.bindingId);
+    if (JSON.stringify(current) !== JSON.stringify(job.binding)) return false;
+    const original = linkedBatch(job, batches);
+    if (!original?.tasks[0] || !canRetryFailure(job, original.tasks[0])) return false;
+    return !batches.slice(0, batches.indexOf(original)).some((b) => b.tasks.some(
+      (t) => t.service.id === job.serviceId && t.branch === job.target && isPre(t)
+    ));
+  }
+  function failedPipeline(job, task, failure2, matched) {
+    if (deploymentSucceeded(job)) {
+      if (!matched) setStep(job, "build", "unverified", "\u672A\u80FD\u6838\u5B9E\u672C\u6B21\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u4E00\u81F4");
+      setStep(job, "ready", "unverified", "\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u65B0\u7248\u672C\u955C\u50CF\u548C\u5B9E\u4F8B");
+      return stop(job, failure2);
+    }
+    if (!canRetryFailure(job, task)) {
+      const mismatch = task.checkedOutCommit && !matched;
+      setStep(job, "deploy", "unverified", "\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C\uFF0C\u8BF7\u5148\u6838\u5BF9\u539F\u8FD0\u884C");
+      return stop(job, failure2 + (mismatch ? "\uFF0C\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u7248\u672C\u4E0D\u4E00\u81F4" : "\uFF0C\u53D1\u5E03\u7ED3\u679C\u5F85\u6838\u9A8C"), "unverified");
+    }
+    if (task.stage && task.deployStages?.includes(task.stage)) {
+      if (!matched) setStep(job, "build", "unverified", "\u672A\u83B7\u5F97\u5B8C\u6574\u7684\u6784\u5EFA\u63D0\u4EA4\u8BC1\u636E");
+      setStep(job, "deploy", "failed", failure2);
+    }
+    return stop(job, failure2, "failed", true);
+  }
+  function reconcile(job, batches, interrupted) {
+    if (job.phase === "done") return;
+    if (job.phase !== "track" && job.phase !== "submit") {
+      const uncertain = job.phase === "source" || job.phase === "merge";
+      return stop(job, uncertain ? "\u540E\u53F0\u4E2D\u65AD\uFF0C\u8BF7\u5148\u6838\u5B9E\u672C\u673A\u63D0\u4EA4\u548C\u8FDC\u7AEF\u5206\u652F\uFF0C\u672A\u53D1\u8D77\u90E8\u7F72" : "\u540E\u53F0\u5728\u63D0\u4EA4\u90E8\u7F72\u524D\u4E2D\u65AD\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9", uncertain ? "unverified" : "failed");
+    }
+    const batch = linkedBatch(job, batches);
+    if (!batch) {
+      if (!deploymentSucceeded(job)) setStep(job, "deploy", "unverified", "\u8BF7\u6838\u5BF9\u539F\u6279\u6B21\u7684\u53D1\u5E03\u7ED3\u679C");
+      return stop(job, interrupted || "\u672A\u80FD\u552F\u4E00\u5173\u8054\u539F\u6279\u6B21\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u4E2D\u5FC3\uFF0C\u672A\u81EA\u52A8\u8865\u53D1", "unverified");
+    }
+    const t = batch.tasks[0];
+    job.batchId = batch.id;
+    job.phase = "track";
+    job.status = "running";
+    delete job.error;
+    const note = t.note && safeText(t.note);
+    const stage = t.stage && safeText("\u9636\u6BB5 " + t.stage);
+    const progress = [phaseText[t.phase], stage, note].filter(Boolean).join(" \xB7 ");
+    if (t.deployed === true) setStep(job, "deploy", "success", "\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F");
+    if (t.phase === "unknown" || t.phase === "submitting") {
+      if (t.phase === "unknown") {
+        job.status = "unverified";
+        job.error = note || "\u6B63\u5728\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u53D7\u7406\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4";
+      }
+      return setStep(job, "submit", "running", progress);
+    }
+    const actual = t.checkedOutCommit;
+    const matched = isCommit(actual) && actual === job.commit;
+    if (t.run?.runName) setStep(job, "submit", "success", "\u8FD0\u884C " + t.run.runName);
+    if (matched) setStep(job, "build", "success", actual);
+    else if (t.run?.runName) setStep(job, "build", "running", progress);
+    if (t.phase === "failed" && !inFlight(t)) {
+      const failure2 = stage ? stage + " \xB7 " + (note || "\u6267\u884C\u5931\u8D25") : note || (t.run?.runName ? "\u9884\u751F\u4EA7\u6D41\u6C34\u7EBF\u5931\u8D25" : "\u9884\u751F\u4EA7\u8BF7\u6C42\u5931\u8D25");
+      return failedPipeline(job, t, failure2, matched);
+    }
+    if (!t.run?.runName) {
+      if (!deploymentSucceeded(job)) setStep(job, "deploy", "unverified", "\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C");
+      return stop(job, note || "\u7F3A\u5C11\u672C\u6B21\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u53D7\u7406", "unverified");
+    }
+    if (deploymentSucceeded(job)) setStep(job, "ready", "running", progress);
+    else if (matched) setStep(job, "deploy", "running", progress);
+    if (inFlight(t)) return;
+    if (!matched && !deploymentSucceeded(job)) setStep(job, "deploy", "unverified", "\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C");
+    if (actual && !matched) {
+      return stop(job, "\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u7248\u672C\u4E0D\u4E00\u81F4" + (isCommit(actual) ? "\uFF0C\u5B9E\u9645\u4E3A " + actual : ""), "unverified");
+    }
+    if (!matched || !verified(t, job.commit)) {
+      const missing = !matched ? "\u7F3A\u5C11\u5B9E\u9645\u6784\u5EFA\u7248\u672C\u8BC1\u636E" : !t.deployed ? "\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u6210\u529F" : "\u672A\u80FD\u786E\u8BA4\u672C\u6B21\u6784\u5EFA\u7684\u955C\u50CF\u548C\u5B9E\u4F8B\u5C31\u7EEA";
+      return stop(job, note || missing, "unverified");
+    }
+    setStep(job, "ready", "success", "\u5DF2\u6838\u5BF9\u672C\u6B21\u6784\u5EFA\u7684\u955C\u50CF\u548C\u5C31\u7EEA\u5B9E\u4F8B");
+    job.status = "success";
+    job.phase = "done";
+    job.finished = t.finished ?? batch.finished ?? Date.now();
+  }
+
+  // src/kubesphere/release/state.ts
+  var executing = /* @__PURE__ */ new Set();
+  async function load() {
+    const { ksRelease } = await chrome.storage.local.get("ksRelease");
+    if (ksRelease === void 0) return { confirm: true, bindings: [], jobs: [] };
+    requireValue(
+      typeof ksRelease?.confirm === "boolean" && Array.isArray(ksRelease.bindings) && Array.isArray(ksRelease.jobs),
+      "\u53D1\u5E03\u8BB0\u5F55\u635F\u574F\uFF0C\u5DF2\u505C\u6B62\u6267\u884C\uFF0C\u8BF7\u6838\u5BF9\u672C\u5730\u5B58\u50A8"
+    );
+    return ksRelease;
+  }
+  var notifying = /* @__PURE__ */ new Set();
+  async function notify(job) {
+    if (notifying.has(job.id)) return;
+    notifying.add(job.id);
+    try {
+      const step = job.steps.find((item) => item.status === job.status);
+      await chrome.notifications.create(NOTICE_PREFIX + "release-" + job.id, {
+        type: "basic",
+        iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+        title: job.status === "failed" ? "\u4E00\u952E\u9884\u53D1\u5E03\u5931\u8D25" : "\u4E00\u952E\u9884\u53D1\u5E03\u5F85\u6838\u9A8C",
+        message: safeText(job.name + " \xB7 " + (step?.title || "\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3") + " \xB7 " + job.error)
+      });
+      await withServiceGate(async () => {
+        const state = await load();
+        const saved = state.jobs.find((item) => item.id === job.id);
+        if (saved?.noticePending) {
+          delete saved.noticePending;
+          await chrome.storage.local.set({ ksRelease: state });
+        }
+      });
+    } catch {
+    } finally {
+      notifying.delete(job.id);
+    }
+  }
+  async function transaction(fn) {
+    const { result, pending } = await withServiceGate(async () => {
+      const [state, { batches }] = await Promise.all([load(), read()]);
+      const before = JSON.stringify(state);
+      for (const job of state.jobs) {
+        if (job.phase !== "done" && !executing.has(job.id)) reconcile(job, batches);
+      }
+      const result2 = fn(state, batches);
+      for (const job of state.jobs) {
+        if (job.noticePending && batches.some((b) => b.releaseJobId === job.id)) delete job.noticePending;
+      }
+      if (before !== JSON.stringify(state)) {
+        let history2 = 0;
+        state.jobs = state.jobs.filter((job) => job.phase !== "done" || ++history2 <= 200);
+        await chrome.storage.local.set({ ksRelease: state });
+      }
+      return { result: result2, pending: state.jobs.filter((job) => job.noticePending) };
+    });
+    await Promise.all(pending.map(notify));
+    return result;
+  }
+  async function isServiceBusy(id) {
+    return (await load()).jobs.some((job) => job.serviceId === id && job.phase !== "done");
+  }
+  function assertFree(state, batches, binding, own) {
+    requireValue(
+      !state.jobs.some((job) => job.id !== own && job.phase !== "done" && (job.serviceId === binding.serviceId || sameRepository(job.binding, binding))),
+      "\u8BE5\u670D\u52A1\u6216\u4ED3\u5E93\u5DF2\u6709\u53D1\u5E03\u4EFB\u52A1\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3"
+    );
+    requireValue(!batches.some((batch) => batch.tasks.some((task) => task.service.id === binding.serviceId && inFlight(task))), "\u8BE5\u670D\u52A1\u5DF2\u6709\u5728\u9014\u6279\u6B21\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3");
+  }
+  function lookup(state, id) {
+    const binding = state.bindings.find((item) => item.id === id);
+    requireValue(binding, "\u9879\u76EE\u5173\u8054\u4E0D\u5B58\u5728\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
+    return binding;
+  }
+  function checkBinding(state, binding) {
+    requireValue(JSON.stringify(lookup(state, binding.id)) === JSON.stringify(binding), "\u9879\u76EE\u5173\u8054\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
+  }
+  function recoverReleases() {
+    return transaction(() => {
+    });
+  }
+  function snapshot2() {
+    return transaction((state, batches) => ({
+      confirm: state.confirm,
+      bindings: state.bindings,
+      jobs: state.jobs.map((item) => {
+        const { binding, signature, configuration, accountKey, serviceKey: serviceKey2, phase, retryOf, noticePending, ...job } = item;
+        job.canRetry = retryable(item, state, batches) && !state.jobs.some((j) => j.serviceId === job.serviceId && j.phase !== "done");
+        return job;
+      })
+    }));
+  }
+
+  // src/kubesphere/release/workflow.ts
+  var tickets = /* @__PURE__ */ new Map();
+  function invalidate(id) {
+    for (const [token, ticket] of tickets) {
+      if (!id || ticket.binding.id === id || ticket.expires <= Date.now()) tickets.delete(token);
+    }
+  }
+  function latest(state, batches, binding) {
+    const job = state.jobs.find((j) => j.serviceId === binding.serviceId || sameRepository(j.binding, binding));
+    const batch = batches.find((b) => b.tasks.some((t) => t.service.id === binding.serviceId));
+    return JSON.stringify([job?.id, batch?.id]);
+  }
+  async function prepare(id) {
+    const binding = await transaction((state, batches) => {
+      const binding2 = lookup(state, id);
+      assertFree(state, batches, binding2);
+      return binding2;
+    });
+    const { info, preview } = await validate(binding);
+    return transaction((state, batches) => {
+      checkBinding(state, binding);
+      assertFree(state, batches, binding);
+      const candidates = info.targetContainsSource === true ? [info.targetHead] : info.targetContainsSource === false ? [info.head] : [info.targetHead, info.head];
+      const repeatCommit = info.staged ? void 0 : candidates.find((commit) => alreadyDeployed(state, batches, binding, commit));
+      const last = state.jobs.find((j) => j.serviceId === binding.serviceId || sameRepository(j.binding, binding));
+      const needsReview = !info.staged && last?.status === "failed" && deploymentSucceeded(last) && last.serviceId === binding.serviceId && last.target === binding.target && !!last.commit && candidates.includes(last.commit);
+      const confirm = !!repeatCommit || needsReview || last?.status === "unverified" || binding.confirm === "always" || binding.confirm === "inherit" && state.confirm;
+      for (const [token2, ticket] of tickets) if (ticket.expires <= Date.now()) tickets.delete(token2);
+      const token = crypto.randomUUID();
+      tickets.set(token, {
+        binding,
+        info,
+        evidence: evidence(preview),
+        globalConfirm: state.confirm,
+        repeatCommit,
+        latest: latest(state, batches, binding),
+        expires: Date.now() + 12e4
+      });
+      return { token, confirm, binding, info: displayInfo(info), alreadyDeployed: !!repeatCommit };
+    });
+  }
+  function checkTicket(state, ticket) {
+    requireValue(ticket.expires > Date.now(), "\u786E\u8BA4\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5");
+    requireValue(ticket.globalConfirm === state.confirm, "\u786E\u8BA4\u9009\u9879\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5");
+    checkBinding(state, ticket.binding);
+  }
+  function retryJob(state, batches, id) {
+    const original = state.jobs.find((job) => job.id === id);
+    requireValue(
+      original && retryable(original, state, batches),
+      "\u4EC5\u80FD\u91CD\u8BD5\u539F\u6279\u6B21\u5DF2\u660E\u786E\u5931\u8D25\u7684\u90E8\u7F72\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3"
+    );
+    checkBinding(state, original.binding);
+    assertFree(state, batches, original.binding);
+    const newer = state.jobs.slice(0, state.jobs.indexOf(original));
+    requireValue(
+      !newer.some((job) => job.serviceId === original.serviceId && job.batchId),
+      "\u8BE5\u670D\u52A1\u5DF2\u6709\u66F4\u65B0\u7684\u90E8\u7F72\uFF0C\u8BF7\u6838\u5BF9\u6700\u65B0\u8BB0\u5F55"
+    );
+    const { binding, branch, signature, configuration, accountKey, serviceKey: serviceKey2 } = original;
+    return createJob(binding, branch, { signature, configuration, accountKey, serviceKey: serviceKey2 }, original);
+  }
+  async function start(input) {
+    let ticket;
+    if ("token" in input) {
+      ticket = tickets.get(input.token);
+      tickets.delete(input.token);
+      requireValue(ticket, "\u786E\u8BA4\u5DF2\u5931\u6548\u6216\u5DF2\u4F7F\u7528\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5");
+    }
+    let reserved;
+    try {
+      const job = await transaction((state, batches) => {
+        let job2;
+        if ("jobId" in input) {
+          job2 = retryJob(state, batches, input.jobId);
+        } else {
+          const current = ticket;
+          checkTicket(state, current);
+          assertFree(state, batches, current.binding);
+          requireValue(current.latest === latest(state, batches, current.binding), "\u5DF2\u6709\u66F4\u65B0\u7684\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
+          job2 = createJob(current.binding, current.info.branch, current.evidence);
+        }
+        reserved = job2.id;
+        executing.add(job2.id);
+        state.jobs.unshift(job2);
+        return job2;
+      });
+      void execute(job, ticket).catch(() => {
+      }).finally(() => executing.delete(job.id));
+      return { jobId: job.id };
+    } catch (error) {
+      if (reserved) executing.delete(reserved);
+      throw error;
+    }
+  }
+  function checkpoint(job, ticket) {
+    return transaction((state, batches) => {
+      const i = state.jobs.findIndex((j) => j.id === job.id && j.phase !== "done");
+      requireValue(i >= 0, "\u53D1\u5E03\u8BB0\u5F55\u5DF2\u6539\u53D8\uFF0C\u5DF2\u505C\u6B62\u64CD\u4F5C");
+      checkBinding(state, job.binding);
+      assertFree(state, batches, job.binding, job.id);
+      if (ticket && job.phase === "source") checkTicket(state, ticket);
+      if (job.phase === "submit" && !job.retryOf && alreadyDeployed(state, batches, job.binding, job.commit)) {
+        requireValue(ticket?.repeatCommit === job.commit, "\u8BE5\u7248\u672C\u5DF2\u6210\u529F\u90E8\u7F72\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u662F\u5426\u518D\u6B21\u90E8\u7F72");
+      }
+      if (job.phase === "submit" && job.retryOf) {
+        const original = state.jobs.find((j) => j.id === job.retryOf);
+        requireValue(original && retryable(original, state, batches), "\u539F\u90E8\u7F72\u8BB0\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
+        original.canRetry = false;
+      }
+      state.jobs[i] = job;
+    });
+  }
+  async function merge(job, ticket) {
+    const { binding, target: target2 } = job;
+    const info = await inspect(binding.repoId, binding.remote, target2, true);
+    checkIdentity(binding, info);
+    checkSnapshot(ticket.info, info);
+    await previewPre(binding, job);
+    job.phase = "source";
+    setStep(job, "check", "success", "\u5DF2\u6838\u5B9E\u4ED3\u5E93\u3001\u76EE\u6807\u3001\u53C2\u6570\u548C\u8FD0\u884C\u6743\u9650");
+    setStep(job, "source", "running", info.staged ? "\u7531 DSH \u63D0\u4EA4\u6682\u5B58\u5E76\u63A8\u9001\u529F\u80FD\u5206\u652F" : "\u6838\u5BF9\u672C\u5730\u63D0\u4EA4");
+    await checkpoint(job, ticket);
+    const source = await lockSource(binding, info);
+    job.sourceCommit = source.head;
+    setStep(job, "source", "success", (info.staged ? "\u5DF2\u6838\u5B9E DSH \u63D0\u4EA4\u548C\u63A8\u9001 " : "\u65E0\u6682\u5B58\uFF0C\u6CBF\u7528\u672C\u5730\u63D0\u4EA4 ") + source.head);
+    job.phase = "merge";
+    setStep(job, "merge", "running", "\u57FA\u4E8E\u8FDC\u7AEF\u76EE\u6807 " + info.targetHead);
+    await checkpoint(job);
+    await previewPre(binding, job);
+    const result = await native("ksMerge", { info: source, target: target2 });
+    requireValue(isCommit(result.commit) && typeof result.skipped === "boolean" && result.skipped === (result.commit === info.targetHead), "\u672A\u80FD\u6838\u5B9E\u5408\u5E76\u548C\u63A8\u9001\u7ED3\u679C\uFF0C\u8BF7\u6838\u5BF9\u8FDC\u7AEF\u7248\u672C");
+    job.commit = result.commit;
+    setStep(
+      job,
+      "merge",
+      result.skipped ? "skipped" : "success",
+      (result.skipped ? "\u76EE\u6807\u5DF2\u5305\u542B\u529F\u80FD\u63D0\u4EA4\uFF0C\u6CBF\u7528 " : "\u5DF2\u63A8\u9001 ") + result.commit
+    );
+    return source;
+  }
+  async function execute(job, ticket) {
+    let handedOff = false;
+    let failure2;
+    try {
+      const { binding } = job;
+      let info;
+      if (ticket) info = await merge(job, ticket);
+      else {
+        info = await inspect(binding.repoId, binding.remote, binding.target, false);
+        await verifyRemote(job, info);
+        setStep(job, "check", "success", "\u5DF2\u6838\u5BF9\u539F\u5173\u8054\u548C\u76EE\u6807\u7248\u672C");
+      }
+      job.phase = "verify";
+      setStep(job, "verify", "running", "\u9884\u671F\u63D0\u4EA4 " + job.commit);
+      await checkpoint(job);
+      const preview = await previewPre(binding, job, job.commit);
+      await verifyRemote(job, info);
+      setStep(job, "verify", "success", "\u8FDC\u7AEF\u76EE\u6807\u4E0E\u9884\u671F\u63D0\u4EA4\u4E00\u81F4\uFF0C\u5DF2\u590D\u6838\u6743\u9650\u548C\u914D\u7F6E");
+      job.phase = "submit";
+      setStep(job, "submit", "running");
+      await checkpoint(job, ticket);
+      handedOff = true;
+      job.batchId = await submitPre(preview, job.id);
+    } catch (error) {
+      failure2 = reason(error);
+      if (!handedOff) stop(job, failure2, error instanceof Interrupted ? "unverified" : "failed");
+    }
+    await transaction((state, batches) => {
+      const i = state.jobs.findIndex((j) => j.id === job.id);
+      if (i < 0) return;
+      if (handedOff) reconcile(job, batches, failure2);
+      state.jobs[i] = job;
+    });
+  }
+
+  // src/kubesphere/release.ts
+  function editable(state, id) {
+    requireValue(
+      !state.jobs.some((job) => job.bindingId === id && job.phase !== "done"),
+      "\u8BE5\u5173\u8054\u6B63\u5728\u53D1\u5E03\uFF0C\u7ED3\u675F\u540E\u518D\u4FEE\u6539\u6216\u5220\u9664"
+    );
+    return lookup(state, id);
+  }
+  async function save(input) {
+    const old = input?.id ? await transaction((state) => editable(state, input.id)) : void 0;
+    const { binding } = await validate(input);
+    return transaction((state) => {
+      if (old) {
+        checkBinding(state, old);
+        const current = editable(state, old.id);
+        state.bindings[state.bindings.indexOf(current)] = binding;
+        invalidate(old.id);
+      } else {
+        binding.id = crypto.randomUUID();
+        state.bindings.push(binding);
+      }
+      return binding;
+    });
+  }
+  async function releaseCommand(ks, payload = {}) {
+    switch (ks) {
+      case "release.read":
+        return snapshot2();
+      case "release.settings": {
+        const { confirm } = payload;
+        requireValue(typeof confirm === "boolean", "\u8BF7\u9009\u62E9\u662F\u5426\u9700\u8981\u4E8C\u6B21\u786E\u8BA4");
+        return transaction((state) => {
+          if (state.confirm !== confirm) invalidate();
+          state.confirm = confirm;
+        });
+      }
+      case "release.choose": {
+        const selected = await native("ksChoose");
+        if (selected.cancelled) return null;
+        const info = await inspect(selected.repoId);
+        requireValue(selected.path === info.path, "\u6240\u9009\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9");
+        return displayInfo(info);
+      }
+      case "release.inspect": {
+        const repoId = field(payload.repoId, "\u672C\u673A\u76EE\u5F55");
+        const remote = payload.remote === void 0 ? void 0 : field(payload.remote, "\u8FDC\u7A0B\u540D\u79F0");
+        const target2 = payload.target === void 0 ? void 0 : field(payload.target, "\u76EE\u6807\u5206\u652F");
+        return displayInfo(await inspect(repoId, remote, target2));
+      }
+      case "release.test":
+        return { info: displayInfo((await validate(payload.binding)).info) };
+      case "release.save":
+        return save(payload.binding);
+      case "release.remove":
+        return transaction((state) => {
+          const binding = editable(state, field(payload.id, "\u9879\u76EE\u5173\u8054"));
+          state.bindings.splice(state.bindings.indexOf(binding), 1);
+          invalidate(binding.id);
+        });
+      case "release.prepare":
+        return prepare(field(payload.id, "\u9879\u76EE\u5173\u8054"));
+      case "release.start":
+        requireValue(Object.keys(payload).length === 1, "\u8BF7\u53EA\u63D0\u4EA4\u786E\u8BA4\u4EE4\u724C");
+        return start({ token: field(payload.token, "\u786E\u8BA4\u4EE4\u724C") });
+      case "release.retry":
+        requireValue(Object.keys(payload).length === 1, "\u8BF7\u53EA\u63D0\u4EA4\u539F\u4EFB\u52A1\u7F16\u53F7");
+        return start({ jobId: field(payload.jobId, "\u539F\u4EFB\u52A1\u7F16\u53F7") });
+      default:
+        throw new Error("\u672A\u77E5\u7684\u9884\u53D1\u5E03\u64CD\u4F5C");
+    }
+  }
+
+  // src/kubesphere/platform-panel.ts
+  var tickets2 = /* @__PURE__ */ new Map();
+  async function snapshot3() {
+    const { connection, warning, lastSync, projects, services, workloads, batches } = await read();
+    return { connection, warning, lastSync, projects, services, workloads, batches };
+  }
+  function runOptions({ target: target2, checks = {} }) {
+    if (target2 !== "test" && target2 !== "pre" && target2 !== "package")
+      throw new KsError("\u4EC5\u652F\u6301\u6D4B\u8BD5\u90E8\u7F72\u3001\u9884\u751F\u4EA7\u90E8\u7F72\u6216\u751F\u4EA7\u6253\u5305", 400);
+    if (object(checks) !== checks || Object.entries(object(checks)).some(
+      ([key, value]) => !["sonar", "semgrep", "arm"].includes(key) || typeof value !== "boolean"
+    ))
+      throw new KsError("\u68C0\u67E5\u9879\u548C\u6784\u5EFA\u5F00\u5173\u5FC5\u987B\u4E3A\u6709\u6548\u9009\u9879", 400);
+    return { ...object(checks), pre: target2 === "pre", test: target2 === "test" };
+  }
+  async function reusable(service, candidate, preview) {
+    const current = await packageHistory(service, void 0, { runName: candidate }, preview.options);
+    if (current.signature !== preview.signature || !("run" in current) || !current.run) return;
+    const { verification, number, runName } = current.run;
+    if (number && verification?.status === "complete" && verification.checkedOutCommit)
+      return { number, runName, commit: verification.checkedOutCommit };
+  }
+  async function previewBatch(payload) {
+    const { ids, target: target2 } = payload;
+    const options = runOptions(payload);
+    const mode = target2 === "package" ? "package" : "deploy";
+    const branch = string(payload.branch).trim();
+    if (!Array.isArray(ids) || !ids.length || ids.length > 30 || new Set(ids).size !== ids.length || ids.some((id) => typeof id !== "string" || !id))
+      throw new KsError("\u8BF7\u9009\u62E9 1 \u5230 30 \u4E2A\u4E0D\u540C\u7684\u670D\u52A1", 400);
+    if (mode === "package" && branch !== "release") throw new KsError("\u751F\u4EA7\u6253\u5305\u53EA\u5141\u8BB8 release \u5206\u652F", 400);
+    const state = await read();
+    assertSessionForSubmit(state);
+    const previews = [];
+    const items2 = await parallel(ids, async (id) => {
+      try {
+        const service = serviceById(state, id);
+        const { preview, authorize, candidate } = await plan({ service, mode, branch, checks: {}, options });
+        const { signature, controls, duplicate, buildStages, deployStages } = preview;
+        const branches = preview.branches.filter((b) => !branchError(b));
+        const item = { id, branch, branches, controls, signature, duplicate, buildStages, deployStages };
+        if (preview.error) return { ...item, error: preview.error };
+        checkTarget(await read(), service);
+        await authorize();
+        const verified2 = candidate && !duplicate ? await reusable(service, candidate, preview).catch(() => void 0) : void 0;
+        previews.push({ ...preview, params: [] });
+        return { ...item, reusable: verified2 };
+      } catch (error) {
+        return { id, branch, branches: [], signature: "", error: describeError(error) };
+      }
+    });
+    if (previews.length !== ids.length) return { token: "", items: items2 };
+    const now = Date.now();
+    for (const [key, entry] of tickets2) if (entry.expires <= now) tickets2.delete(key);
+    if (tickets2.size >= 64) tickets2.delete(tickets2.keys().next().value);
+    const token = crypto.randomUUID();
+    previews.sort((a, b) => ids.indexOf(a.service.id) - ids.indexOf(b.service.id));
+    tickets2.set(token, { expires: now + POLICY.previewTtl, previews });
+    return { token, items: items2 };
+  }
+  function submitTicket(payload) {
+    if (Object.keys(payload).some((key) => key !== "token")) throw new KsError("\u8BF7\u53EA\u63D0\u4EA4\u9884\u89C8\u7F16\u53F7", 400);
+    const token = string(payload.token);
+    const entry = tickets2.get(token);
+    tickets2.delete(token);
+    return withServiceGate(async () => {
+      if (!entry || Date.now() >= entry.expires) throw new KsError("\u9884\u89C8\u5DF2\u5931\u6548\u6216\u5DF2\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8", 409);
+      for (const p of entry.previews)
+        if (await isServiceBusy(p.service.id)) throw new KsError("\u8BE5\u670D\u52A1\u5DF2\u6709\u4E00\u952E\u53D1\u5E03\u4EFB\u52A1\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3", 409);
+      return { batchId: await submit(entry.previews) };
+    });
+  }
+  async function panelCommand(ks, payload) {
+    const id = string(payload.id);
+    switch (ks) {
+      case "read":
+        return snapshot3();
+      case "sync":
+        await sync();
+        await poll();
+        return snapshot3();
+      case "poll":
+        await poll();
+        return snapshot3();
+      case "login": {
+        const result = await startDingTalk();
+        if (result === "console") {
+          await syncAfterLogin();
+          await poll();
+        }
+        return result;
+      }
+      case "favorite":
+        return change((state) => {
+          if (typeof payload.favorite !== "boolean") throw new KsError("\u8BF7\u9009\u62E9\u6536\u85CF\u72B6\u6001", 400);
+          serviceById(state, id).favorite = payload.favorite;
+        });
+      case "latest": {
+        const cluster = string(payload.cluster);
+        if (![TEST_CLUSTER, DEFAULT_CLUSTER, PRODUCTION_CLUSTER].includes(cluster))
+          throw new KsError("\u8BF7\u9009\u62E9\u5177\u4F53\u7684\u73AF\u5883\u67E5\u770B\u8FD0\u884C\u8BB0\u5F55", 400);
+        return latestForCard(serviceById(await read(), id), cluster);
+      }
+      case "history":
+        return (await history(serviceById(await read(), id))).map(summary);
+      case "observe":
+        return observe(payload.request);
+      case "preview":
+        return previewBatch(payload);
+      case "submit":
+        return submitTicket(payload);
+      case "packageHistory": {
+        const { page, runName } = payload;
+        if (page !== void 0 && typeof page !== "number" || runName !== void 0 && typeof runName !== "string")
+          throw new KsError("\u8BF7\u6838\u5BF9\u9875\u7801\u548C\u8FD0\u884C\u8D44\u6E90\u540D", 400);
+        return packageHistory(
+          serviceById(await read(), id),
+          void 0,
+          { page, runName },
+          runOptions({ target: "package", checks: payload.checks })
+        );
+      }
+      case "resolve": {
+        const { runName } = payload;
+        if (runName !== void 0 && (typeof runName !== "string" || !runName))
+          throw new KsError("\u8BF7\u586B\u5199\u6709\u6548\u7684\u8FD0\u884C\u8D44\u6E90\u540D", 400);
+        return resolve(string(payload.batchId), id, runName);
+      }
+      default:
+        if (ks.startsWith("release.")) return releaseCommand(ks, payload);
+        throw new KsError("\u4E0D\u652F\u6301\u7684\u670D\u52A1\u64CD\u4F5C", 400);
+    }
+  }
+
+  // src/kubesphere/background.ts
+  function fromPanel(sender) {
+    const page = chrome.runtime.getURL("popup.html");
+    return sender.id === chrome.runtime.id && sender.url?.split("#")[0] === page && (!sender.tab?.url || sender.tab.url.split("#")[0] === page) && (sender.frameId === void 0 || sender.frameId === 0) && (!sender.origin || sender.origin === "chrome-extension://" + chrome.runtime.id);
+  }
+  function safeError(error, ks) {
+    const message = ks.startsWith("release.") && error instanceof Error ? error.message : describeError(error);
+    if (!/[\u4e00-\u9fff]/.test(message) || /:\/\/|[\w.-]+@[\w.-]+:|[\r\n]|bearer\s|(?:token|password|secret|cookie)\s*[:=]/i.test(message))
+      return "\u65E0\u6CD5\u5B8C\u6210\u6B64\u64CD\u4F5C\uFF0C\u8BF7\u6838\u5BF9\u767B\u5F55\u72B6\u6001\u548C\u8FD0\u884C\u8BB0\u5F55";
+    return message.slice(0, 500);
+  }
+  chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (typeof message?.ks !== "string" || "type" in message || !fromPanel(sender)) return false;
+    const { ks, payload = {} } = message;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      respond({ ok: false, error: "\u670D\u52A1\u8BF7\u6C42\u683C\u5F0F\u65E0\u6548" });
+      return false;
+    }
+    void panelCommand(ks, payload).then(
+      (value) => respond({ ok: true, value }),
+      (error) => {
+        if (error instanceof KsError && error.code === 401 && ks !== "observe") run(checkLoginSignal("panel"));
+        respond({ ok: false, error: safeError(error, ks) });
+      }
+    );
+    return true;
+  });
+  function run(operation) {
+    void operation.catch(() => console.warn("\u670D\u52A1\u72B6\u6001\u66F4\u65B0\u4E2D\u65AD\uFF0C\u8BF7\u5237\u65B0\u8FD0\u884C\u4E2D\u5FC3\u6838\u5BF9\u539F\u4EFB\u52A1"));
+  }
+  async function consoleVisit(login) {
+    const { connection } = await read();
+    if (login) {
+      if (!["login", "recovering"].includes(connection)) await checkLoginSignal("console");
+      await badge();
+    } else if (connection !== "online") {
+      await syncAfterLogin();
+      await poll();
+    }
+  }
+  chrome.tabs.onUpdated.addListener((_id, change2, tab) => {
+    if (tab.status !== "complete" || !(change2.status === "complete" || change2.url) || !tab.url?.startsWith(ORIGIN + "/"))
+      return;
+    const login = isLoginPage(tab.url);
+    if (tab.active || !login) run(consoleVisit(login));
+  });
+  chrome.notifications.onClicked.addListener((id) => {
+    if (!id.startsWith(NOTICE_PREFIX)) return;
+    run(openRunCenter());
+    run(chrome.notifications.clear(id));
+  });
+  var waking;
+  function wake() {
+    waking ??= recover().finally(recoverReleases).finally(() => {
+      waking = void 0;
+    });
+    run(waking);
+  }
+  chrome.runtime.onInstalled.addListener(wake);
+  chrome.runtime.onStartup.addListener(wake);
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === FOLLOW) wake();
+  });
+  chrome.storage.onChanged.addListener(({ mate }, area) => {
+    if (area === "local" && mate?.newValue?.batches?.some((b) => b.releaseJobId))
+      run(recoverReleases());
+  });
+  wake();
 })();
