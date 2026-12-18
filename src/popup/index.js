@@ -784,6 +784,29 @@
     }
   }
 
+  async function syncSilentAdminTokenRefresh(scope, expectedSessionId, nextTokenValue) {
+    const requestRevision = revision;
+    const requestRefreshId = refreshId;
+    if (!env.isCurrent(scope) || sessionId !== expectedSessionId) return;
+    if (!await ns.token.verifySilentRefresh(scope, expectedSessionId, nextTokenValue)) return;
+    const [token, records] = await Promise.all([
+      ns.token.getToken(scope),
+      ns.adminLoginHistory.getRecords(scope),
+    ]);
+    if (!env.isCurrent(scope) || sessionId !== expectedSessionId ||
+        requestRevision !== revision || requestRefreshId !== refreshId) return;
+    // 同值续期也有独立收据，迟到的事件由最新一笔的监听负责展示。
+    if (!token?.token || token.token !== nextTokenValue.token || token.refreshNonce !== nextTokenValue.refreshNonce) return;
+    if (adminLoginPending || activeSave) return;
+    if (!edited.has('tokenValue')) {
+      renderToken(token);
+      renderAdminHistory(records);
+      ns.workspaceUi?.syncHeader();
+    } else {
+      renderAdminHistory(records);
+    }
+  }
+
   function bindEnvironment() {
     $('adminEnvironmentOptions').addEventListener('click', (event) => {
       const option = event.target.closest('button[data-environment]');
@@ -799,11 +822,21 @@
         reloadEnvironment();
         return;
       }
-      if (!adminInitialized || !changes[env.key('adminSession', scope)]) return;
-      const notify = adminFeedback(scope, { passive: true });
-      refreshAdminSession(scope).catch((error) => {
-        if (env.isCurrent(scope)) notify(`账号信息刷新失败，请重试。${error.message}`, 'err');
-      });
+      if (!adminInitialized) return;
+      if (changes[env.key('adminSession', scope)]) {
+        const notify = adminFeedback(scope, { passive: true });
+        refreshAdminSession(scope).catch((error) => {
+          if (env.isCurrent(scope)) notify(`账号信息刷新失败，请重试。${error.message}`, 'err');
+        });
+        return;
+      }
+      const tokenChange = changes[env.key('adminToken', scope)];
+      if (tokenChange?.newValue?.token && sessionId &&
+          tokenChange.newValue.refreshNonce && tokenChange.newValue.refreshNonce !== tokenChange.oldValue?.refreshNonce &&
+          typeof tokenChange.newValue.refreshedForSessionId === 'string' &&
+          tokenChange.newValue.refreshedForSessionId === sessionId) {
+        syncSilentAdminTokenRefresh(scope, sessionId, tokenChange.newValue).catch(() => {});
+      }
     });
   }
 
@@ -838,7 +871,7 @@
     ns.workspaceUi?.registerFeatureLifecycle('otherLogin', ns.otherLoginUi);
     ns.workspaceUi?.registerFeatureLifecycle('appLogin', ns.appLoginUi);
     ns.workspaceUi?.registerFeatureLifecycle('componentInspector', ns.componentInspectorUi);
-    ns.workspaceUi?.registerFeatureLifecycle('service', ns.servicesUi);
+    ns.workspaceUi?.registerFeatureLifecycle('service', ns.serviceLoader);
     await ns.workspaceUi?.init();
     ns.ui.observeActions?.();
     ns.workspaceUi?.syncHeader();

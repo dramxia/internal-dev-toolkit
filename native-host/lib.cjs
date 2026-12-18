@@ -328,12 +328,18 @@ function ensure(value, message = '本机项目或分支状态已变化，请重�
 }
 
 function repoAddress(url) {
-  // 不对路径做 URL 折叠或解码。只传回主机与组/项目，凭据、端口和地址原文留在本机。
-  const match = /^(?:(?:https?|ssh):\/\/(?:[^/?#@\s]+@)?([a-z0-9][a-z0-9.-]*)(?::\d{1,5})?\/|[\w.-]+@([a-z0-9][a-z0-9.-]*):)(.+)$/i.exec(url);
-  const repository = match?.[3].replace(/\.git$/i, '');
-  ensure(repository?.includes('/') && repository.split('/').every(p => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(p)),
-    '请选择带有主机名和组名的 HTTPS 或 SSH 仓库地址');
-  return { host: (match[1] || match[2]).toLowerCase(), repository };
+  // 不折叠、解码路径，HTTPS 禁止用户信息，SSH 仅允许用户名。
+  const uri = /^(https|ssh):\/\/(?:([\w.-]+)@)?([a-z0-9][a-z0-9.-]*)(?::([1-9]\d{0,4}))?\/(.+)$/i.exec(url);
+  const scp = /^([\w.-]+)@([a-z0-9][a-z0-9.-]*):(.+)$/i.exec(url);
+  const https = uri?.[1].toLowerCase() === 'https';
+  const host = (uri?.[3] || scp?.[2])?.toLowerCase();
+  const port = Number(uri?.[4] || (https ? 443 : 22));
+  const repository = (uri?.[5] || scp?.[3])?.replace(/\.git$/i, '');
+  ensure(host && host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) &&
+    !(https && uri[2]) && !/^[-]/.test(uri?.[2] || scp?.[1] || '') && port <= 65535 &&
+    repository?.includes('/') && repository.split('/').every(p => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(p)),
+  '请选择带有主机名和组名的 HTTPS 或 SSH 仓库地址，凭据请使用独立配置');
+  return { host: port === (https ? 443 : 22) ? host : host + ':' + port, repository };
 }
 
 function validBranch(value) {
@@ -388,50 +394,28 @@ async function withCleanup(job, cleanup, resource, staged = false) {
   return result;
 }
 
-// 只对本机写操作加锁。同一仓库的多个 Git 工作树共享一把锁，多个 Chrome 连接也互斥。
-async function withRepoLock(file, job, staged) {
-  const owner = process.pid + '-' + crypto.randomUUID();
-  try { await fs.symlink(owner, file); }
-  catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    const busy = new ReleaseError('此仓库正在执行其他 Git 操作，请稍后重新检查', 'KS_BUSY');
-    const stale = await fs.readlink(file);
-    const pid = Number(stale.split('-')[0]);
-    if (!Number.isSafeInteger(pid) || pid < 1) throw busy;
-    try { process.kill(pid, 0); throw busy; } catch (e) { if (e.code !== 'ESRCH') throw busy; }
-    // 进程异常退出后，只有一个新进程能清除旧锁，不能误删已被接手的锁。
-    const reap = file + '.' + stale + '.reap';
-    try { await fs.mkdir(reap); } catch { throw busy; }
-    try {
-      if (await fs.readlink(file).catch(() => '') !== stale) throw busy;
-      await fs.unlink(file);
-      await fs.symlink(owner, file).catch(() => { throw busy; });
-    } finally { await fs.rmdir(reap); }
-  }
-  return withCleanup(job, async () => {
-    if (await fs.readlink(file) === owner) await fs.unlink(file);
-  }, '仓库写锁', staged);
-}
-
 // Git 会启动传输进程，DSH 也会再启动 Git。超时时终止整组，避免单独杀掉
 // 上层命令后，子进程仍然在后台推送。错误流可能包含凭据，直接丢弃。
-function runReleaseFile(file, args, { cwd, env, input, timeout, maxBuffer }) {
+function runReleaseFile(file, args, { cwd, env, input, timeout, maxBuffer, onSpawn }) {
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
     const chunks = [];
     let size = 0;
     let stopped;
-    function stop(killed) {
+    function stop(killed, overflow = false) {
       if (stopped) return;
-      stopped = { killed };
+      stopped = { killed, overflow };
       try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
     }
     const timer = setTimeout(() => stop(true), timeout);
+    if (child.pid && onSpawn) {
+      try { onSpawn(child.pid); } catch { stop(false); }
+    }
     child.stdin.on('error', () => stop(false));
     child.stdin.end(input);
     child.stdout.on('data', chunk => {
       size += chunk.length;
-      if (size > maxBuffer) stop(false);
+      if (size > maxBuffer) stop(false, true);
       else chunks.push(chunk);
     });
     child.once('error', () => { clearTimeout(timer); reject(new Error()); });
@@ -451,29 +435,248 @@ function gitReleaseActions(dataDir, run, environment) {
   const env = {
     ...Object.fromEntries(Object.entries(environment).filter(([key]) => !key.startsWith('GIT_'))),
     HOME: home, PATH: [...new Set(dirs.filter(d => path.isAbsolute(d)))].join(':'),
-    GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0', GIT_ALLOW_PROTOCOL: 'https:http:ssh',
+    GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0', GIT_ALLOW_PROTOCOL: 'https:ssh',
     GIT_MERGE_AUTOEDIT: 'no',
   };
   const execute = run === runFile ? runReleaseFile : run;
   const flags = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false',
     '-c', 'rerere.enabled=false', '-c', 'merge.autoStash=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
 
+  const scope = new (require('node:async_hooks').AsyncLocalStorage)();
+  const sync = require('node:fs');
+  const id64 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+  const randomId = () => crypto.randomBytes(32).toString('hex');
+  const denied = '本机项目未授权或目录已变化，请重新选择目录';
+  const manual = '归属或进程状态无法核实，请在活动监视器手动核对进程，并用 git worktree list 核对工作树，切勿重新推送';
+  const busy = '此仓库正在执行其他 Git 操作或留有旧锁，请先核对本机残留';
+  const optionalStat = file => fs.lstat(file).catch(e => { if (e.code !== 'ENOENT') throw e; });
+  const owned = stat => stat.uid === process.getuid() && !(stat.mode & 0o077);
+  const stamp = stat => digest([String(stat.dev), String(stat.ino), String(stat.birthtimeNs)]);
+
+  async function registryFiles(create = false) {
+    if (create) await fs.mkdir(registry, { recursive: true, mode: 0o700 });
+    const stat = await optionalStat(registry);
+    if (!stat) return [];
+    ensure(stat.isDirectory() && owned(stat) && (await fs.lstat(dataDir)).isDirectory(), denied);
+    return fs.readdir(registry);
+  }
+
+  async function privateFile(name) {
+    const file = path.join(registry, name);
+    const stat = await fs.lstat(file);
+    ensure(stat.isFile() && stat.nlink === 1 && owned(stat) && stat.size <= 65536, denied);
+    const fd = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const current = await fd.stat({ bigint: true });
+      ensure(current.isFile() && current.nlink === 1n && current.ino === BigInt(stat.ino), denied);
+      return { data: await fd.readFile('utf8'), stamp: stamp(current) };
+    } finally { await fd.close(); }
+  }
+
+  // 签名绑定记录名、内容及安装目录，用于区分自有记录、同名文件和损坏的清单。
+  let key;
+  async function signingKey(create) {
+    if (key) return key;
+    if (create) {
+      const file = path.join(registry, '.key');
+      if (!await optionalStat(file)) {
+        const temp = file + '.' + randomId();
+        await fs.writeFile(temp, randomId(), { flag: 'wx', mode: 0o600 });
+        try { await fs.link(temp, file); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+        finally { await fs.unlink(temp); }
+      }
+    }
+    const { data } = await privateFile('.key');
+    ensure(id64(data), denied);
+    key = data;
+    return key;
+  }
+  const sign = (name, record) => crypto.createHmac('sha256', key)
+    .update(JSON.stringify([registry, name, record])).digest('hex');
+
+  // 原子替换，特别是创建子进程与记录其进程组之间不得让出事件循环。
+  function persist(name, record) {
+    const file = path.join(registry, name);
+    const temp = file + '.' + randomId();
+    sync.writeFileSync(temp, JSON.stringify({ record, signature: sign(name, record) }), { mode: 0o600, flag: 'wx' });
+    sync.renameSync(temp, file);
+  }
+
+  async function readRecord(name) {
+    const { data, stamp } = await privateFile(name);
+    const raw = JSON.parse(data);
+    if (id64(name) && raw && Object.keys(raw).sort().join() === 'endpoints,identity,root' &&
+        typeof raw.root === 'string' && path.isAbsolute(raw.root) && !/[\r\n\0]/.test(raw.root) &&
+        id64(raw.identity) && id64(raw.endpoints)) return { ...raw, state: 'legacy', stamp };
+    await signingKey(false);
+    ensure(raw?.record && sign(name, raw.record) === raw.signature, denied);
+    return { ...raw.record, stamp };
+  }
+
+  async function readGrant(repoId) {
+    ensure(id64(repoId), denied);
+    await registryFiles();
+    const grant = await readRecord(repoId).catch(() => null);
+    ensure(grant, denied);
+    if (grant.state === 'draft' && grant.expiresAt <= Date.now()) grant.state = 'expired';
+    return grant;
+  }
+
+  async function grants() {
+    const entries = [];
+    for (const repoId of (await registryFiles()).filter(id64)) {
+      const record = await readRecord(repoId).catch(() => null);
+      if (!record) continue;
+      if (record.state === 'draft' && record.expiresAt <= Date.now()) record.state = 'expired';
+      entries.push({ ...record, repoId });
+    }
+    return entries;
+  }
+
+  async function listGrants() {
+    const rows = (await grants()).map(({ repoId, root, state, expiresAt }) =>
+      ({ repoId, path: root, state, ...(expiresAt && { expiresAt }) }));
+    ensure(Buffer.byteLength(JSON.stringify(rows)) < 900000, '本机授权记录过多，请手动检查辅助程序目录');
+    return { grants: rows };
+  }
+
+  async function changeGrant(repoId, revoke, draftOnly) {
+    const original = await readGrant(repoId);
+    // 旧格式只有目录签名。必须能当场核实旧仓库，才能确定共享的写锁。
+    const lock = original.lock || (await identify(original.root)).lock;
+    return withRepoLock(lock, async () => {
+      const grant = await readGrant(repoId);
+      ensure(grant.stamp === original.stamp, '本机授权记录已变化，请重新核对', 'KS_CHANGED');
+      if (grant.state === 'legacy' || !revoke) {
+        const repo = await identify(grant.root);
+        ensure(repo.identity === grant.identity && repo.lock === lock && (revoke || repo.endpoints === grant.endpoints), denied);
+      }
+      if (revoke) {
+        ensure(!draftOnly || ['draft', 'expired'].includes(grant.state), '该授权已保存，请核对关联后再撤销');
+        ensure((await readGrant(repoId)).stamp === original.stamp, denied);
+        await fs.unlink(path.join(registry, repoId));
+        return { revoked: true };
+      }
+      ensure(grant.state !== 'expired', '草稿授权已过期，请重新选择目录', 'KS_EXPIRED');
+      if (grant.state === 'draft') {
+        const { root, identity, endpoints } = grant;
+        persist(repoId, { root, identity, endpoints, lock, state: 'saved' });
+      }
+      return { confirmed: true };
+    });
+  }
+
+  const taskName = id => id + '.task';
+  const lockPath = lock => path.join(registry, lock + '.lock');
+  const absent = pid => {
+    if (!Number.isSafeInteger(pid) || Math.abs(pid) <= 1 || Math.abs(pid) > 2147483647) return false;
+    try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
+  };
+
+  async function taskScope(action, repoId, job) {
+    const task = { taskId: randomId(), pid: process.pid, createdAt: Date.now(), phase: action,
+      repoId: id64(repoId) ? repoId : undefined, temps: [], children: {} };
+    return scope.run(task, async () => {
+      try { return await job(); }
+      finally {
+        if (task.started) {
+          task.finished = true;
+          // 记录未能移除时留待重连核查，不覆盖已发送的推送结果。
+          try {
+            if (task.lock || task.temps.length || Object.keys(task.children).length) saveTask(task);
+            else await fs.unlink(path.join(registry, taskName(task.taskId)));
+          } catch { /* 已落盘的上一阶段仍可供核对。 */ }
+        }
+      }
+    });
+  }
+
+  async function startTask() {
+    const task = scope.getStore();
+    if (!task.started) {
+      await registryFiles(true);
+      await signingKey(true);
+      task.started = true;
+    }
+    return task;
+  }
+  function saveTask(task) { persist(taskName(task.taskId), task); }
+  function pushPhase(phase, commit) {
+    const task = scope.getStore();
+    task.phase = phase;
+    task.commit = commit;
+    saveTask(task);
+  }
+
+  // 多个工作树共用仓库锁。旧锁仅在明确请求清理且核对原任务后释放。
+  async function withRepoLock(lock, job, staged) {
+    const task = await startTask();
+    const file = lockPath(lock);
+    const owner = process.pid + '-' + crypto.randomUUID();
+    try { await fs.symlink(owner, file); }
+    catch (error) {
+      if (error.code === 'EEXIST') throw new ReleaseError(busy, 'KS_BUSY');
+      throw error;
+    }
+    task.repoLock = lock;
+    task.lock = { owner, stamp: stamp(await fs.lstat(file, { bigint: true })) };
+    return withCleanup(async () => {
+      saveTask(task);
+      return job();
+    }, async () => {
+      ensure(await ownsLock(task), manual);
+      await fs.unlink(file);
+      delete task.lock;
+    }, '仓库写锁', staged);
+  }
+  async function ownsLock(task) {
+    const file = lockPath(task.repoLock);
+    return task.lock && await fs.readlink(file) === task.lock.owner &&
+      stamp(await fs.lstat(file, { bigint: true })) === task.lock.stamp;
+  }
+
+  // 先记录“子进程未知”，再启动。若此时强退，保守转人工，不猜测进程已经退出。
+  function beginChild() {
+    const task = scope.getStore();
+    if (!task?.started) return;
+    const token = randomId();
+    task.children[token] = null;
+    saveTask(task);
+    return {
+      spawned(pid) { task.children[token] = pid; saveTask(task); },
+      closed() {
+        const pid = task.children[token];
+        if (pid === null || absent(-pid)) delete task.children[token];
+        saveTask(task);
+      },
+    };
+  }
+
   async function command(file, args, cwd, failure, {
     baseEnv = env, extraEnv, timeout = 45000, code = 'KS_GIT', input, maxBuffer = 8 * 1024 * 1024,
   } = {}) {
     // 不通过 shell 拼接命令。DSH 无法获取交互授权时须停止，绝不追加放宽权限的参数。
     try {
-      const pending = execute(file, args, { cwd, env: { ...baseEnv, ...extraEnv, PWD: cwd }, encoding: 'utf8',
-        input, timeout, killSignal: 'SIGKILL', maxBuffer });
-      pending.child?.stdin?.end(input);
-      return (await pending).stdout.replace(/\n$/, '');
+      const child = beginChild();
+      try {
+        const pending = execute(file, args, { cwd, env: { ...baseEnv, ...extraEnv, PWD: cwd }, encoding: 'utf8',
+          input, timeout, killSignal: 'SIGKILL', maxBuffer, onSpawn: child?.spawned });
+        pending.child?.stdin?.end(input);
+        return (await pending).stdout.replace(/\n$/, '');
+      } finally { child?.closed(); }
     } catch (error) {
       // Git 和 DSH 的 stderr、命令参数都可能带登录信息。
+      if (error.overflow && scope.getStore()?.phase === 'ksImpact') {
+        throw new ReleaseError('差异过大，请缩小检查范围', 'KS_TRUNCATED');
+      }
       throw new ReleaseError(failure + (error.killed ? '（操作超时）' : ''), code);
     }
   }
   const git = (cwd, args, failure = 'Git 检查失败，请检查本机 Git 和项目状态', extraEnv, code) =>
-    command('/usr/bin/git', [...flags, ...args], cwd, failure, { extraEnv, code });
+    scope.getStore()?.phase === 'ksImpact'
+      ? command('/usr/bin/git', [...flags, '-c', 'core.hooksPath=/dev/null', ...args], cwd, failure,
+        { extraEnv: { ...extraEnv, GIT_NO_LAZY_FETCH: '1' }, code })
+      : command('/usr/bin/git', [...flags, ...args], cwd, failure, { extraEnv, code });
 
   async function identify(root) {
     const worktree = await dirIdentity(root);
@@ -494,7 +697,8 @@ function gitReleaseActions(dataDir, run, environment) {
       identity: digest([worktree, gitDir, common]), endpoints: digest(addresses), lock: digest(common) };
   }
 
-  async function choose() {
+  // 新客户端显式请求只读草稿。旧协议未提供保存动作，仍受同一草稿时限约束。
+  async function choose(readOnly) {
     let chosen;
     try {
       chosen = (await run('/usr/bin/osascript', ['-e', REPO_PICKER_SCRIPT], { encoding: 'utf8', timeout: 120000 })).stdout.replace(/\/?\n?$/, '');
@@ -503,18 +707,21 @@ function gitReleaseActions(dataDir, run, environment) {
       throw new ReleaseError('无法打开 macOS 目录选择窗口，请重试');
     }
     ensure(path.isAbsolute(chosen) && !/[\r\n\0]/.test(chosen), '请选择有效的本机目录');
-    const { root, identity, endpoints } = await identify(await fs.realpath(chosen));
-    const repoId = crypto.randomBytes(32).toString('hex');
-    await fs.mkdir(registry, { recursive: true, mode: 0o700 });
-    await fs.writeFile(path.join(registry, repoId), JSON.stringify({ root, identity, endpoints }), { flag: 'wx', mode: 0o600 });
-    return { repoId, path: root };
+    const { root, identity, endpoints, lock } = await identify(await fs.realpath(chosen));
+    return withRepoLock(lock, async () => {
+      const entries = (await grants()).filter(g => g.identity === identity && g.endpoints === endpoints && g.root === root);
+      const existing = entries.find(g => ['saved', 'legacy'].includes(g.state)) ||
+        entries.find(g => g.state === 'draft' && g.readOnly === readOnly);
+      if (existing) return { repoId: existing.repoId, path: root, created: false };
+      const repoId = randomId();
+      persist(repoId, { root, identity, endpoints, lock, state: 'draft', readOnly, expiresAt: Date.now() + 30 * 60000 });
+      return { repoId, path: root, created: true };
+    });
   }
 
   async function authorized(repoId, requested) {
-    const denied = '本机项目未授权或目录已变化，请重新选择目录';
-    ensure(typeof repoId === 'string' && /^[a-f0-9]{64}$/.test(repoId), denied);
-    const record = await fs.readFile(path.join(registry, repoId), 'utf8').then(JSON.parse, () => null);
-    ensure(record && path.isAbsolute(record.root), denied);
+    const record = await readGrant(repoId);
+    ensure(record.state !== 'expired', '草稿授权已过期，请重新选择目录', 'KS_EXPIRED');
     const repo = await identify(record.root);
     ensure(repo.identity === record.identity, denied);
     ensure(repo.endpoints === record.endpoints, 'Git 远程或推送地址已变化，请重新选择目录并核对关联');
@@ -522,7 +729,7 @@ function gitReleaseActions(dataDir, run, environment) {
     ensure(repo.remotes.includes(remote), '未找到指定的 Git 远程仓库');
     const { read, push } = repo.addresses[remote];
     ensure(read === push && !/[\s\0]/.test(read), 'Git 读取与推送地址不一致或存在多个地址，请检查远程配置');
-    return { ...repo, repoId, remote, ...repoAddress(read) };
+    return { ...repo, repoId, remote, grantState: record.state, readOnly: record.readOnly, ...repoAddress(read) };
   }
 
   async function checkInProgress(repo) {
@@ -542,7 +749,9 @@ function gitReleaseActions(dataDir, run, environment) {
       const value = at < 0 ? 'true' : row.slice(at + 1);
       values.set(key, [...(values.get(key) || []), value]);
     }
-    return key => values.get(key) || [];
+    const get = key => values.get(key) || [];
+    get.externalMerge = [...values.keys()].some(key => /^merge\..+\.driver$/.test(key));
+    return get;
   }
 
   // push 成功时 Git 也按 fetch 规则回写本地引用。只接受远程同名跟踪，
@@ -591,14 +800,21 @@ function gitReleaseActions(dataDir, run, environment) {
   }
 
   async function temporary(job) {
+    const task = await startTask();
     const parent = await fs.realpath(env.TMPDIR || os.tmpdir());
     const dir = await fs.mkdtemp(path.join(parent, 'idt-release-'));
-    const identity = digest(await dirIdentity(dir));
+    const resource = { dir, identity: digest(await dirIdentity(dir)) };
+    task.temps.push(resource);
     const checkOwner = async () => {
-      ensure((await fs.lstat(dir)).isDirectory() && digest(await dirIdentity(dir)) === identity);
+      ensure((await fs.lstat(dir)).isDirectory() && digest(await dirIdentity(dir)) === resource.identity);
     };
-    return withCleanup(() => job(dir, checkOwner), async () => {
+    return withCleanup(async () => {
+      saveTask(task);
+      return job(dir, checkOwner, resource);
+    }, async () => {
       await checkOwner();
+      // 工作树未能解挂时保留整份证据，不能用外层递归删除绕过身份检查。
+      ensure(!resource.work);
       try { await fs.rm(dir, { recursive: true, force: true }); }
       catch (error) {
         if (!['EACCES', 'EPERM', 'ENOTEMPTY'].includes(error.code)) throw error;
@@ -606,6 +822,8 @@ function gitReleaseActions(dataDir, run, environment) {
         await allowRemoval(dir);
         await fs.rm(dir, { recursive: true, force: true });
       }
+      task.temps.splice(task.temps.indexOf(resource), 1);
+      saveTask(task);
     }, '临时目录');
   }
 
@@ -618,8 +836,8 @@ function gitReleaseActions(dataDir, run, environment) {
       await fs.copyFile(path.join(repo.gitDir, 'index'), copy);
       await fs.mkdir(objects);
       await fs.mkdir(empty);
-      return git(empty, ['--git-dir=' + repo.gitDir, 'write-tree'], '暂存区不可用，请检查冲突或暂存文件', {
-        GIT_INDEX_FILE: copy, GIT_OBJECT_DIRECTORY: objects, GIT_WORK_TREE: empty,
+      return git(empty, ['-c', 'core.hooksPath=/dev/null', '--git-dir=' + repo.gitDir, 'write-tree'], '暂存区不可用，请检查冲突或暂存文件', {
+        GIT_INDEX_FILE: copy, GIT_NO_LAZY_FETCH: '1', GIT_OBJECT_DIRECTORY: objects, GIT_WORK_TREE: empty,
         GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(path.join(repo.common, 'objects')),
       });
     });
@@ -639,13 +857,20 @@ function gitReleaseActions(dataDir, run, environment) {
 
   // Git status 和 diff-files 在时间戳接近时会打开工作文件，甚至运行 clean 过滤器。
   // 展示计数只用索引内记录的文件信息与 lstat 比较。仅触碰过时间戳的文件也可能计入。
-  async function unstagedCount(root) {
+  async function unstagedCount(root, names) {
     const output = await command('/usr/bin/git', [...flags, 'ls-files', '-z', '--stage', '--debug'], root,
       '无法读取 Git 索引的文件信息', { extraEnv: { LC_ALL: 'C' }, maxBuffer: 64 * 1024 * 1024 });
     const entry = /([0-7]+) [0-9a-f]+ [0-3]\t([^\0]+)\0  ctime: (\d+):(\d+)\n  mtime: (\d+):(\d+)\n  dev: [^\n]+\n  uid: [^\n]+\n  size: (\d+)\tflags: ([0-9a-f]+)\n?/y;
     const timestamp = (secs, nanos) => BigInt(secs) * 1000000000n + BigInt(nanos);
     const pending = [];
     let count = 0;
+    async function flush() {
+      for (const name of await Promise.all(pending.splice(0))) {
+        if (!name) continue;
+        count++;
+        if (names && names.length <= 200) names.push(name);
+      }
+    }
     while (entry.lastIndex < output.length) {
       const row = entry.exec(output);
       ensure(row, '无法识别本机 Git 索引的文件信息');
@@ -655,10 +880,11 @@ function gitReleaseActions(dataDir, run, environment) {
         if (mode === '160000') return !stat.isDirectory();
         return stat.mtimeNs !== timestamp(mtime, mnsec) || stat.ctimeNs !== timestamp(ctime, cnsec) ||
           stat.size !== BigInt(size) || stat.isSymbolicLink() !== (mode === '120000');
-      }, () => true));
-      if (pending.length === 64) count += (await Promise.all(pending.splice(0))).filter(Boolean).length;
+      }, () => true).then(changed => changed && name));
+      if (pending.length === 64) await flush();
     }
-    return count + (await Promise.all(pending)).filter(Boolean).length;
+    await flush();
+    return count;
   }
 
   async function inspect(repo, target, online, display = true) {
@@ -675,13 +901,15 @@ function gitReleaseActions(dataDir, run, environment) {
     ensure((detached || validBranch(branch)) && objectId(head), '请切换到已有提交且名称有效的本地分支');
 
     // 发布只比较索引和提交。内部复核完全跳过工作文件和未跟踪路径的统计。
-    const names = async args => (await git(root, args)).split('\0').length - 1;
-    const [staged, unstaged, untracked] = await Promise.all([
-      names(['diff', '--cached', '--name-only', '-z', '--find-renames', '--no-ext-diff', '--no-textconv',
+    const [files, unstaged, others] = await Promise.all([
+      git(root, ['diff', '--cached', '--name-only', '-z', '--find-renames', '--no-ext-diff', '--no-textconv',
         '--ignore-submodules=dirty', '--ita-invisible-in-index', head, '--']),
       display ? unstagedCount(root) : 0,
-      display ? names(['ls-files', '-z', '--others', '--exclude-standard', '--']) : 0,
+      display ? git(root, ['ls-files', '-z', '--others', '--exclude-standard', '--']) : '',
     ]);
+    const untracked = others.split('\0').length - 1;
+    const paths = files.split('\0');
+    const staged = paths.length - 1;
     const cfg = await config(root);
     const selected = 'remote.' + remote + '.';
     const local = 'branch.' + branch + '.';
@@ -726,6 +954,19 @@ function gitReleaseActions(dataDir, run, environment) {
     const dsh = online && staged ? await stagedTool(env) : null;
     const info = { repoId, path: root, host, repository, remote, remotes, branches: [...branches].sort(),
       branch, head, staged, unstaged, untracked, ahead, indexTree };
+    if (repo.grantState === 'draft') info.grantState = 'draft';
+    info.hookKey = digest(cfg('core.hookspath'));
+    if (staged && cfg('core.hookspath').length) {
+      const hooks = path.resolve(root, await git(root, ['rev-parse', '--git-path', 'hooks']));
+      info.stagedHooks = paths.some(name => name && within(hooks, path.join(root, name)));
+    }
+    if (display) {
+      info.stagedTotal = staged;
+      info.stagedFiles = paths.slice(0, Math.min(staged, 20)).map(file => {
+        const name = file.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, '�');
+        return name.length > 200 ? name.slice(0, 199) + '…' : name;
+      });
+    }
     if (target !== undefined) info.target = target;
     if (online) {
       info.targetHead = tips.targetHead;
@@ -741,7 +982,7 @@ function gitReleaseActions(dataDir, run, environment) {
   // 跨原生连接传回原始检查结果。计数仅供展示，编辑未暂存或未跟踪文件无需重新确认。
   function snapshot(repo, info) {
     return digest([repo.identity, repo.endpoints, info.repoId, info.remote, info.target, info.targetHead,
-      info.branch, info.head, info.sourceHead, info.indexTree, info.staged, info.ahead]);
+      info.branch, info.head, info.sourceHead, info.indexTree, info.staged, info.ahead, info.hookKey, info.stagedHooks]);
   }
 
   function matchRepo(repo, info) {
@@ -784,20 +1025,57 @@ function gitReleaseActions(dataDir, run, environment) {
 
   // 在原分支解析 includeIf。只核对原目录的执行权限，不读取或复制本机生成的脚本。
   async function projectHooks(repo, work, names) {
-    const original = await git(repo.root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+    const configured = await git(repo.root, ['rev-parse', '--git-path', 'hooks']);
+    const original = path.resolve(repo.root, configured);
+    ensure(path.isAbsolute(configured) || within(repo.root, original), '相对 core.hooksPath 超出项目目录');
     if (!within(repo.root, original) || within(repo.common, original)) return original;
     const copy = path.join(work, path.relative(repo.root, original));
     for (const name of names) {
       const file = path.join(copy, name);
       const available = await executable(file);
-      ensure(available ? within(work, await fs.realpath(file)) && (await fs.stat(file)).isFile()
-        : !await executable(path.join(original, name)),
+      const local = path.join(original, name);
+      // 只允许用户目录中仍明确可执行的脚本，实际执行内容一律取已确认的暂存版本。
+      const enabled = await executable(local);
+      ensure(available === enabled && (!enabled ||
+        (local === await fs.realpath(local) && (await fs.stat(local)).isFile() &&
+         file === await fs.realpath(file) && (await fs.stat(file)).isFile())),
       '独立副本无法安全运行项目钩子 ' + name + '，请核对 core.hooksPath 和已纳入版本管理的脚本');
     }
     return copy;
   }
 
-  async function pushGuard(dir, work, repo, check) {
+  // 工作树最初检出的是远端版本。只允许执行与已确认源提交相同的项目脚本。
+  // 合并本身会替换文件，因此 Git 调用每个钩子时还要再核实，而不能只检查合并前的路径。
+  async function worktreeHooks(dir, work, repo, trusted) {
+    const from = await projectHooks(repo, work, ['post-checkout']);
+    if (!within(work, from)) return from;
+    const guards = path.join(dir, 'checked-hooks');
+    await fs.mkdir(guards, { mode: 0o700 });
+    const names = ['post-checkout', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg',
+      'post-merge', 'reference-transaction', 'post-index-change', 'pre-push'];
+    const relative = names.map(name => path.relative(work, path.join(from, name)));
+    const rows = await git(repo.root, ['ls-tree', '-z', trusted, '--', ...relative.map(p => ':(literal)' + p)]);
+    const blobs = new Map();
+    for (const row of rows.split('\0')) {
+      const match = /^100755 blob ([0-9a-f]+)\t([\s\S]+)$/.exec(row);
+      if (match) blobs.set(match[2], match[1]);
+    }
+    for (const name of names) {
+      const file = path.join(from, name);
+      const oid = blobs.get(path.relative(work, file));
+      if (await executable(file)) {
+        await projectHooks(repo, work, [name]);
+        ensure(oid && await git(work, ['hash-object', '--no-filters', '--', file]) === oid,
+          '项目钩子 ' + name + ' 与已确认源提交不一致，请检查 core.hooksPath');
+      }
+      const script = '#!/usr/bin/env node\nrequire(' + JSON.stringify(__filename) + ').runCheckedHook(' +
+        JSON.stringify(file) + ',' + JSON.stringify(oid || '') + ').catch(() => process.exit(1));\n';
+      await fs.writeFile(path.join(guards, name), script, { mode: 0o700 });
+    }
+    return guards;
+  }
+
+  async function pushGuard(dir, work, repo, checked, check) {
     const hooks = path.join(dir, 'hooks');
     await fs.mkdir(hooks, { mode: 0o700 });
     const required = ['pre-push'];
@@ -805,14 +1083,15 @@ function gitReleaseActions(dataDir, run, environment) {
       required.push('post-merge');
       if (check.commit !== check.head) required.push('pre-merge-commit', 'prepare-commit-msg', 'commit-msg');
     }
-    const original = await projectHooks(repo, work, required);
+    await projectHooks(repo, work, required);
+    const original = checked;
     const entries = await fs.readdir(original).catch(e => { if (e.code !== 'ENOENT') throw e; return []; });
     let hook;
     for (const name of entries) {
       if (name === 'pre-push') {
         const file = path.join(original, name);
         if (await executable(file)) hook = file;
-      } else if (name !== 'expected.json') await fs.symlink(path.join(original, name), path.join(hooks, name));
+      } else if (name !== 'expected.json' && !name.endsWith('.sample')) await fs.symlink(path.join(original, name), path.join(hooks, name));
     }
     const expected = { ...check, remote: repo.remote, urlHash: digest(repo.addresses[repo.remote].push), hook };
     await fs.writeFile(path.join(hooks, 'expected.json'), JSON.stringify(expected), { mode: 0o600 });
@@ -821,7 +1100,7 @@ function gitReleaseActions(dataDir, run, environment) {
     return hooks;
   }
 
-  async function pushCommit(dir, work, state, branch, previous, commit, source) {
+  async function pushCommit(dir, work, checked, state, branch, previous, commit, source) {
     const { repo, info } = state;
     ensure((await identify(work)).endpoints === repo.endpoints, '临时工作目录的 Git 远程配置不一致，已停止推送');
     checkRemoteConfig(await config(work), repo.remote);
@@ -829,7 +1108,7 @@ function gitReleaseActions(dataDir, run, environment) {
     // 改变时 Git 回写用户引用。地址不出现在参数、临时文件或 DSH 环境里。
     const alias = 'idt-' + crypto.randomUUID();
     const ref = 'refs/heads/' + branch;
-    const hooks = await pushGuard(dir, work, repo, {
+    const hooks = await pushGuard(dir, work, repo, checked, {
       alias, ref, previous, commit, source, dataDir, repoId: repo.repoId, identity: repo.identity,
       branch: info.branch, head: info.head, indexTree: info.indexTree,
     });
@@ -837,6 +1116,7 @@ function gitReleaseActions(dataDir, run, environment) {
     ensure(!source || (fresh.trackedHead === state.trackedHead && fresh.sourceHead === previous),
       '功能分支的上游已变化，请重新检查', 'KS_CHANGED');
     if (source) await checkCheckout(repo, info.branch);
+    pushPhase(source ? 'source-pushing' : 'target-pushing', commit);
     const failure = source ? '功能分支推送结果待核验，请先检查远端功能分支，已停止预发布'
       : '目标推送未确认，请核对远端版本、并发更新或推送权限';
     try {
@@ -868,6 +1148,102 @@ function gitReleaseActions(dataDir, run, environment) {
   };
   const localGit = (cwd, args, failure = '创建暂存副本或本机中转库失败', code) =>
     command('/usr/bin/git', [...flags, ...args], cwd, failure, { baseEnv: localEnv, code });
+
+  // 只读影响清单。完整提交号足以定位版本，避免携带作者、说明、补丁或未跟踪文件名。
+  async function impact(repo, info, trial = false) {
+    ensure(typeof trial === 'boolean' && validBranch(info.branch) && objectId(info.head) && objectId(info.indexTree),
+      '请先重新检查功能分支和暂存区', 'KS_CHANGED');
+    const { head, targetHead, indexTree, target, branch } = info;
+    const result = { head, targetHead, indexTree, history: 'unknown', trial: trial ? 'unknown' : 'skipped',
+      commits: [], paths: [], staged: [], unstaged: [], untracked: 0, conflicts: [], truncated: false };
+    const changed = '分支、暂存内容或远端版本已变化，请重新检查影响清单';
+    const limit = rows => {
+      let bytes = 0;
+      const output = [];
+      for (const name of rows) {
+        if (!name) continue;
+        if (output.length >= 200 || (bytes += Buffer.byteLength(name)) > 32768) {
+          result.truncated = true;
+          break;
+        }
+        if (name.length > 512 || /[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ufffd]|:\/\/|[^\s]+@[^\s]+:|(?:bearer|cookie|authorization|token|password|secret|api[-_]?key)[\s:=]|(?:gh[pousr]_|github_pat_|AKIA)[\w-]{12,}/i.test(name)) {
+          result.truncated = true;
+          continue;
+        }
+        output.push(name);
+      }
+      return output;
+    };
+
+    const check = async () => {
+      const current = await authorized(repo.repoId, repo.remote);
+      ensure(current.identity === repo.identity && current.endpoints === repo.endpoints, changed, 'KS_CHANGED');
+      await checkInProgress(current);
+      const cfg = await config(current.root);
+      checkRemoteConfig(cfg, repo.remote);
+      const tips = await readTips(current, target, branch);
+      ensure(tips.targetHead === targetHead && tips.sourceHead === info.sourceHead &&
+        await git(current.root, ['symbolic-ref', 'HEAD'], changed, {}, 'KS_CHANGED') === 'refs/heads/' + branch &&
+        await git(current.root, ['rev-parse', '--verify', 'HEAD'], changed, {}, 'KS_CHANGED') === head, changed, 'KS_CHANGED');
+      return cfg;
+    };
+    const cfg = await check();
+    return temporary(async dir => {
+      // 不检出任何文件，不继承原仓库配置。借读对象，所有新树和索引只落到临时库。
+      const isolated = (args, input) => command('/usr/bin/git', [...flags, '-c', 'core.hooksPath=/dev/null',
+        '-c', 'core.attributesFile=/dev/null', ...args], dir, '无法核实本地历史或暂存树，请先手动同步', {
+        baseEnv: localEnv, input, extraEnv: { GIT_ATTR_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file',
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(path.join(repo.common, 'objects')) },
+      });
+      await isolated(['init', '--quiet', '--template=', '--object-format=' + (head.length === 40 ? 'sha1' : 'sha256')]);
+      const verifyIndex = async () => {
+        await fs.copyFile(path.join(repo.gitDir, 'index'), path.join(dir, '.git/index'));
+        ensure(await isolated(['write-tree']) === indexTree, changed, 'KS_CHANGED');
+      };
+      await verifyIndex();
+      const names = [];
+      await unstagedCount(repo.root, names);
+      result.unstaged = limit(names);
+      result.untracked = (await git(repo.root, ['ls-files', '-z', '--others', '--exclude-standard', '--'])).split('\0').length - 1;
+      const diff = async (before, after) => limit((await isolated(['diff-tree', '--no-commit-id', '-r', '--name-only',
+        '-z', '--no-renames', '--no-ext-diff', '--no-textconv', before, after, '--'])).split('\0'));
+      try {
+        result.staged = await diff(head, indexTree);
+        ensure(await git(repo.root, ['rev-parse', '--is-shallow-repository']) === 'false' &&
+          !cfg('extensions.partialclone').length && !repo.remotes.some(name => cfg('remote.' + name + '.promisor').length));
+        const base = await isolated(['merge-base', '--all', targetHead, head]);
+        ensure(objectId(base));
+        const commits = lines(await isolated(['rev-list', '--max-count=201', head, '^' + targetHead]));
+        ensure(commits.every(objectId));
+        result.commits = limit(commits);
+        result.paths = await diff(base, indexTree);
+        result.history = 'complete';
+        if (trial) {
+          // --stdin 逐项返回 1（可合并）或 0（有冲突），无需创建临时提交。
+          const response = await isolated(['merge-tree', '--stdin', '-z', '--name-only', '--no-messages'],
+            base + ' -- ' + targetHead + ' ' + indexTree + '\n');
+          const [ok, tree, ...paths] = response.split('\0');
+          ensure(objectId(tree) && response.endsWith('\0\0') && ['0', '1'].includes(ok));
+          if (ok === '1') result.paths = await diff(targetHead, tree);
+          else result.conflicts = limit(paths);
+          result.trial = ok === '1' ? 'clean' : 'conflict';
+          if (cfg.externalMerge) {
+            result.trial = 'unknown';
+            result.reason = '项目配置了外部合并程序。隔离试算未运行该程序，请手动核对冲突';
+          }
+        }
+      } catch (error) {
+        if (error.code === 'KS_TRUNCATED') {
+          result.truncated = true;
+          result.reason = '本机差异超出读取上限，请手动核对受影响文件和冲突';
+        } else result.reason = result.history === 'complete' ? '无法完成隔离试合并，请手动核对冲突'
+          : '本地历史不完整或无法确定唯一共同版本，请手动同步后重查';
+      }
+      await check();
+      await verifyIndex();
+      return { impact: result };
+    });
+  }
 
   async function configureCopy({ repo, cfg }, scratch) {
     for (const key of ['user.name', 'user.email', 'user.useconfigonly', 'author.name', 'author.email',
@@ -943,12 +1319,13 @@ function gitReleaseActions(dataDir, run, environment) {
     const commit = await temporary(dir => stagedCopy(dir, state));
     let confirmed = false;
     try {
-      await withWorktree(repo, commit, async (dir, work) => {
-        await pushCommit(dir, work, state, info.branch, sourceHead, commit, true);
+      await withWorktree(repo, commit, commit, async (dir, work, hooks) => {
+        await pushCommit(dir, work, hooks, state, info.branch, sourceHead, commit, true);
         try {
           const current = await authorized(info.repoId, info.remote);
           confirmed = (await readTips(current, info.branch)).targetHead === commit;
           ensure(confirmed);
+          pushPhase('source-pushed', commit);
         } catch {
           throw new ReleaseError('功能分支推送结果待核验，请先检查远端功能分支，已停止预发布', 'KS_DSH_UNCERTAIN');
         }
@@ -981,23 +1358,168 @@ function gitReleaseActions(dataDir, run, environment) {
     }
   }
 
-  async function withWorktree(repo, base, job) {
-    return temporary(async (dir, checkOwner) => {
+  async function worktreeOwner(repo, resource, create = false) {
+    const work = path.join(resource.dir, 'work');
+    const pointer = path.join(work, '.git');
+    ensure((await fs.lstat(work)).isDirectory() && resource.work === digest(await dirIdentity(work)), manual);
+    const text = async file => {
+      const stat = await fs.lstat(file);
+      ensure(stat.isFile() && stat.size < 8192 && stat.nlink === 1, manual);
+      return (await fs.readFile(file, 'utf8')).replace(/\n$/, '');
+    };
+    const ref = await text(pointer);
+    const admin = ref.slice(8);
+    ensure(ref.startsWith('gitdir: ') && path.dirname(admin) === path.join(repo.common, 'worktrees') &&
+      await fs.realpath(admin) === admin && await text(path.join(admin, 'gitdir')) === pointer &&
+      path.resolve(admin, await text(path.join(admin, 'commondir'))) === repo.common &&
+      !await optionalStat(path.join(admin, 'locked')) && objectId(await text(path.join(admin, 'HEAD'))), manual);
+    const identity = digest(await dirIdentity(admin));
+    if (create) {
+      resource.admin = admin;
+      resource.adminIdentity = identity;
+      resource.repoIdentity = repo.identity;
+      saveTask(scope.getStore());
+    } else ensure(resource.repoIdentity === repo.identity && resource.admin === admin &&
+      resource.adminIdentity === identity, manual);
+    return work;
+  }
+
+  // 重连时不运行仓库脚本，不跟随链接，也不处理跨设备、共享或无法检查的子目录。
+  async function exclusiveTree(root, device, budget) {
+    const stat = await fs.lstat(root);
+    ensure(--budget.remaining >= 0 && stat.uid === process.getuid() && stat.dev === device &&
+      !(stat.mode & 0o022) && (stat.isDirectory() || (stat.isFile() && stat.nlink === 1)), manual);
+    if (stat.isDirectory()) {
+      for (const name of await fs.readdir(root)) await exclusiveTree(path.join(root, name), device, budget);
+    }
+  }
+
+  async function checkResources(task) {
+    if (task.lock) ensure(await ownsLock(task), manual);
+    const parent = await fs.realpath(env.TMPDIR || os.tmpdir());
+    const registered = await grants();
+    const budget = { remaining: 50000 };
+    let repo;
+    for (const item of task.temps) {
+      const { dir } = item;
+      const stat = await fs.lstat(dir);
+      ensure(stat.isDirectory() && owned(stat) && path.dirname(dir) === parent && await fs.realpath(dir) === dir &&
+        digest(await dirIdentity(dir)) === item.identity && !within(dir, await fs.realpath(dataDir)) &&
+        !registered.some(g => within(dir, g.root) || within(g.root, dir)), manual);
+      await exclusiveTree(dir, stat.dev, budget);
+      if (!item.work) continue;
+      const grant = await readGrant(task.repoId);
+      repo = await identify(grant.root);
+      ensure(repo.identity === grant.identity && repo.lock === task.repoLock, manual);
+      const work = await worktreeOwner(repo, item);
+      await exclusiveTree(item.admin, (await fs.lstat(repo.common)).dev, budget);
+      const listing = (await git(repo.root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'list', '--porcelain', '-z']))
+        .split('\0').filter(row => row.startsWith('worktree ')).map(row => row.slice(9));
+      ensure(listing.filter(name => within(dir, name)).join('\0') === work, manual);
+    }
+    return repo;
+  }
+
+  async function reviewTask(task) {
+    const { taskId, repoId, phase, commit, createdAt } = task;
+    const row = { taskId, repoId, phase, commit, createdAt, pid: task.pid,
+      temporaryNames: task.temps.map(item => path.basename(item.dir)) };
+    if (await optionalStat(path.join(registry, taskName(taskId) + '.cleaning'))) {
+      return { ...row, state: 'manual', reason: '此任务已开始清理，请确认清理进程已退出后再手动核对' };
+    }
+    if (!task.finished && !absent(task.pid)) return { ...row, state: 'active', reason: '原进程仍在运行或无法确认已退出' };
+    if (Object.values(task.children).some(pid => !absent(-pid))) return { ...row, state: 'manual', reason: manual };
+    try {
+      if (!task.lock && task.repoLock && await optionalStat(lockPath(task.repoLock))) {
+        return { ...row, state: 'active', reason: busy };
+      }
+      await checkResources(task);
+      return { ...row, state: 'recoverable', reason: '已核实归属且原操作已结束。清理只移除残留，请另行核对推送结果' };
+    } catch { return { ...row, state: 'manual', reason: manual }; }
+  }
+
+  async function listResidues() {
+    const files = await registryFiles();
+    const residues = [];
+    const known = new Set();
+    for (const file of files.filter(name => /^[a-f0-9]{64}\.task$/.test(name))) {
+      const task = await readRecord(file).catch(() => null);
+      if (task) {
+        if (task.lock) known.add(task.repoLock + '.lock');
+        residues.push(await reviewTask(task));
+      } else residues.push({ taskId: file.slice(0, 64), state: 'manual', reason: manual, phase: 'unknown', createdAt: 0 });
+    }
+    for (const file of files.filter(name => /^[a-f0-9]{64}\.lock$/.test(name) && !known.has(name))) {
+      residues.push({ taskId: digest(file), state: 'manual', reason: manual, phase: 'lock', createdAt: 0 });
+    }
+    ensure(Buffer.byteLength(JSON.stringify(residues)) < 900000, '本机记录过多，请手动核对辅助程序目录');
+    return { residues };
+  }
+
+  async function cleanResidue(id) {
+    ensure(id64(id), manual);
+    await registryFiles();
+    const name = taskName(id);
+    const file = path.join(registry, name);
+    const task = await readRecord(name).catch(() => null);
+    ensure(task && (await reviewTask(task)).state === 'recoverable', manual, 'KS_UNSAFE');
+    // 一次只允许一个回收者。旧锁一直保留到工作树解挂完毕，否则借用同一把写锁。
+    const claim = file + '.cleaning';
+    try { await fs.mkdir(claim, { mode: 0o700 }); } catch { throw new ReleaseError(manual, 'KS_BUSY'); }
+    const clean = async () => {
+      ensure(task.stamp === (await readRecord(name)).stamp, manual);
+      const repo = await checkResources(task);
+      for (const item of task.temps) {
+        if (item.work) {
+          const work = await worktreeOwner(repo, item);
+          await git(repo.root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'remove', '--force', work], manual);
+        }
+        ensure(digest(await dirIdentity(item.dir)) === item.identity, manual);
+        await fs.rm(item.dir, { recursive: true });
+      }
+      if (task.lock) {
+        ensure(await ownsLock(task), manual);
+        await fs.unlink(lockPath(task.repoLock));
+      }
+      await fs.unlink(file);
+      return { cleaned: true };
+    };
+    try { return await (task.repoLock && !task.lock ? withRepoLock(task.repoLock, clean) : clean()); }
+    finally { await fs.rmdir(claim); }
+  }
+
+  async function withWorktree(repo, base, trusted, job) {
+    return temporary(async (dir, checkOwner, resource) => {
       const work = path.join(dir, 'work');
       await fs.mkdir(work, { mode: 0o700 });
       const identity = digest(await dirIdentity(work));
+      resource.work = identity;
+      saveTask(scope.getStore());
       let added = false;
       return withCleanup(async () => {
-        await git(repo.root, ['worktree', 'add', '--detach', '--quiet', work, base], '创建独立工作目录失败');
+        // worktree add 默认在返回前执行新目录里的 post-checkout，先禁止自动调用。
+        await git(repo.root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--detach', '--quiet', work, base], '创建独立工作目录失败');
         added = true;
-        return await job(dir, work);
+        await worktreeOwner(repo, resource, true);
+        const hooks = await worktreeHooks(dir, work, repo, trusted);
+        if (await executable(path.join(hooks, 'post-checkout'))) {
+          await git(work, ['-c', 'core.hooksPath=' + hooks, 'hook', 'run', 'post-checkout', '--',
+            '0'.repeat(base.length), base, '1'], '无法安全执行项目钩子 post-checkout，请核对源提交和 core.hooksPath');
+        }
+        return await job(dir, work, hooks);
       }, async () => {
         await checkOwner();
-        if (!added && !await fs.lstat(work).catch(() => null)) return;
-        ensure((await fs.lstat(work)).isDirectory() && digest(await dirIdentity(work)) === identity);
-        if (!added && !await fs.lstat(path.join(work, '.git')).catch(() => null)) return;
+        if (!added && !await optionalStat(path.join(work, '.git'))) {
+          ensure(!await optionalStat(work) || digest(await dirIdentity(work)) === identity);
+          delete resource.work;
+          return;
+        }
+        await worktreeOwner(repo, resource);
         await allowRemoval(work);
-        await git(repo.root, ['worktree', 'remove', '--force', work]);
+        try { await git(repo.root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'remove', '--force', work]); }
+        finally {
+          if (!await optionalStat(work) && !await optionalStat(resource.admin)) delete resource.work;
+        }
       }, '临时工作树');
     });
   }
@@ -1011,8 +1533,7 @@ function gitReleaseActions(dataDir, run, environment) {
       await recheck(info, target);
       return { commit: targetHead, skipped: true };
     }
-    return withWorktree(repo, targetHead, async (dir, work) => {
-      const hooks = await projectHooks(repo, work, ['post-checkout']);
+    return withWorktree(repo, targetHead, head, async (dir, work, hooks) => {
       try {
         await git(work, ['-c', 'core.hooksPath=' + hooks, 'merge', '--no-edit', '--ff', '--no-autostash', '--no-rerere-autoupdate', '--strategy=ort', head],
           'Git 合并失败，请检查历史、提交身份或项目钩子');
@@ -1027,7 +1548,7 @@ function gitReleaseActions(dataDir, run, environment) {
       const [commit, ...parents] = (await git(work, ['show', '-s', '--format=%H %P', 'HEAD'])).trim().split(' ');
       ensure(objectId(commit) && (commit === head || (parents.length === 2 && parents[0] === targetHead && parents[1] === head)),
         '合并结果与预期分支不匹配，已停止推送');
-      await pushCommit(dir, work, state, target, targetHead, commit, false);
+      await pushCommit(dir, work, hooks, state, target, targetHead, commit, false);
       let confirmed;
       try {
         const latest = await authorized(info.repoId, info.remote);
@@ -1036,6 +1557,8 @@ function gitReleaseActions(dataDir, run, environment) {
         throw new ReleaseError('目标分支推送后无法查证结果，请核对远端版本，已停止预发布', 'KS_PUSH_UNCERTAIN');
       }
       ensure(confirmed === commit, '目标分支在推送后发生变化，已停止预发布', 'KS_CHANGED');
+      try { pushPhase('target-pushed', commit); }
+      catch { throw new ReleaseError('目标分支已推送并核实提交 ' + commit + '，本机记录写入失败，请手动核对'); }
       return { commit, skipped: false };
     });
   }
@@ -1043,7 +1566,18 @@ function gitReleaseActions(dataDir, run, environment) {
   async function handleRelease(message) {
     try {
       const { action, target, info } = message;
-      if (action === 'ksChoose') return await choose();
+      if (action === 'ksChoose') {
+        ensure(message.draft === undefined || message.draft === true, denied);
+        return await choose(message.draft === true);
+      }
+      if (action === 'ksListGrants') return await listGrants();
+      if (action === 'ksConfirmGrant') return await changeGrant(message.repoId, false);
+      if (action === 'ksRevokeGrant') {
+        ensure(message.draftOnly === undefined || typeof message.draftOnly === 'boolean', denied);
+        return await changeGrant(message.repoId, true, message.draftOnly);
+      }
+      if (action === 'ksListResidues') return await listResidues();
+      if (action === 'ksCleanResidue') return await cleanResidue(message.taskId);
       if (action === 'ksInspect') {
         ensure(message.online === undefined || typeof message.online === 'boolean', '检查参数无效');
         const repo = await authorized(message.repoId, message.remote);
@@ -1058,7 +1592,9 @@ function gitReleaseActions(dataDir, run, environment) {
         ensure((await readTips(repo, target)).targetHead === message.commit, '目标分支版本已变化，请重新检查', 'KS_CHANGED');
         return { verified: true };
       }
-      return await withRepoLock(path.join(registry, repo.lock + '.lock'), async () => {
+      if (action === 'ksImpact') return await impact(repo, info, message.trial);
+      ensure(['ksCommit', 'ksMerge'].includes(action) && !repo.readOnly, '请先保存并确认本机目录授权', 'KS_DRAFT');
+      return await withRepoLock(repo.lock, async () => {
         const state = await recheck(info, target, action === 'ksCommit' && !info.staged);
         if (action === 'ksCommit') return state.info.staged ? commitStaged(state, target) : { info: state.info };
         return mergeTarget(state, target);
@@ -1068,7 +1604,24 @@ function gitReleaseActions(dataDir, run, environment) {
       throw new ReleaseError('本机 Git 操作失败，请检查项目目录、访问权限和磁盘空间');
     }
   }
-  return { handleRelease, checkPushSource };
+  return {
+    handleRelease: message => taskScope(message.action, message.info?.repoId ?? message.repoId, () => handleRelease(message)),
+    checkPushSource: expected => taskScope('ksVerify', expected.repoId, () => checkPushSource(expected)),
+  };
+}
+
+async function runCheckedHook(file, oid) {
+  try { await fs.access(file, fs.constants.X_OK); }
+  catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code) && !oid) return;
+    throw error;
+  }
+  ensure(objectId(oid) && await fs.realpath(file) === file && (await fs.stat(file)).isFile());
+  const body = await fs.readFile(file);
+  const hash = crypto.createHash(oid.length === 40 ? 'sha1' : 'sha256');
+  ensure(hash.update('blob ' + body.length + '\0').update(body).digest('hex') === oid);
+  const result = require('node:child_process').spawnSync(file, process.argv.slice(2), { stdio: 'inherit' });
+  ensure(result.status === 0);
 }
 
 // Git 在发送对象之前调用。先核对握手中的真实旧值，再执行项目检查，最后只读复核原目录。
@@ -1449,6 +2002,12 @@ function createHost({ installation = installationPaths(), dataDir = installation
     if (removed) throw new Error('本机辅助程序已卸载');
     switch (message.action) {
       case 'status': return status();
+      case 'ksListGrants':
+      case 'ksConfirmGrant':
+      case 'ksRevokeGrant':
+      case 'ksListResidues':
+      case 'ksCleanResidue':
+      case 'ksImpact':
       case 'ksChoose':
       case 'ksInspect':
       case 'ksCommit':
@@ -1488,4 +2047,4 @@ function createHost({ installation = installationPaths(), dataDir = installation
   return { handle, status, identifyProject, checkProject, openSource, copySource, readConfig, saveConfig };
 }
 
-module.exports = { HOST_NAME, EDITOR_PICKER_SCRIPT, CHATGPT_AUTOMATION_SCRIPT, createHost, cleanSource, resolveProjectFile, rootFromCommand, within, runReleaseFile, verifyPush };
+module.exports = { HOST_NAME, EDITOR_PICKER_SCRIPT, CHATGPT_AUTOMATION_SCRIPT, createHost, cleanSource, resolveProjectFile, rootFromCommand, within, runReleaseFile, verifyPush, runCheckedHook };

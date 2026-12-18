@@ -1,17 +1,23 @@
-import { clusterEnvironment, matchesCluster } from './clusterTarget'
+import { clusterEnvironment, clusterCommands } from './clusterTarget'
 import { DEFAULT_CLUSTER, TEST_CLUSTER } from './defaults'
 import { defaultTargets } from './targets'
 import { frontendStage, verifyFrontendSteps } from './frontendStages'
-import { repoPath, repositoryHost } from './api'
+import { repoPath, repositoryHost } from './policyRemote'
 import { fullCommit, gitCommand, matchesBranch, shellCommands } from './gitCommand'
-import type { Mode, PublishTargets, Template } from './types'
+import { bindCommands, blockedStages, imageName, type StageInspection } from './templateTargets'
+import type { Mode, PublishTargets, Service, Template } from './types'
 
 interface Block {
   header: string
   body: string
 }
 
-type Inspection = Omit<Template, 'params'>
+interface StagePolicy {
+  service: Service
+  armValue?: string
+  armTrigger?: string
+  mandatory: string[]
+}
 
 // 在寻找顶层 stage/when 前剥离注释和字符串，避免把示例、shell 文本或内层条件当成发布门禁。
 function tokenize(source: string) {
@@ -93,8 +99,11 @@ function checkoutConflict(source: string, literals: string[], branch?: string, r
     const host = repositoryHost(value)
     const path = repoPath(value)
     if (value.includes('$') && !host && !path) return false
-    return (host && host !== repositoryHost(remote)) || (path && path !== repoPath(remote)) ||
+    return (
+      (host && host !== repositoryHost(remote)) ||
+      (path && path !== repoPath(remote)) ||
       (!value.includes('$') && (!host || !path))
+    )
   }
   for (const step of source.matchAll(/\b(git|checkout|sh)\b\s*/g)) {
     const args = argumentsOf(source, step.index! + step[0].length)
@@ -110,7 +119,7 @@ function checkoutConflict(source: string, literals: string[], branch?: string, r
         }
         if (git?.kind === 'pull') {
           if (wrongRef(git.ref)) return true
-          if (git.remote && repositoryHost(git.remote) && wrongRepo(git.remote)) return true
+          if (git.remote && git.remote !== 'origin' && wrongRepo(git.remote)) return true
         }
       }
       continue
@@ -177,7 +186,7 @@ function directives(source: string) {
 
 const releaseName = /发布|部署|上线|deploy|rollout|release|install/i
 const releaseCall =
-  /\b(?:helm|kubectl|kustomize|argocd|ansible-playbook|deploy|ssh(?!:\/\/)|scp|rsync|kubeconfig)\b|\bbuild\s+job\s*:|\b(?:load|httpRequest|evaluate)\b|\.sh\b/i
+  /\b(?:helm|kubectl|kustomize|argocd|ansible-playbook|deploy|ssh(?!:\/\/)|scp|rsync|kubeconfig)\b|\bbuild\s+job\s*:|\b(?:load|httpRequest|evaluate|curl|wget|oc|k3s|kustomization|flux|terraform|ansible|skopeo)\b|\.sh\b/i
 const releaseParam = /\b(?:INSTALL|DEPLOY)[A-Z_]+/
 const buildName =
   /(?:构建|编译|上传|推送|打包).*(?:镜像|image)|(?:镜像|image).*(?:构建|编译|上传|推送|打包|build|push)|(?:build|push|docker|buildah).*image/i
@@ -190,15 +199,100 @@ function scanKey(name: string) {
   if (/安全扫描/.test(name)) return 'semgrep-check'
 }
 
+// 白名单仅识别声明式构建步骤。不能按阶段名放行任意共享库调用或拼接出来的 shell。
+const buildSteps = new Set([
+  'git',
+  'checkout',
+  'scm',
+  'scmGit',
+  'sh',
+  'echo',
+  'deleteDir',
+  'cleanWs',
+  'dir',
+  'container',
+  'timeout',
+  'withCredentials',
+  'usernamePassword',
+  'string',
+  'file',
+  'sshUserPrivateKey',
+  'withSonarQubeEnv',
+  'waitForQualityGate',
+  'archiveArtifacts',
+  'junit',
+  'stash',
+  'unstash',
+  'true',
+  'false',
+  'params',
+  'env',
+  'GITURL',
+  'BRANCH',
+])
+const buildTool =
+  /^(?:(?:[\w./-]+\/)?git|echo|set|cd|docker|podman|buildah|sonar-scanner|semgrep|npm|yarn|pnpm|(?:\.\/)?(?:mvnw?|gradlew?)|go|make|cargo|java|ls|pwd|mkdir|cp|rm|export|printf|cat)$/
+
+function knownBuildSteps(source: string, literals: string[]) {
+  for (const match of source.matchAll(/[a-z_]\w*\b(?!\s*:)/gi)) {
+    if (!buildSteps.has(match[0])) return false
+  }
+  for (const call of source.matchAll(/\bsh\b\s*/g)) {
+    const script = shellScript(argumentsOf(source, call.index! + call[0].length), literals)
+    if (!script || /[\x60]|\$\(/.test(script)) return false
+    for (const words of shellCommands(script)) {
+      if (!buildTool.test(words[0]!)) return false
+    }
+  }
+  return true
+}
+
+/** 只采信执行单条命令的 sh。不能忽略退出码、在注释中举例或用后续命令掩盖失败。 */
+function directCommand(source: string, literals: string[]) {
+  for (;;) {
+    const wrapper = /^\s*(?:container|withSonarQubeEnv)\s*\(\s*\x01\d+\x01\s*\)\s*\{([\s\S]*)\}\s*$/.exec(source)
+    if (!wrapper) break
+    source = wrapper[1]!
+  }
+  const sh = /^\s*sh(?:\s+\x01(\d+)\x01|\s*\(\s*(?:script\s*:\s*)?\x01(\d+)\x01\s*\))\s*;?\s*$/.exec(source)
+  if (!sh) return
+  const command = literals[Number(sh[1] ?? sh[2])]!.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+  if (!/[\r\n]/.test(command)) return command
+}
+
+function scanCommand(key: string, command: string | undefined, mandatory: boolean) {
+  if (key === 'check-code')
+    return command === 'sonar-scanner -Dsonar.qualitygate.wait=true' ||
+      (!mandatory && command === 'sonar-scanner')
+  return command === 'semgrep scan --error' || (!mandatory && command === 'semgrep scan')
+}
+
+// 只认直接构建并推送 arm64 的声明。实际制品架构仍须与平台清单核对。
+function armRepositoryOf(command: string | undefined, pipeline: string) {
+  if (!command?.startsWith('docker buildx build ')) return
+  const tokens = command.slice('docker buildx build '.length).split(/ +/)
+  if (tokens.pop() !== '.') return
+  let platform = false
+  let push = false
+  let repository: string | undefined
+  for (let i = 0; i < tokens.length; i++) {
+    const flag = tokens[i]!
+    if (!push && flag === '--push') push = true
+    else if (!platform && (flag === '--platform=linux/arm64' ||
+      (flag === '--platform' && tokens[++i] === 'linux/arm64'))) platform = true
+    else if (!repository && /^(?:-t|--tag)(?:=|$)/.test(flag)) {
+      const tag = flag.includes('=') ? flag.slice(flag.indexOf('=') + 1) : tokens[++i]
+      repository = imageName(tag ?? '')
+      if (!repository?.includes('/') || repository.split('/').at(-1) !== pipeline || tag?.includes('@'))
+        return
+    } else return
+  }
+  if (platform && push) return repository
+}
+
 /** 环境开关必须与独立发布阶段一一对应。混合环境、改写开关或切到其他集群均拒绝。 */
-function matchesTarget(
-  key: string,
-  name: string,
-  steps: string,
-  environment: ReturnType<typeof clusterEnvironment>,
-) {
-  const destination = key === 'INSTALLTEST' ? TEST_CLUSTER : DEFAULT_CLUSTER
-  if (releaseParam.test(steps) || !matchesCluster(destination, steps, environment)) return false
+function matchesTarget(key: string, name: string, steps: string) {
+  if (releaseParam.test(steps)) return false
   if (key === 'INSTALLPRE') {
     return (
       /预生产|预产|\bpre\b/i.test(name) &&
@@ -206,7 +300,6 @@ function matchesTarget(
       !/\btest[-_](?:kubeconfig|cluster)\b|\b(?:DOMAINTEST|CMDTEST)\b/i.test(steps)
     )
   }
-  // Helm 的 deployment.cmd 是配置键，保留等号右侧，仍要拦截引用预生产 CMD 的命令。
   const testSteps = steps.replace(/\bdeployment\.cmd(?=\s*=)/g, '')
   return (
     key === 'INSTALLTEST' &&
@@ -221,14 +314,15 @@ export function inspectStages(
   source: string,
   flags: Map<string, string>,
   mode: Mode,
-  verifiedAbsent: readonly string[],
   armDisabled = false,
   targets: PublishTargets = defaultTargets(mode),
   branch?: string,
   requiredScans: ReadonlyMap<string, string> = new Map(),
   remote?: string,
-): Inspection {
-  const reject = (error: string): Inspection => ({ error, deployStages: [], buildStages: [] })
+  namespace?: string,
+  policy?: StagePolicy,
+): StageInspection {
+  const reject = blockedStages
   const unknown = reject('无法核实 Jenkinsfile 的发布路径，请从原生流水线核对并运行')
   const tokens = tokenize(source)
   if (!tokens) {
@@ -236,12 +330,6 @@ export function inspectStages(
   }
   const { code, literals } = tokens
   const restore = (body: string) => body.replace(/\x01(\d+)\x01/g, (_, n: string) => literals[Number(n)]!)
-  // 独立测试开关缺席时仍需历史跳过证据，不能因预生产开关可选而放宽其他环境。
-  const skippedTest =
-    !targets.test &&
-    !flags.has('INSTALLTEST') &&
-    verifiedAbsent.includes('INSTALLTEST') &&
-    restore(code).match(/\bINSTALLTEST\b/g)?.length === 1
   const missingPre = !flags.has('INSTALLPRE')
   const preReferences = restore(code).match(/\bINSTALLPRE\b/g)?.length ?? 0
   let fixedPre: boolean | undefined
@@ -256,6 +344,8 @@ export function inspectStages(
   const bindings = sections.filter((section) => section.header === 'environment')
   if (bindings.length > 1) return unknown
   const environment = clusterEnvironment(bindings[0]?.body ?? '', literals)
+  if (environment.has('DOCKERARM') || environment.has('BUILD_NUMBER'))
+    return reject('流水线环境变量覆盖 ARM 构建开关或构建编号')
   for (const section of sections) {
     if (
       !['stages', 'agent', 'parameters', 'options', 'tools', 'environment', 'triggers'].includes(
@@ -264,7 +354,15 @@ export function inspectStages(
     ) {
       return unknown
     }
-    if (section.header === 'environment' && /\b(?:BRANCH|GITURL)\s*=/.test(section.body))
+    if (
+      section.header !== 'stages' &&
+      /\b(?:sh|load|evaluate|script|httpRequest|build\s+job|kubectl|helm)\b/.test(section.body)
+    )
+      return unknown
+    if (
+      section.header === 'environment' &&
+      /\b(?:BRANCH|GITURL|check-code|semgrep-check)\s*=/.test(section.body)
+    )
       return reject('流水线环境变量覆盖构建分支或仓库，无法确认构建版本')
     if (section.header === 'environment' && releaseParam.test(restore(section.body))) {
       // 仅接受独立的字面量赋值。已有可选开关时仍禁止脚本覆盖，动态表达式不能推断。
@@ -290,6 +388,9 @@ export function inspectStages(
     return unknown
   }
   const deployStages: string[] = []
+  const actions: StageInspection['actions'] = []
+  const queries: StageInspection['queries'] = []
+  let armRepository: string | undefined
   const confirmed = new Set<string>()
   const buildStages: string[] = []
   const scanStages: string[] = []
@@ -314,11 +415,20 @@ export function inspectStages(
     ) {
       return reject('无法识别阶段「' + name + '」的执行指令，请在原生页面核对')
     }
+    if (
+      parts.some(
+        (part) =>
+          !['steps', 'when'].includes(part.header) &&
+          /\b(?:sh|load|evaluate|script|httpRequest|build\s+job|kubectl|helm)\b/.test(part.body),
+      )
+    )
+      return unknown
     const when = parts.find((p) => p.header === 'when')?.body ?? ''
     const rawSteps = parts.find((p) => p.header === 'steps')!.body
     if (checkoutConflict(rawSteps, literals, branch, remote))
       return reject('流水线明确检出的仓库或分支与本次选择不符，请核对检出步骤')
     const steps = restore(rawSteps)
+    if (/\$\{(?![A-Za-z_]\w*(?:[.-]\w+)*\})/.test(steps)) return unknown
     const frontend = frontendStage(name)
     if (frontend) {
       if (
@@ -343,6 +453,7 @@ export function inspectStages(
     const key = condition && literals[Number(condition[1])]
     const trigger = condition && literals[Number(condition[2])]
     if (!publishes) {
+      if (parts.some((part) => part.header === 'when') && !condition) return unknown
       const scan = scanKey(name)
       if (scan && requiredScans.has(scan)) {
         // 预览核实开关与条件的实际拼写。执行后必须逐项核对主扫描及其报告阶段。
@@ -351,22 +462,48 @@ export function inspectStages(
           (key !== scan || trigger !== requiredScans.get(scan))
         )
           return reject(`无法确认阶段「${name}」会按本次检查设置执行，请核对流水线条件`)
+        const mandatory = policy?.mandatory.includes(scan) ?? false
+        if (!scanCommand(scan, directCommand(rawSteps, literals), mandatory))
+          return reject(`阶段「${name}」缺少可核实的${mandatory ? '强制' : ''}扫描命令或失败门禁`)
+        if (mandatory && (buildStages.length || deployStages.length))
+          return reject('强制扫描必须先于镜像构建和发布')
         scanStages.push(name)
         if (!/报告|report/i.test(name)) scans.add(scan)
-      } else if (buildName.test(name)) {
-        // 关闭可选 ARM 构建时仍需核验主镜像，不能把 ARM 的正常跳过算成打包失败。
-        const skipArm = armDisabled && /arm/i.test(name) && key === 'DOCKERARM' && trigger === 'true'
-        if (!skipArm) buildStages.push(name)
-      } else if (!knownStep.test(name)) {
-        return reject(`无法核实阶段「${name}」的用途，请通过原生页面运行`)
+      } else {
+        if (!knownBuildSteps(rawSteps, literals)) return unknown
+        if (key === 'DOCKERARM') {
+          const repository = policy && armRepositoryOf(directCommand(rawSteps, literals), policy.service.pipeline)
+          if (
+            armRepository || !policy?.armValue || !trigger || policy.armTrigger !== trigger ||
+            !/^true$/i.test(trigger) || !buildName.test(name) || !repository ||
+            (!armDisabled && policy.armValue !== trigger)
+          ) return reject('无法核实 ARM 构建命令、发布制品或开关条件')
+          armRepository = repository
+          if (!armDisabled) buildStages.push(name)
+        } else if (buildName.test(name)) {
+          buildStages.push(name)
+        } else if (!knownStep.test(name)) {
+          return reject(`无法核实阶段「${name}」的用途，请通过原生页面运行`)
+        }
       }
       continue
     }
-    if (
-      missingPre &&
-      /发布|部署|deploy|rollout/i.test(name) &&
-      matchesTarget('INSTALLPRE', name, steps, environment)
-    ) {
+    const verifyTarget = (key: string, selected: boolean) => {
+      const cluster = key === 'INSTALLTEST' ? TEST_CLUSTER : DEFAULT_CLUSTER
+      const commands = matchesTarget(key, name, steps) &&
+        clusterCommands(cluster, rawSteps, literals, environment, namespace)
+      const prefix = `阶段「${name}」的发布目标`
+      if (!commands) return prefix + '与本次操作不符或缺少明确的集群凭据'
+      // 未传入服务的旧解析入口只校验语法，不提供可供执行的动作。
+      if (!policy) return
+      const bound = bindCommands(commands, policy.service, cluster)
+      if (bound.error) return prefix + '无法核实，' + bound.error
+      if (selected) {
+        actions.push(...bound.actions)
+        queries.push(...bound.queries)
+      }
+    }
+    if (missingPre && /发布|部署|deploy|rollout/i.test(name) && matchesTarget('INSTALLPRE', name, steps)) {
       // 外部环境可在每次运行时改变。要求预生产关闭时，历史跳过不能证明本次也会跳过。
       const unconditional = !parts.some((p) => p.header === 'when')
       const preGate = key === 'INSTALLPRE' && trigger === 'true'
@@ -381,6 +518,8 @@ export function inspectStages(
         return reject(`无法核实阶段「${name}」的预生产发布条件，请通过原生页面运行`)
       }
       const enabled = unconditional ? true : branchGate ? branch === trigger : fixedPre
+      const error = verifyTarget('INSTALLPRE', targets.pre && enabled === true)
+      if (error) return reject(error)
       prePolicy = enabled === undefined ? 'conditional' : enabled ? 'fixed' : 'skipped'
       if (targets.pre) {
         if (enabled === false)
@@ -398,19 +537,24 @@ export function inspectStages(
       }
       continue
     }
-    if (skippedTest && key === 'INSTALLTEST' && trigger === 'true' && name === '发布到测试环境') {
-      if (!matchesTarget(key, name, steps, environment))
-        return reject('缺少 INSTALLTEST，且测试发布阶段指向的集群无法核实，请在原生页面核对')
-      skippedStages.push(name)
-      continue
-    }
+    if (key === 'INSTALLTEST' && !flags.has(key))
+      return reject('缺少 INSTALLTEST，无法确认本次运行会跳过测试发布，请核对流水线条件')
     if (!key || !flags.has(key) || !trigger || !/^true$/i.test(trigger)) {
       return reject(`无法核实阶段「${name}」的发布条件，请通过原生页面运行`)
     }
     const selected = (key === 'INSTALLPRE' && targets.pre) || (key === 'INSTALLTEST' && targets.test)
+    if (key === 'INSTALLPRE' || key === 'INSTALLTEST') {
+      const error = verifyTarget(key, selected)
+      if (error) return reject(error)
+    } else if (
+      !/^(?:INSTALL|DEPLOY)_?(?:PROD(?:UCTION)?|PRD)$/.test(key) ||
+      !/生产|正式|prod(?:uction)?|prd/i.test(name.replace(/预生产/g, ''))
+    ) {
+      return reject(`无法核实阶段「${name}」的发布条件，请通过原生页面运行`)
+    }
     if (selected || flags.get(key) === trigger) {
       // Jenkins environment 条件按字面值比较，不能通过忽略大小写推断阶段会执行。
-      if (!selected || flags.get(key) !== trigger || !matchesTarget(key, name, steps, environment)) {
+      if (!selected || flags.get(key) !== trigger) {
         return reject(`阶段「${name}」的发布目标与本次操作不符`)
       }
       confirmed.add(key)
@@ -434,5 +578,9 @@ export function inspectStages(
       return reject(`已开启 ${name}，但未确认对应的扫描阶段，请核对流水线配置`)
     }
   }
-  return { deployStages, buildStages, skippedStages, dependencyStages, scanStages, prePolicy }
+  if (actions.length > 1) return reject('多个阶段重复写入发布目标，请核对唯一的发布动作')
+  return {
+    deployStages, buildStages, skippedStages, dependencyStages, scanStages, prePolicy,
+    actions, queries, supportsArm: !!armRepository, armRepository,
+  }
 }

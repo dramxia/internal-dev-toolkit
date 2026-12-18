@@ -1,119 +1,82 @@
-import { details, historyPage, nodes, repositoryHost, submissionHistory } from './api'
+import { targetRevision } from './targetRevision'
+import { details, nodes, submissionHistory } from './api'
 import { defaultTargets } from './targets'
-import { isActive, skipped, summary } from './runstate'
-import { hash, KsError } from './shared'
-import { makeTemplate, requestedChecks, runControls, type CheckIntent } from './template'
-import type { Draft, Param, Preview, RunDetail, Task } from './types'
+import { isActive, sameRun, summary } from './runstate'
+import { retryHistory, type RetrySource } from './retryHistory'
+import { KsError } from './shared'
+import { runControls, type CheckIntent } from './template'
+import type { Draft, Preview, RunDetail, Store, Task } from './types'
 import { POLICY } from './defaults'
 import { assertRunnable } from './writeGuard'
-import { expireRunAccount, read, runAccount } from './store'
+import { expireRunAccount, revokeRunPermission, runAccount, runAccountKey, type AccountScope } from './accountScope'
+import { readConnection, readPanelCatalog, submissionVersion } from './store'
+import { sameService } from './mateRequests'
+import { canonical, resolveTemplate, fingerprint } from './planDefinition'
 import { permission, type RunChannel } from './transport'
 
-const canonical = (values: Record<string, string>) =>
-  Object.entries(values).sort(([a], [b]) => a.localeCompare(b))
-export const fingerprint = (values: Record<string, string>, file: string, configuration?: string) =>
-  hash(configuration ? [canonical(values), file, configuration] : [canonical(values), file])
-const materialize = (params: Param[]) => Object.fromEntries(params.map((p) => [p.name, String(p.value)]))
+export { resolveTemplate, fingerprint } from './planDefinition'
 
-/** 提交预览和历史复核共用当前参数与发布条件。原始脚本和参数只留在请求内存中。 */
-export async function resolveTemplate(
-  draft: Draft,
-  d: Awaited<ReturnType<typeof details>>,
-  intent: CheckIntent | undefined,
-  records?: RunDetail[],
-  deadline?: number,
-  submitting = false,
-) {
-  const { service: s, mode } = draft
-  assertRunnable(s)
-  const branch = mode === 'package' && !draft.options ? 'release' : draft.branch.trim()
-  const params = d.params
-  const selected = intent && requestedChecks(params, intent)
-  if (selected?.error) throw new KsError(selected.error, 422)
-  const checks = { ...(selected?.checks ?? draft.checks) }
-  const targets = draft.options ?? defaultTargets(mode)
-  const missingTest =
-    !targets.test && d.file.includes('INSTALLTEST') && !params.some((p) => p.name === 'INSTALLTEST')
-  const resolve = (verified: string[]) =>
-    makeTemplate(params, d.file, mode, branch, verified, checks, draft.options)
-  let template = resolve([])
-  const probe = template.error && missingTest ? resolve(['INSTALLTEST']) : undefined
-  if (probe && !probe.error) {
-    const until = deadline ?? Date.now() + POLICY.evidenceTimeout
-    const recent = records ?? (await historyPage(s, 1, until, submitting)).records
-    const switches = (values: Record<string, string>) =>
-      JSON.stringify(canonical(values).filter(([key]) => /^(?:INSTALL|DEPLOY)/i.test(key)))
-    const expected = switches(materialize(probe.params))
-    // 只有最近一次同配置的已结束运行能佐证测试阶段跳过。不能跳过冲突或未知记录向前找。
-    const matching = recent
-      .filter(
-        (r) =>
-          !isActive(r.phase) &&
-          r.jenkinsfile === d.file &&
-          r.values.BRANCH === branch &&
-          switches(r.values) === expected,
-      )
-      .sort((a, b) => b.created - a.created)
-    const latest = matching[0]
-    const ambiguous =
-      matching.length > 1 && (matching.some((r) => !r.created) || latest?.created === matching[1]?.created)
-    template.error = '缺少 INSTALLTEST，无法从最近一次同配置运行确认测试发布已跳过，请在原生页面核对'
-    if (latest?.phase === 'success' && !latest.invalidParameters && !ambiguous) {
-      const stages = await nodes(s, latest.runName, until, submitting)
-      const test = stages.filter((n) => n.name === '发布到测试环境')
-      if (test.length === 1 && skipped(test[0]!)) template = { ...probe, reliesOnTestHistory: true }
-    }
+async function accountForWrite(deadline: number, expected?: AccountScope) {
+  const { accountEpoch } = await readConnection()
+  try {
+    return await runAccount(deadline, expected)
+  } catch (error) {
+    // 主体不符和过期由 runAccount 自行隔离。直连失联时也使之前的确认失效。
+    if (!(error instanceof KsError) || ![401, 403, 409].includes(error.code)) await expireRunAccount(accountEpoch)
+    throw error
   }
-  // 临时选择优先于偏好，提交复核时仍按原始类型和选项拼写核对。
-  for (const p of template.params) {
-    if (
-      (p.name === 'check-code' && draft.options?.sonar !== undefined) ||
-      (p.name === 'semgrep-check' && draft.options?.semgrep !== undefined)
-    )
-      checks[p.name] = p.value
-  }
-  const values = materialize(template.params)
-  // 确认前后即便选中值没变，流水线被重建、参数类型或候选项变化也要重新预览。
-  const w = s.workload
-  const configuration = await hash([
-    s.id,
-    s.workspace,
-    s.namespace,
-    w?.kind,
-    w?.namespace,
-    w?.name,
-    d.uid,
-    params,
-  ])
-  const signature = await fingerprint(values, d.file, configuration)
-  return { branch, checks, template, values, configuration, signature }
+}
+
+interface PlanOptions {
+  recheck?: boolean
+  retry?: RetrySource
+  expected?: AccountScope
+  catalog?: Store
+  deadline?: number
 }
 
 /** 校验快照与确认时保持一致；原始参数仅存在于本次请求内存。 */
-export async function plan(draft: Draft, intent?: CheckIntent) {
+export async function plan(draft: Draft, intent?: CheckIntent,
+  { recheck = false, retry, expected: scope, catalog, deadline: until }: PlanOptions = {}) {
   const { service: s } = draft
   assertRunnable(s)
-  const deadline = Date.now() + POLICY.prepareTimeout
-  const account = await runAccount(deadline)
+  const deadline = Math.min(Date.now() + POLICY.prepareTimeout, retry?.deadline ?? Infinity, until ?? Infinity)
+  const account = await accountForWrite(deadline, scope)
+  const state = catalog ?? await readPanelCatalog()
+  const mapped = state.services.filter(row => row.id === s.id)
+  if (mapped.length !== 1 || !sameService(s, mapped[0])) throw new KsError('服务关联已变化，请重新同步', 409)
+  const accountKey = await runAccountKey(account, s.id)
+  if (retry && retry.accountKey !== accountKey)
+    throw new KsError('登录账号或会话已变化，请重新确认', 409)
+  const invalidate = () => expireRunAccount(account.epoch)
+  const onRefusal = async (error: unknown): Promise<never> => {
+    if (error instanceof KsError) {
+      if (error.code === 401) await invalidate()
+      if (error.code === 403) await revokeRunPermission(account, s.id, deadline)
+    }
+    throw error
+  }
+  // 只有一键发送和两次重试核对需要先取得模板，才能从完整历史中排除明确的其他环境。
+  const checkHistory = !!retry || !!(draft.requestId && draft.expectedCommit && draft.options?.pre)
   const [d, history] = await Promise.all([
     details(s, deadline, true),
-    draft.mode === 'package' ? undefined : submissionHistory(s, deadline),
-  ])
-  const { branch, checks, template, values, configuration, signature } = await resolveTemplate(
-    draft,
-    d,
-    intent,
-    history,
-    deadline,
-    true,
-  )
+    // 一键流程在已有预览和实际发送之间只需重核身份、配置和权限。提交方始终走完整查重。
+    draft.mode === 'package' || checkHistory ? undefined : recheck ? [] : submissionHistory(s, deadline),
+  ]).catch(onRefusal)
+  const { branch, checks, template, values, configuration, signature, execution } =
+    await resolveTemplate(draft, d, intent, state, deadline).catch(onRefusal)
   const params = d.params
   const expected = JSON.stringify(canonical(values))
   const matches = (r: RunDetail) =>
-    !r.invalidParameters && r.jenkinsfile === d.file && JSON.stringify(canonical(r.values)) === expected
-  const records = history ?? (await submissionHistory(s, deadline, { packageMatch: matches }))
-  const active = records.filter((r) => isActive(r.phase))
-  const duplicate = active.length === 1 && matches(active[0]!) ? active[0] : undefined
+    !r.invalidEvidence && !r.invalidParameters && r.jenkinsfile === d.file && JSON.stringify(canonical(r.values)) === expected
+  if (retry && (template.error || signature !== retry.task.signature || configuration !== retry.task.configuration))
+    throw new KsError(template.error || '原部署配置或参数已变化，请重新确认', 409)
+  const guard = checkHistory && retryHistory(retry, draft, d.file, values, matches)
+  const records = history ?? (await submissionHistory(s, deadline,
+    guard ? { observe: guard.observe } : { packageMatch: matches }).catch(onRefusal))
+  const preHistory = guard ? await guard.verify(name => nodes(s, name, deadline, true)).catch(onRefusal) : undefined
+  const active = records.filter((r) => r.possiblyActive || isActive(r.phase))
+  const duplicate = !draft.expectedCommit && active.length === 1 && matches(active[0]!) ? active[0] : undefined
   const conflict =
     active.length && !duplicate ? '此流水线有其他在途运行或参数不完整，请核对运行记录' : undefined
   const branchField = params.find((p) => p.name === 'BRANCH')
@@ -123,9 +86,18 @@ export async function plan(draft: Draft, intent?: CheckIntent) {
     checks,
     branch,
     branches,
-    controls: draft.options
-      ? runControls(template.error ? params : template.params, draft.options, checks)
-      : undefined,
+    ...execution,
+    submissionVersion: submissionVersion(state, s.id),
+    targetRevision: targetRevision(state, execution),
+    requirePin: (draft.expectedCommit !== undefined && !draft.verifyOnly) || draft.requirePin,
+    targetContainer: execution.releaseTarget?.container,
+    controls: runControls(
+      template.error ? params : template.params,
+      draft.options ?? defaultTargets(draft.mode),
+      checks,
+      d.mandatory,
+      template,
+    ),
     params: template.params.map((p) => {
       // 运行指令和仓库地址可能包含凭据，面板只显示用途或安全的仓库相对路径。
       if (p.name === 'GITURL') return { name: p.name, kind: p.kind, value: s.repository }
@@ -150,51 +122,50 @@ export async function plan(draft: Draft, intent?: CheckIntent) {
     last: records[0] ? summary(records[0]) : undefined,
     duplicate: duplicate ? summary(duplicate) : undefined,
   }
-  const git = params.filter((p) => p.name === 'GITURL')
-  const host = git.length === 1 ? repositoryHost(String(git[0]!.value).trim()) : null
-
-  // 直接授权仅来自本次直连读取。旧版网页兼容路径限定在获授权的同一标签页内。
+  // 实际发送前，写入意图落盘期间也可能换号或撤销权限。重读当前定义及授权，不再翻历史。
   const authorize = (
     confirmed?: string,
     send?: (channel: RunChannel, verify: () => Promise<void>) => Promise<void>,
     until = deadline,
   ) => {
-    const granted = async (channel: RunChannel) => {
-      const page = typeof channel === 'number'
-      const check = async () => {
-        const { subject: current } = await runAccount(
-          until,
-          page ? { id: channel, epoch: account.epoch } : undefined,
-        )
-        const key = await hash([current, account.epoch, page ? 'page' : 'direct'])
-        const state = await read()
-        if (
-          state.connection !== 'online' ||
-          state.accountEpoch !== account.epoch ||
-          (current !== account.subject && (!page || account.subject))
-        )
-          throw new KsError('登录账号或会话已变化，请重新确认', 409)
-        if ((confirmed && confirmed !== key) || (preview.accountKey && preview.accountKey !== key))
-          throw new KsError('登录账号、会话或运行授权渠道已变化，请重新确认', 409)
-        preview.accountKey = key
-      }
-      await check()
-      if (send) await send(channel, check)
+    const end = Math.min(deadline, until)
+    const check = async () => {
+      await accountForWrite(end, account)
+      const key = await runAccountKey(account, s.id)
+      if (key !== accountKey || (confirmed !== undefined && confirmed !== key) ||
+          (preview.accountKey && preview.accountKey !== key))
+        throw new KsError('登录账号、会话或运行权限已变化，请重新确认', 409)
+      preview.accountKey = key
     }
-    return permission(s, granted, d.allowed, Math.min(deadline, until), account.subject, () =>
-      expireRunAccount(account.epoch),
-    )
+    const verify = async () => {
+      await check()
+      const latest = await details(s, end, true)
+      const directory = await readPanelCatalog()
+      const rows = directory.services.filter(row => row.id === s.id)
+      if (rows.length !== 1 || !sameService(s, rows[0])) throw new KsError('服务关联已变化，请重新同步', 409)
+      const updated = await resolveTemplate(draft, latest, intent, directory, end)
+      if (updated.template.error || updated.signature !== signature)
+        throw new KsError('发送前发布目标或流水线配置发生变化，请重新预览', 409)
+      await permission(s, check, latest.allowed, end, account.subject, invalidate)
+    }
+    const granted = async (channel: RunChannel) => {
+      await check()
+      if (send) await send(channel, verify)
+    }
+    if (preview.error) return Promise.reject(new KsError(preview.error, 409))
+    return permission(s, granted, d.allowed, end, account.subject, invalidate).catch(onRefusal)
   }
+  const candidate = draft.mode === 'package'
+    ? records.filter(r => r.phase === 'success' && matches(r)).sort((a, b) => b.created - a.created)[0]
+    : undefined
   return {
     preview,
     template,
+    preHistory,
     previous: records.map((r) => r.runName),
-    candidate:
-      draft.mode === 'package'
-        ? records.filter((r) => r.phase === 'success' && matches(r)).sort((a, b) => b.created - a.created)[0]
-            ?.runName
-        : undefined,
-    host,
+    candidate: candidate?.runName,
+    candidateRun: candidate && summary(candidate),
+    host: d.repositoryHost,
     authorize,
   }
 }
@@ -208,16 +179,18 @@ export function inSubmissionWindow(task: Task, run: RunDetail) {
   )
 }
 
-/** 不按“最新一条”认领运行；时间窗内存在多个可能匹配时交由人工选择。 */
-export async function locate(task: Task, records: RunDetail[]) {
-  const candidates = records.filter((r) => inSubmissionWindow(task, r))
-  if (candidates.some((r) => r.invalidParameters || !r.jenkinsfile || !Object.keys(r.values).length))
-    return undefined
-  const matches = await Promise.all(
-    candidates.map(async (r) =>
-      (await fingerprint(r.values, r.jenkinsfile, task.configuration)) === task.signature ? r : undefined,
-    ),
-  )
-  const found = matches.filter((r): r is RunDetail => !!r)
-  return found.length === 1 ? found[0] : undefined
+/** 自动找回需要唯一的请求号和完整配置。人工核实只兼容未回传编号的旧运行。 */
+export async function locate(task: Task, records: RunDetail[], manual = false) {
+  const candidates = records.filter((r) => {
+    if (task.run && !sameRun(task.run, r)) return false
+    if (task.reused) return manual && !!task.run
+    if (!inSubmissionWindow(task, r)) return false
+    const id = r.values.IDT_REQUEST_ID
+    if (id === undefined) return manual && !task.requestTagged
+    return !!task.requestId && id === task.requestId
+  })
+  if (candidates.length !== 1) return
+  const run = candidates[0]!
+  if (run.invalidEvidence || run.invalidParameters || !run.jenkinsfile || !Object.keys(run.values).length) return
+  if ((await fingerprint(run.values, run.jenkinsfile, task.configuration)) === task.signature) return run
 }

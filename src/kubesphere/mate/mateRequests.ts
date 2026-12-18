@@ -3,23 +3,16 @@ import { KsError } from './shared'
 import { assertRunnable } from './writeGuard'
 import type { Service, Store } from './types'
 
-/** 核对服务映射。收藏不影响提交，最近使用时间在新批次落盘前另查。 */
+/** 只绑定执行所需的映射。收藏、排序、展示别名不影响提交。 */
+export function serviceMapping(s: Service) {
+  const w = s.workload
+  return JSON.stringify([s.id, s.cluster, s.workspace, s.namespace, s.projectId, s.pipeline,
+    s.pipelineUid, s.repositoryHost, s.repository, s.workloadMode, w?.cluster, w?.namespace,
+    w?.kind, w?.name, w?.uid])
+}
+
 export function sameService(a: Service, b?: Service) {
-  return (
-    b &&
-    a.id === b.id &&
-    a.workspace === b.workspace &&
-    a.namespace === b.namespace &&
-    a.repository === b.repository &&
-    a.alias === b.alias &&
-    a.pipeline === b.pipeline &&
-    a.workload?.cluster === b.workload?.cluster &&
-    a.workload?.namespace === b.workload?.namespace &&
-    a.workload?.kind === b.workload?.kind &&
-    a.workload?.name === b.workload?.name &&
-    a.cluster === b.cluster &&
-    a.projectId === b.projectId
-  )
+  return !!b && serviceMapping(a) === serviceMapping(b)
 }
 
 /** 同一流水线只占用一次，覆盖等待平台确认与负载核验两个窗口。 */
@@ -31,5 +24,5 @@ export function checkTarget(state: Store, service: Service) {
   const active = state.batches.find((b) =>
     b.tasks.some((t) => t.service.id === service.id && (isActive(t.phase) || t.readinessUntil)),
   )
-  if (active) throw new KsError(service.alias + ' 已在运行中心跟踪，请核对已有批次 ' + active.id, 409)
+  if (active) throw new KsError('目标有其他任务，请核对运行中心', 409)
 }

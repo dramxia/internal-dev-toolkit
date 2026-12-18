@@ -8,7 +8,8 @@ import { isRunnable } from './writeGuard'
 function targets(service: Service): Workload[] {
   if (!isRunnable(service) || service.workloadMode === 'none') return []
   const linked = service.workload
-  if (linked && service.workloadMode !== 'auto') return [{ ...linked, cluster: TEST_CLUSTER }]
+  const mapped = linked && { cluster: TEST_CLUSTER, namespace: linked.namespace, kind: linked.kind, name: linked.name }
+  if (mapped && service.workloadMode !== 'auto') return [mapped]
   const namespace = service.namespace?.replace(/-$/, '') || linked?.namespace
   if (!namespace) return []
   const exact: Workload = {
@@ -17,8 +18,8 @@ function targets(service: Service): Workload[] {
     kind: linked?.kind ?? 'deployments',
     name: service.pipeline,
   }
-  if (linked?.namespace === namespace && linked.name !== exact.name)
-    return [exact, { ...linked, cluster: TEST_CLUSTER }]
+  if (mapped?.namespace === namespace && mapped.name !== exact.name)
+    return [exact, mapped]
   return [exact]
 }
 

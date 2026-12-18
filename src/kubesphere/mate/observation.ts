@@ -1,5 +1,7 @@
+import { checkTime, type ReadScope } from '../display/budget'
 import { discoverProjects, discover, history } from './api'
-import { isLabel, isSegment, pipelineUrl, projectKey, workloadKey, workloadUrl } from './catalog'
+import { cardIdentity, cardQuery, type CardAccount } from './cardQuery'
+import { pipelineUrl, uniqueIndex, workloadKey, workloadUrl } from './catalog'
 import {
   DEFAULT_CLUSTER,
   DEFAULT_PROJECTS,
@@ -14,32 +16,23 @@ import {
   readDeployments,
   runningImages,
   type Deployment,
-  type DeploymentProgress,
 } from './deployments'
 import { latestForCard } from './deployedBranch'
-import { listObjects } from './observeApi'
 import { summary } from './runstate'
-import { KsError, object, parallel, string } from './shared'
-import { resolveTestWorkloads } from './testWorkload'
-import { observerIdentity, subjectDigest } from './transport'
-import { observeAccount } from './store'
-import type { Project, Service, Workload } from './types'
+import { hash, KsError, parallel } from './shared'
+import type { Project, Service } from './types'
 import { isRunnable } from './writeGuard'
-
-/** 分页只发送给发起读取的面板，最后一条为完整目录或错误。 */
-export const DEPLOYMENT_PORT = 'mate:deployments:'
-export type DeploymentMessage =
-  { progress: DeploymentProgress } | { value: Deployment[] } | { error: string; code: number }
 
 /** 只读消息只接受资源描述，不接受 URL、请求体或操作类型透传。 */
 export type Observation =
   | { action: 'identity' }
-  | { action: 'deployments' | 'namespaces' | 'pipelines'; cluster: string }
+  | { action: 'deployments' | 'pipelines'; cluster: string }
   | { action: 'detail' | 'images'; deployment: Deployment }
   | { action: 'history' | 'latest'; pipeline: Service; shared?: boolean }
 
 export interface PipelineIndex {
   projects: Project[]
+  readProjects?: number
   services: Service[]
   warnings: string[]
 }
@@ -55,14 +48,18 @@ function workspaceFor(cluster: string) {
 }
 
 /** 非工作负载目录，项目权限不完整时保留其余项目。这里只读流水线，不做运行核权。 */
-async function pipelineIndex(cluster: string): Promise<PipelineIndex> {
-  const { projects, skipped } = await discoverProjects({ cluster, workspace: workspaceFor(cluster) })
+async function pipelineIndex(cluster: string, scope: ReadScope): Promise<PipelineIndex> {
+  const { projects, skipped } = await discoverProjects({ cluster, workspace: workspaceFor(cluster) }, scope)
   const warnings = skipped ? ['部分项目标识不可用'] : []
+  let readProjects = 0
   const services = await parallel(projects, async (project) => {
     try {
-      return await discover(project)
+      const rows = await discover(project, scope)
+      readProjects++
+      return rows
     } catch (error) {
-      if (error instanceof KsError && error.code === 401) throw error
+      checkTime(scope.deadline, scope.signal)
+      if (error instanceof KsError && [401, 409].includes(error.code)) throw error
       warnings.push(
         project.project +
           (error instanceof KsError && error.code === 403 ? ' 无流水线查看权限' : ' 流水线读取失败'),
@@ -70,52 +67,31 @@ async function pipelineIndex(cluster: string): Promise<PipelineIndex> {
       return []
     }
   })
-  return { projects, services: services.flat(), warnings }
+  return { projects, readProjects, services: services.flat(), warnings }
 }
 
-async function namespaces(cluster: string): Promise<Project[]> {
-  const rows = await listObjects(
-    '/kapis/clusters/' + cluster + '/resources.kubesphere.io/v1alpha3/namespaces',
-  )
-  return rows.flatMap((item) => {
-    const meta = object(item.metadata)
-    const id = meta.name
-    if (!isSegment(id) || (meta.clusterName && meta.clusterName !== cluster)) return []
-    const alias = object(meta.annotations)['kubesphere.io/alias-name']
-    return [
-      {
-        cluster,
-        workspace: cluster === TEST_CLUSTER ? '' : workspaceFor(cluster),
-        projectId: id,
-        namespace: id,
-        project: isLabel(alias) ? alias : id,
-      },
-    ]
-  })
-}
-
-export async function observe(request: Observation) {
+export async function observe(request: Observation, signal?: AbortSignal, account?: CardAccount) {
   switch (request.action) {
-    case 'identity': {
-      // 仅使用当前用户的不可逆标识分隔本地偏好，不向面板返回账号原文。
-      const digest = await subjectDigest(await observerIdentity())
-      await observeAccount(digest)
-      return digest
-    }
-    case 'namespaces':
+    case 'identity':
+      return cardIdentity()
     case 'deployments':
-    case 'pipelines':
-      validateCluster(request.cluster)
-      if (request.action === 'namespaces') return namespaces(request.cluster)
-      if (request.action === 'deployments') return readDeployments(request.cluster)
-      return pipelineIndex(request.cluster)
+    case 'pipelines': {
+      const { action, cluster } = request
+      validateCluster(cluster)
+      // 部署分页会在 resourcePages 内逐页排队，外层只合并同一目录的读取。
+      if (action === 'deployments') return cardQuery([action, cluster], ({ scope }) => readDeployments(cluster, undefined, scope), account, signal)
+      return cardQuery([action, cluster], ({ scope }) => pipelineIndex(cluster, scope), account, signal)
+    }
     case 'detail':
     case 'images': {
       const d = request.deployment
       validateCluster(d.cluster)
       workloadUrl(d)
       if (d.kind !== 'deployments') throw new KsError('仅支持查看部署类型的工作负载', 400)
-      return request.action === 'detail' ? readDeployment(d) : runningImages(d)
+      const key = typeof d.uid === 'string' && d.uid.trim()
+        ? [request.action, workloadKey(d), d.uid, d.generation] : undefined
+      if (request.action === 'detail') return cardQuery(key, ({ scope }) => readDeployment(d, scope.deadline, scope), account, signal)
+      return cardQuery(key, ({ scope }) => runningImages(d, scope), account, signal)
     }
     case 'latest':
     case 'history': {
@@ -124,19 +100,24 @@ export async function observe(request: Observation) {
       pipelineUrl(p)
       if (p.workspace !== workspaceFor(p.cluster) || keyOf(p, p.pipeline) !== p.id)
         throw new KsError('流水线所属集群或项目不匹配', 400)
+      const target = request.shared && p.cluster === DEFAULT_CLUSTER ? TEST_CLUSTER : p.cluster
       if (request.action === 'latest') {
-        const target = request.shared && p.cluster === DEFAULT_CLUSTER ? TEST_CLUSTER : p.cluster
-        const last = await latestForCard(p, target)
+        const last = await latestForCard(p, target, account, signal)
         return last ? [last] : []
       }
-      return (await history(p)).map(summary)
+      const runs = await history(p, undefined, target, account, signal)
+      // 反查只需比较编号的摘要，原始参数、脚本和日志均留在后台。
+      return Promise.all(runs.map(async run => {
+        const id = run.values.IDT_REQUEST_ID
+        const row = summary(run)
+        if (id && !run.invalidParameters && !run.invalidEvidence) row.requestKey = await hash(id)
+        return row
+      }))
     }
     default:
       throw new KsError('未知的工作负载查询', 400)
   }
 }
-
-export { workloadKey }
 
 /** 生产负载只提供打包快捷入口。按命名空间和流水线全名查找唯一共享源，绝不复用生产流水线。 */
 export function packageSources(services: Service[]) {
@@ -157,10 +138,6 @@ export function packageSources(services: Service[]) {
       : undefined
 }
 
-export function namespaceKey(d: Workload) {
-  return projectKey({ cluster: d.cluster, projectId: d.namespace })
-}
-
 export interface ObserverPreferences {
   favorites: string[]
   namespaces: string[]
@@ -179,18 +156,23 @@ interface Association {
   candidates: Service[]
 }
 
-/** 按完整的测试部署目录双向核对，筛选和收藏不能让冲突的映射变成唯一匹配。 */
-export function testAssociations(deployments: Deployment[], services: Service[]) {
-  const bindings = new Map<string, Service>()
-  for (const [deployment, service] of resolveTestWorkloads(deployments, services))
-    if (deployment.uid) bindings.set(workloadKey(deployment), service)
-  return bindings
+export function pipelineAssociations(pipelines: Service[]) {
+  const byId = uniqueIndex(pipelines, p => p.cluster + ':' + p.id)
+  const matches = new Map<string, Service[]>()
+  for (const p of pipelines) {
+    if (!p.namespace) continue
+    const key = [p.cluster, p.namespace.replace(/-$/, ''), p.pipeline].join(':')
+    const list = matches.get(key) ?? []
+    list.push(p)
+    matches.set(key, list)
+  }
+  return { byId, matches }
 }
 
 /** 手动选择优先。生产只认同集群、项目短名与命名空间一致且流水线名完全一致的唯一目标。 */
 export function association(
   d: Deployment,
-  pipelines: Service[],
+  pipelines: Service[] | ReturnType<typeof pipelineAssociations>,
   prefs: ObserverPreferences,
   testBindings?: ReadonlyMap<string, Service>,
 ): Association {
@@ -198,18 +180,18 @@ export function association(
     const linked = testBindings?.get(workloadKey(d))
     return { mode: linked ? 'auto' : 'unmatched', linked, candidates: [] }
   }
+  const index = Array.isArray(pipelines) ? pipelineAssociations(pipelines) : pipelines
   const stored = prefs.bindings[workloadKey(d)]
   if (stored) {
     if (!d.uid || stored.uid !== d.uid) return { mode: 'invalid', candidates: [] }
     if (stored.serviceId === null) return { mode: 'disabled', candidates: [] }
-    const linked = pipelines.find((p) => p.cluster === d.cluster && p.id === stored.serviceId)
+    const linked = index.byId.get(d.cluster + ':' + stored.serviceId) ?? undefined
     return { mode: linked ? 'manual' : 'invalid', linked, candidates: [] }
   }
-  const candidates = pipelines.filter(
-    (p) => p.cluster === d.cluster && p.pipeline === d.name && p.namespace?.replace(/-$/, '') === d.namespace,
-  )
+  const candidates = index.matches.get([d.cluster, d.namespace, d.name].join(':')) ?? []
   // 自动关联不写入偏好，目录变化或负载重建后按当前可见资源重新计算。
-  if (d.cluster === PRODUCTION_CLUSTER && d.uid && candidates.length === 1)
+  if (d.cluster === PRODUCTION_CLUSTER && d.uid && candidates.length === 1 &&
+      index.byId.get(d.cluster + ':' + candidates[0]!.id) === candidates[0])
     return { mode: 'auto', linked: candidates[0], candidates: [] }
   return { mode: 'unmatched', candidates }
 }

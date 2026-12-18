@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react'
+import type { useLookupSources } from './LookupVerification'
 import type { Catalog, Releases } from './api'
 
 export const Context = createContext<{
@@ -8,7 +9,10 @@ export const Context = createContext<{
   releases?: Releases
   online: boolean
   reload: () => void
-  showRun: (id: string) => void
+  current: () => boolean
+  requests: ReturnType<typeof useLookupSources>
+  clearRequest: () => void
+  showRun: (id: string, warning?: string) => void
 }>(null!)
 
 export const useServices = () => useContext(Context)

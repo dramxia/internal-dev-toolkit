@@ -150,7 +150,7 @@ async function loadPanel(page, options) {
   for (const name of ['component-settings', 'projects', 'admin-environment', 'current-project', 'credentials',
     'token', 'custom-domain', 'admin-login-history', 'tenant', 'quick-login-state', 'toast']) await inject('common/' + name);
   await page.evaluate(mockExtension, options);
-  for (const name of ['ui', 'workspace-ui', 'component-inspector-ui', 'user-card', 'quick-login-ui',
+  for (const name of ['ui', 'workspace-ui', 'service-loader', 'component-inspector-ui', 'user-card', 'quick-login-ui',
     'other-login-ui', 'app-login-ui', 'settings-ui', 'index']) await inject('popup/' + name);
 }
 
@@ -2707,6 +2707,7 @@ async function verifyExtension(name, directory) {
         computed: [getComputedStyle(document.body).backgroundColor, getComputedStyle(injectAdminTokenBtn).minWidth,
           getComputedStyle(quickLoginHeader).borderRadius, getComputedStyle(componentPageState).fontSize],
         scripts: [...document.scripts].map(el => el.getAttribute('src')),
+        serviceLoaded: Boolean(InternalDevToolkit.servicesUi || document.querySelector('#panel-service .ks-tabs')),
         count: ids.length, missing: ids.filter(id => !allIds.includes(id)),
         duplicate: allIds.filter((id, i) => allIds.indexOf(id) !== i),
       };
@@ -2716,7 +2717,8 @@ async function verifyExtension(name, directory) {
       .map(file => 'src/popup/styles/' + file + '.css'));
     assert.ok(evidence.resources.every(([, count]) => count > 0));
     assert.deepEqual(evidence.computed, ['rgb(250, 250, 250)', '74px', '999px', '15px']);
-    assert.deepEqual(evidence.scripts, ['services.js', 'popup.js']);
+    assert.deepEqual(evidence.scripts, ['popup.js']);
+    assert.equal(evidence.serviceLoaded, false);
     assert.ok(evidence.count > 90);
     assert.deepEqual(evidence.missing, []);
     assert.deepEqual(evidence.duplicate, []);

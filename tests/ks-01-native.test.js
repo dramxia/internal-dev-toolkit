@@ -214,10 +214,12 @@ test('A05 授权只认系统选择的工作目录，重连有效，防参数、�
   await f.git('config', '--unset', 'remote.origin.pushurl');
   await f.git('remote', 'set-url', 'origin', 'https://private:password@git.invalid:4443/ai/evaluation.git');
   const again = await f.act('ksChoose');
-  const https = await f.inspect(false, again);
-  assert.equal(https.host, 'git.invalid');
+  await assert.rejects(f.inspect(false, again), e => /仓库地址/.test(e.message) && !/private|password/.test(e.message));
+  await f.git('remote', 'set-url', 'origin', 'https://git.invalid:4443/ai/evaluation.git');
+  const https = await f.inspect(false, await f.act('ksChoose'));
+  assert.equal(https.host, 'git.invalid:4443');
   assert.equal(https.repository, 'ai/evaluation');
-  assert.doesNotMatch(JSON.stringify(https), /password|private:|:4443/);
+  assert.doesNotMatch(JSON.stringify(https), /password|private:|https:\/\//);
   await f.git('remote', 'set-url', 'origin', remote);
   await fs.rename(path.join(f.root, '.git'), path.join(f.base, 'old'));
   await fs.cp(path.join(f.base, 'old'), path.join(f.root, '.git'), { recursive: true });
@@ -1078,3 +1080,132 @@ for (const sourcePush of [false, true]) {
     }
   });
 }
+
+test('P1-09 只认 HTTPS、SSH 与同一主机端口，危险地址在联网前拒绝', async t => {
+  const f = await fixture(t);
+  for (const [url, host] of [
+    ['ssh://git@Git.Invalid:22/team/app.git', 'git.invalid'],
+    ['ssh://git@Git.Invalid:2222/team/app.git', 'git.invalid:2222'],
+    ['https://GIT.invalid:443/team/app.git', 'git.invalid'],
+    ['git@Git.Invalid:team/app.git', 'git.invalid'],
+  ]) {
+    await f.git('remote', 'set-url', 'origin', url);
+    const info = await f.inspect(false, await f.act('ksChoose'));
+    assert.equal(info.host, host);
+    assert.equal(info.repository, 'team/app');
+  }
+  for (const url of [
+    'http://git.invalid/team/app.git', 'https://secret@git.invalid/team/app.git',
+    'ssh://git:secret@git.invalid/team/app.git', 'ssh://git@git.invalid:70000/team/app.git',
+    'https://git.invalid:0/team/app.git', 'https://git.invalid/team/%2e%2e/app',
+    'https://git.invalid/team/../app', 'https://git.invalid/team/app.git?secret',
+  ]) {
+    await f.git('remote', 'set-url', 'origin', url);
+    await assert.rejects(f.inspect(true, await f.act('ksChoose')),
+      e => /仓库地址/.test(e.message) && !/secret|git.invalid/.test(e.message));
+  }
+  assert.equal(f.calls.some(c => c.args.includes('ls-remote') || c.env.GIT_ALLOW_PROTOCOL.split(':').includes('http')), false);
+});
+
+test('P2-07 暂存文件名清单有界，数量完整且不含未暂存文件名', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 22; i++) await f.write('file-' + i, 'added');
+  await f.write('a\n\u202ename', 'staged');
+  await f.git('add', '--all');
+  await f.write('untracked-name', 'private');
+  await f.write('partial', 'local');
+  const info = await f.inspect(false);
+  assert.equal(info.staged, 23);
+  assert.equal(info.stagedTotal, 23);
+  assert.equal(info.stagedFiles.length, 20);
+  assert.doesNotMatch(info.stagedFiles.join(','), /partial|untracked-name|\n|\u202e/);
+});
+
+test('P1-09 目标新增的签出、合并与推送脚本均在执行前拦截', async t => {
+  const f = await fixture(t);
+  await f.commit('feature', 'work');
+  await f.git('switch', '-q', target);
+  await fs.mkdir(path.join(f.root, 'hooks'));
+  for (const name of ['post-checkout', 'pre-merge-commit', 'post-merge', 'pre-push']) {
+    const file = path.join(f.root, 'hooks', name);
+    await fs.writeFile(file, '#!/bin/sh\necho ran >> "$HOME/unsafe"\n', { mode: 0o755 });
+    await f.git('add', '--', 'hooks/' + name);
+    await f.git('commit', '-qm', 'untrusted');
+    await f.git('push', '-q');
+    await f.git('switch', '-q', source);
+    await f.git('config', 'core.hooksPath', 'hooks');
+    const info = await f.inspect();
+    await assert.rejects(f.act('ksMerge', { info }), /钩子/);
+    await assert.rejects(fs.stat(path.join(f.base, 'unsafe')), { code: 'ENOENT' });
+    await f.git('config', '--unset', 'core.hooksPath');
+    await f.git('switch', '-q', target);
+    await f.git('rm', '-q', '--', 'hooks/' + name);
+    await fs.mkdir(path.join(f.root, 'hooks'), { recursive: true });
+    await f.checkClean();
+  }
+  assert.equal(f.pushes().length, 0);
+});
+
+test('P1-09 暂存新增钩子需提示，用户已删除或改成越界链接时禁止 DSH', async t => {
+  const f = await fixture(t);
+  await f.setupDsh();
+  await f.changed();
+  await f.git('config', 'core.hooksPath', 'hooks');
+  await fs.mkdir(path.join(f.root, 'hooks'));
+  const file = path.join(f.root, 'hooks/pre-commit');
+  await fs.writeFile(file, '#!/bin/sh\necho ran >> "$HOME/unsafe"\n', { mode: 0o755 });
+  await f.git('add', '--', 'hooks/pre-commit');
+  const info = await f.inspect();
+  assert.equal(info.stagedHooks, true);
+  await fs.unlink(file);
+  await assert.rejects(f.act('ksCommit', { info }), /钩子/);
+  await fs.symlink('/bin/true', file);
+  await assert.rejects(f.act('ksCommit', { info }), /钩子/);
+  await assert.rejects(fs.stat(path.join(f.base, 'unsafe')), { code: 'ENOENT' });
+  assert.equal(f.agents().length + f.pushes().length, 0);
+  await f.checkClean();
+});
+
+test('P1-09 合法项目 post-checkout 与 post-merge 只在独立目录各执行一次', async t => {
+  const f = await fixture(t);
+  await fs.mkdir(path.join(f.root, 'hooks'));
+  for (const name of ['post-checkout', 'post-merge']) {
+    await fs.writeFile(path.join(f.root, 'hooks', name),
+      '#!/bin/sh\necho "' + name + ' $PWD $@" >> "$HOME/trace"\n', { mode: 0o755 });
+  }
+  await f.git('add', 'hooks');
+  await f.git('commit', '-qm', 'trusted hooks');
+  await f.git('push', '-q', 'origin', 'HEAD:refs/heads/' + target);
+  const base = await f.tip(target);
+  const head = await f.commit('another', 'ahead');
+  await f.git('config', 'core.hooksPath', 'hooks');
+  await f.act('ksMerge', { info: await f.inspect() });
+  const trace = (await fs.readFile(path.join(f.base, 'trace'), 'utf8')).trimEnd().split('\n');
+  assert.equal(trace.length, 2);
+  assert.match(trace[0], new RegExp('^post-checkout .*idt-release-.*/work 0{40} ' + base + ' 1$'));
+  assert.match(trace[1], /^post-merge .*idt-release-.*\/work 0$/);
+  assert.equal(await f.tip(target), head);
+  await f.checkClean();
+});
+
+test('P1-09 目标替换同名合法脚本时拒绝执行，源目录和远端目标均保持原样', async t => {
+  const f = await fixture(t);
+  await fs.mkdir(path.join(f.root, 'hooks'));
+  const hook = path.join(f.root, 'hooks/post-checkout');
+  await fs.writeFile(hook, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await f.git('add', 'hooks');
+  await f.git('commit', '-qm', 'trusted');
+  await f.git('switch', '-q', target);
+  await f.git('merge', '--ff-only', source);
+  const remoteHead = await f.commit('hooks/post-checkout', '#!/bin/sh\necho unsafe > "$HOME/marker"\n');
+  await f.git('push', '-q');
+  await f.git('switch', '-q', source);
+  const sourceHead = await f.commit('local', 'ahead');
+  await f.git('config', 'core.hooksPath', 'hooks');
+  await assert.rejects(f.act('ksMerge', { info: await f.inspect() }), /post-checkout/);
+  await assert.rejects(fs.stat(path.join(f.base, 'marker')), { code: 'ENOENT' });
+  assert.equal(await f.git('rev-parse', 'HEAD'), sourceHead);
+  assert.equal(await f.tip(target), remoteHead);
+  assert.equal(f.pushes().length, 0);
+  await f.checkClean();
+});

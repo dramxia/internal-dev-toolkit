@@ -61,6 +61,9 @@
     if (cookieHeader) headers.Cookie = cookieHeader;
 
     await check(context);
+    if (context.silent && !await commonNs.adminEnvironment.isNonProductionSiteUrl(baseUrl)) {
+      throw new Error('生产环境禁止自动刷新');
+    }
     const res = await fetch(url, {
       method: 'POST',
       credentials: 'include', redirect: 'error',
@@ -73,6 +76,8 @@
       try {
         extra = await res.text();
       } catch (_) {}
+      const failure = context.silent && ns.tokenRefresh?.loginFailure(null, res.status, extra);
+      if (failure) throw Object.assign(new Error('登录验证失败'), failure);
       throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + extra.slice(0, 200) : ''}`);
     }
 
@@ -180,7 +185,7 @@
 
   async function completeLogin(token, response, context) {
     const data = response.data ?? response.result ?? response;
-    const userInfo = data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+    const userInfo = data && typeof data === 'object' && !Array.isArray(data) ? commonNs.token.stripAiToken(data) : null;
     const siteToken = typeof userInfo?.accessToken === 'string'
       ? userInfo.accessToken.trim()
       : `Bearer ${token}`;
@@ -298,5 +303,82 @@
     return { token: tokenState.token, session, reused: true };
   }
 
-  ns.api = { doLogin, verifyLogin, applyHistory, isHistoryTokenValid, encryptPassword, getCaptcha, login, valid, extractToken, saveToken };
+  function isAuthFailureResponse(status, data, rawText) {
+    return commonNs.adminEnvironment.isAuthFailureResponse(status, data, rawText);
+  }
+
+  // 非生产环境静默重登：在 adminEnvironment.exclusive 锁外走 getCaptcha -> encryptPassword -> login，
+  // 绝不调 completeLogin / adminTokenInjection / resetSession。
+  async function silentRelogin({ account, password, baseUrl, scope, sessionId } = {}) {
+    const cleanAccount = String(account || '').trim();
+    const cleanPassword = String(password || '');
+    if (!cleanAccount || !cleanPassword) {
+      return { ok: false, reason: 'no-credentials', error: '缺少账号或密码' };
+    }
+    if (!scope || scope.environment !== 'test') {
+      return { ok: false, reason: 'production-blocked', error: '生产环境禁止自动刷新' };
+    }
+    try {
+      const active = await commonNs.adminEnvironment.capture({ scope, sessionId, baseUrl });
+      if (active.scope.environment !== 'test' || !await commonNs.adminEnvironment.isNonProductionSiteUrl(active.baseUrl)) {
+        return { ok: false, reason: 'production-blocked', error: '生产环境禁止自动刷新' };
+      }
+      const context = {
+        ...getLoginContext({ projectId: active.scope.projectId, baseUrl: active.baseUrl }),
+        scope: active.scope,
+        sessionId: active.sessionId,
+        activeUrl: active.baseUrl,
+        account: cleanAccount,
+        silent: true,
+      };
+      const captcha = await getCaptcha(context);
+      const captchaFailure = ns.tokenRefresh.loginFailure(captcha);
+      if (captchaFailure) return captchaFailure;
+      assertResponseSuccess(captcha, '获取验证码失败');
+      if (!extractTicket(captcha)) {
+        return { ok: false, reason: 'login-failed', error: 'getCaptcha 未返回 ticket' };
+      }
+      const passwordHash = await encryptPassword(cleanPassword);
+      const loginRes = await login(cleanAccount, passwordHash, captcha, context);
+      const failure = ns.tokenRefresh.loginFailure(loginRes);
+      if (failure) return failure;
+      try {
+        assertResponseSuccess(loginRes, '登录失败');
+      } catch (err) {
+        return { ok: false, reason: 'login-failed', authRejected: true, error: err.message };
+      }
+      const token = extractToken(loginRes);
+      if (!token && isCodeSent(loginRes)) {
+        return { ok: false, requiresVerification: true, reason: 'requires-verification' };
+      }
+      if (!token) {
+        const msg = extractErrorMessage(loginRes);
+        return { ok: false, reason: 'login-failed', error: msg ? `登录失败: ${msg}` : '登录接口未返回 token' };
+      }
+      const data = loginRes.data ?? loginRes.result ?? loginRes;
+      const userInfo = data && typeof data === 'object' && !Array.isArray(data)
+        ? commonNs.token.stripAiToken(data) : null;
+      const siteToken = typeof userInfo?.accessToken === 'string' && userInfo.accessToken.trim()
+        ? userInfo.accessToken.trim()
+        : `Bearer ${token}`;
+      return { ok: true, token, siteToken, userInfo, baseUrl: context.baseUrl };
+    } catch (err) {
+      if (err?.requiresVerification || err?.authRejected) {
+        return { ok: false, reason: err.reason, requiresVerification: !!err.requiresVerification, authRejected: !!err.authRejected };
+      }
+      const message = err?.message || String(err);
+      if (/环境已切换|账号已切换|地址已更改|项目已切换/.test(message)) {
+        return { ok: false, reason: 'context-changed', error: message };
+      }
+      if (/^HTTP (401|403)\b/.test(message) || ns.tokenRefresh.loginFailure(message)?.authRejected) {
+        return { ok: false, reason: 'login-failed', authRejected: true, error: message };
+      }
+      return { ok: false, reason: 'login-failed', error: message };
+    }
+  }
+
+  ns.api = {
+    doLogin, verifyLogin, applyHistory, isHistoryTokenValid, silentRelogin, isAuthFailureResponse,
+    encryptPassword, getCaptcha, login, valid, extractToken, saveToken,
+  };
 })();

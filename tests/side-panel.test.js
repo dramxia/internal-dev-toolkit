@@ -24,8 +24,11 @@ assert.deepEqual([...source.matchAll(/<link rel="stylesheet" href="src\/popup\/s
   ['base', 'accounts', 'relations', 'component', 'services']);
 const popupHtml = readPopupHtml();
 const css = readPopupCss();
-assert.match(popupHtml, /<script src="popup.js"><\/script>/);
-assert.match(popupHtml, /<script src="services\.js"><\/script>/);
+assert.deepEqual([...popupHtml.matchAll(/<script src="([^"]+)"><\/script>/g)].map(match => match[1]),
+  ['popup.js'], '侧栏启动时只加载首页脚本');
+assert.doesNotMatch(popupHtml, /(?:href|src)="services\.js"/, '服务脚本只在首次进入时请求');
+assert.match(popupHtml, /id="serviceLoading" role="status"/);
+assert.match(popupHtml, /id="serviceLoadError" role="alert" hidden>[\s\S]*id="serviceLoadRetry"/);
 assert.equal((popupHtml.match(/<style>/g) || []).length, 5);
 assert.match(popupHtml, /<meta name="viewport" content="width=device-width, initial-scale=1">/);
 assert.match(css, /body\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*100dvh;/s);

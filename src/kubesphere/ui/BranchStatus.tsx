@@ -50,7 +50,7 @@ function inspect(repoId: string, remote: string, receive: Receive) {
   }
 }
 
-export function BranchStatus({ binding }: { binding: Binding }) {
+export function BranchStatus({ binding, snapshot }: { binding: Binding; snapshot: { current: Repo | undefined } }) {
   const ref = useRef<HTMLSpanElement>(null)
   const [info, setInfo] = useState<Pick<Repo, 'branch' | 'staged'> | null>()
   const [expired, setExpired] = useState(false)
@@ -65,9 +65,15 @@ export function BranchStatus({ binding }: { binding: Binding }) {
       clearTimeout(timer)
       cancel?.()
     }
+    function suspend() {
+      stop()
+      snapshot.current = undefined
+      setExpired(true)
+    }
     function refresh() {
       if (stopped) return
       stop()
+      snapshot.current = undefined
       setInfo(undefined)
       setExpired(false)
       if (!visible || document.hidden) return
@@ -82,8 +88,9 @@ export function BranchStatus({ binding }: { binding: Binding }) {
           setInfo(null)
           return
         }
+        snapshot.current = result
         setInfo({ branch: result.branch, staged: result.staged })
-        timer = window.setTimeout(() => setExpired(true), 60_000)
+        timer = window.setTimeout(() => { snapshot.current = undefined; setExpired(true) }, 60_000)
       })
     }
     refresh()
@@ -93,10 +100,13 @@ export function BranchStatus({ binding }: { binding: Binding }) {
     })
     observer.observe(ref.current!)
     document.addEventListener('visibilitychange', refresh)
+    window.addEventListener('blur', suspend)
     window.addEventListener('focus', refresh)
     return () => {
+      snapshot.current = undefined
       stopped = true
       observer.disconnect()
+      window.removeEventListener('blur', suspend)
       window.removeEventListener('focus', refresh)
       document.removeEventListener('visibilitychange', refresh)
       stop()

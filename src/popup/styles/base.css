@@ -1,5 +1,6 @@
 /* 侧边栏共用色板与排版 */
 :root {
+  color-scheme: light;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --ease-silk: cubic-bezier(0.22, 1, 0.36, 1);
   --canvas: #FAFAFA;
@@ -32,6 +33,11 @@
   --r-sm: 10px;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --float-shadow: 0 12px 28px -12px rgba(24, 23, 22, 0.16), 0 1px 3px rgba(24, 23, 22, 0.05);
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23908C87' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --select-arrow-hover: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23181716' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --select-arrow-disabled: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23B5B1AB' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --select-arrow-up: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23908C87' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m18 15-6-6-6 6'/%3E%3C/svg%3E");
+  --select-arrow-up-hover: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23181716' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m18 15-6-6-6 6'/%3E%3C/svg%3E");
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -403,6 +409,47 @@ input:is([type="url"], #otherSiteUrl, #appSiteUrl, #studentAppSiteUrl, #studentC
   box-shadow: var(--aura-glow);
 }
 .field-input[aria-invalid="true"] { border-color: var(--danger-ink); }
+select.field-input {
+  --select-arrow-x: 9px;
+  --select-arrow-size: 12px;
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background-color: var(--surface);
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right var(--select-arrow-x) center;
+  background-size: var(--select-arrow-size) var(--select-arrow-size);
+  cursor: pointer;
+}
+select.field-input:hover:not(:disabled):not(:focus) {
+  border-color: #C7C4BE;
+  background-image: var(--select-arrow-hover);
+}
+select.field-input:focus {
+  outline: none;
+  border: 1.25px solid transparent;
+  background:
+    var(--select-arrow-hover) right var(--select-arrow-x) center / var(--select-arrow-size) var(--select-arrow-size) no-repeat,
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    var(--aura-grad) border-box;
+  box-shadow: var(--aura-glow);
+}
+select.field-input:disabled {
+  opacity: 1;
+  background-color: var(--subtle);
+  border-color: var(--hair);
+  color: var(--muted);
+  background-image: var(--select-arrow-disabled);
+  cursor: not-allowed;
+}
+select option {
+  background: var(--surface);
+  color: var(--ink);
+}
 .pw-wrap { position: relative; display: flex; align-items: center; }
 .pw-wrap input { padding-right: 54px; }
 .pw-toggle {
@@ -511,6 +558,14 @@ input:is([type="url"], #otherSiteUrl, #appSiteUrl, #studentAppSiteUrl, #studentC
   font-size: 11.5px;
 }
 .workspace-history-filters, .app-history-filters { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; margin-bottom: 9px; }
+#quickHistoryFilters select, #appHistoryFilters select {
+  --select-arrow-x: 8px;
+  height: 31px;
+  min-height: 31px;
+  font-size: 11.5px;
+  border-radius: 9px;
+  padding: 0 24px 0 9px;
+}
 .list-empty, .recent-empty { padding: 14px 6px; font-size: 11.5px; color: var(--ink-2); text-align: center; }
 .pager { margin-top: 10px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
 .pager-info { font-size: 11px; color: var(--ink-2); }

@@ -1,6 +1,10 @@
+import type { Display } from '../display/client'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useServices } from './context'
+import { POLICY } from '../mate/defaults'
+import { phaseText } from '../mate/runstate'
 import { pipelineUrl, runUrl, workloadUrl } from '../mate/catalog'
-import type { RunSummary, Service, Workload } from '../mate/types'
+import type { RunControl, RunSummary, Service, Task, Workload } from '../mate/types'
 
 const icons = {
   search: 'M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0m-2.5 5.5L21 21',
@@ -21,9 +25,7 @@ export function Icon({ name }: { name: keyof typeof icons }) {
 }
 
 const states = {
-  submitting: '提交中', pending: '等待中', running: '进行中', success: '成功', failed: '失败',
-  unverified: '待核验', unknown: '受理不明', queued: '排队中', paused: '已暂停', skipped: '已跳过',
-  partial: '部分失败', cancelled: '已取消',
+  ...phaseText, pending: '等待中', partial: '部分失败', cancelled: '已取消',
 }
 
 export function Status({ value, children }: { value: keyof typeof states; children?: ReactNode }) {
@@ -69,20 +71,27 @@ export function useAction() {
 }
 
 // 读取结果只属于发起查询时的环境和目标。切换环境时立即隐藏旧数据，丢弃迟到的响应。
-export function useQuery<T>(key: string, read: () => Promise<T>, active = true) {
+export function useQuery<T>(key: string, read: (display: Display) => Promise<T>, active = true) {
+  const { active: foreground, catalog } = useServices()
   const [revision, setRevision] = useState(0)
-  const id = key + ':' + revision
-  const [result, setResult] = useState<{ id: string; data?: T; error?: string }>()
+  const id = JSON.stringify([key, revision, catalog.accountSubject, catalog.accountEpoch])
+  const [result, setResult] = useState<{ id: string; data?: T; error?: string; at?: number }>()
   useEffect(() => {
-    if (!key || !active) return
-    let stopped = false
-    read().then(data => {
-      if (!stopped) setResult({ id, data })
+    if (!key || !active || !foreground) return
+    if (result?.id === id && result.at && Date.now() - result.at < POLICY.latestTtl) return
+    const controller = new AbortController()
+    const signal = controller.signal
+    const deadline = Date.now() + POLICY.evidenceTimeout
+    void Promise.resolve().then(() => {
+      signal.throwIfAborted()
+      return read({ signal, catalog, deadline })
+    }).then(data => {
+      if (!signal.aborted) setResult({ id, data, at: Date.now() })
     }, error => {
-      if (!stopped) setResult({ id, error: error.message || '读取失败' })
+      if (!signal.aborted) setResult({ id, error: error?.message || '读取失败' })
     })
-    return () => { stopped = true }
-  }, [id, active])
+    return () => controller.abort()
+  }, [id, active, foreground])
   const current = result?.id === id && key ? result : undefined
   return { data: current?.data, error: current?.error, loading: !!key && !current,
     retry: () => setRevision(n => n + 1) }
@@ -91,19 +100,20 @@ export function useQuery<T>(key: string, read: () => Promise<T>, active = true) 
 export function Dialog({ title, close, locked, children }: {
   title: string; close: () => void; locked?: boolean; children: ReactNode
 }) {
+  const { active } = useServices()
   const ref = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
     const dialog = ref.current!
     dialog.showModal()
     return () => dialog.close()
   }, [])
-  return <dialog className="ks-dialog" aria-label={title} ref={ref}
+  return <dialog className="ks-dialog" inert={!active} aria-label={title} ref={ref} onClose={close}
     onCancel={event => { event.preventDefault(); if (!locked) close() }}>
     <div className="ks-row ks-dialog-head">
       <h2>{title}</h2>
       <button type="button" className="utility-close" aria-label="关闭" disabled={locked} onClick={close}><Icon name="close" /></button>
     </div>
-    <div className="ks-stack">{children}</div>
+    <div className="ks-stack ks-dialog-body">{children}</div>
   </dialog>
 }
 
@@ -146,4 +156,32 @@ export function Copy({ text, children }: { text: string; children: ReactNode }) 
     }}><Icon name="copy" />{children}</button>
     {result && <span className="ks-meta" role="status">{result}</span>}
   </div>
+}
+
+export const controlNames = { sonar: 'Sonar 代码检查', semgrep: 'Semgrep 安全扫描', arm: 'ARM 镜像' }
+export function ChecksSummary({ controls, stages }: { controls?: RunControl[]; stages?: string[] }) {
+  const values = controls?.flatMap(c => c.key === 'pre' || c.key === 'test' ? [] :
+    [controlNames[c.key] + ' · ' + (c.value === undefined ? '未提供' : c.value ? '开' : '关') +
+      (c.choices?.length === 1 ? '（固定）' : '')])
+  return <>
+    <div className="ks-row ks-wrap ks-meta">{values?.length
+      ? values.map(value => <span key={value}>{value}</span>) : '未提供可选检查项'}</div>
+    {!!stages?.length && <p className="ks-meta">检查阶段 · {stages.join(' → ')}</p>}
+  </>
+}
+
+export function useExpired(expires?: number) {
+  const [, refresh] = useState(0)
+  useEffect(() => {
+    if (!expires || !Number.isFinite(expires)) return
+    const timer = window.setTimeout(() => refresh(n => n + 1), Math.max(0, expires - Date.now()) + 1)
+    return () => clearTimeout(timer)
+  }, [expires])
+  return !expires || !Number.isFinite(expires) || Date.now() >= expires
+}
+
+export const unpinnedWarning = '流水线无法锁定提交。排队时分支可能更新，实际构建和部署的版本可能变化。'
+export function packageText(service: Service, number: string, commit: string, images: NonNullable<Task['images']>) {
+  return [serviceName(service) + ' #' + number, '提交 ' + commit,
+    ...images.map(i => i.ref + (i.digest ? '@' + i.digest : '（仅推送回执，无镜像摘要）'))].join('\n')
 }

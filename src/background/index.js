@@ -33,6 +33,10 @@
       world: 'MAIN',
       files: ['mock-hook.js'],
     });
+    // 查服务的规则仅装入主帧隔离环境。失败时保留原有模拟功能。
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] }, world: 'ISOLATED', files: ['devtools/service-routes.js'],
+    }).catch(() => {});
     // hook 装好后，把当前项目的规则同步给 content script → 页面主上下文
     try {
       const rules = commonNs.mockStorage ? await commonNs.mockStorage.getMockRules() : [];
@@ -52,6 +56,7 @@
     console.log('[内部开发工具箱] Background 初始化完成，当前项目:', commonNs.currentProject.getName());
   })();
   ns.ready.catch((err) => console.error('[内部开发工具箱] Background 初始化失败:', err));
+  ns.tokenRefresh?.setupKeepAliveAlarm?.();
 
   // 以输入时间区分各侧栏的版本。异步保存返回时再检查一次，旧请求不得覆盖后来的编辑。
   const tokenEdits = new Map();
@@ -77,6 +82,12 @@
 
   function tokenError(error) {
     return { ok: false, error: error.message, ...(error.conflict ? { conflict: true } : {}) };
+  }
+
+  function clientApiReply(res) {
+    return res && typeof res === 'object' && res._refreshedSession
+      ? { ok: true, res, _refreshedSession: res._refreshedSession }
+      : { ok: true, res };
   }
 
   function handleMessage(msg, _sender, sendResponse) {
@@ -123,6 +134,27 @@
       ns.adminTokenInjection
         .injectStoredToken(msg.payload)
         .then((result) => sendResponse({ ok: true, ...result }))
+        .catch((err) => sendResponse({ ok: false, error: err.message }));
+      return true;
+    }
+
+    if (msg.type === 'REFRESH_ADMIN_TOKEN_SILENT') {
+      const scope = msg.payload?.scope;
+      const baseUrl = msg.payload?.baseUrl || commonNs.currentProject?.getBaseUrl?.() || '';
+      if (!ns.tokenRefresh || scope?.environment !== 'test') {
+        sendResponse({ ok: true, refreshed: false });
+        return true;
+      }
+      ns.tokenRefresh
+        .ensureFreshAdminToken(
+          { scope, sessionId: msg.payload?.adminSessionId, baseUrl },
+          { force: Boolean(msg.payload?.force), failedToken: msg.payload?.failedToken || '' },
+        )
+        .then((result) => sendResponse({
+          ok: true,
+          refreshed: Boolean(result?.refreshed),
+          ...(result?.refreshed && result?.token ? { token: result.token } : {}),
+        }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -193,7 +225,7 @@
       }
       Promise.resolve()
         .then(() => ns.tenantApi.fetchOtherAppList(msg.payload))
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -201,7 +233,7 @@
     if (msg.type === 'FETCH_TEACHERS' && ns.tenantApi) {
       ns.tenantApi
         .fetchTeacherPage(msg.payload)
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -209,7 +241,7 @@
     if (msg.type === 'FETCH_STUDENTS' && ns.tenantApi) {
       ns.tenantApi
         .fetchStudentPage(msg.payload)
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -221,7 +253,7 @@
       }
       Promise.resolve()
         .then(() => ns.tenantApi.fetchSemesterPage(msg.payload))
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -229,7 +261,7 @@
     if (msg.type === 'FETCH_TEACHER_DETAIL' && ns.tenantApi) {
       ns.tenantApi
         .fetchTeacherDetail(msg.payload)
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -237,7 +269,7 @@
     if (msg.type === 'FETCH_SCHOOL_DEPT_TREE' && ns.tenantApi) {
       ns.tenantApi
         .fetchSchoolDeptTree(msg.payload)
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -249,7 +281,7 @@
       }
       Promise.resolve()
         .then(() => ns.tenantApi.fetchClassTeachers(msg.payload))
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -330,7 +362,7 @@
 
     if (msg.type === 'OTHER_SAVE_TOKEN' && ns.otherLogin) {
       ns.otherLogin
-        .saveToken(msg.payload?.token || '', msg.payload?.user || null, msg.payload)
+        .saveToken(msg.payload?.token || '', msg.payload?.user || null, { ...msg.payload, manual: true })
         .then((state) => sendResponse({ ok: true, ...state }))
         .catch((err) => sendResponse(tokenError(err)));
       return true;
@@ -382,7 +414,7 @@
         APP_GET_CREDENTIALS: (p) => ns.appLogin.getCredentials(p),
         APP_SAVE_CREDENTIALS: (p) => ns.appLogin.saveCredentials(p || {}),
         APP_GET_TOKEN: () => ns.appLogin.getToken(),
-        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null, null, p),
+        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null, null, { ...p, manual: true }),
         APP_CLEAR_TOKEN: (p) => ns.appLogin.clearToken({ checkEdit: p?.checkEdit, checkStored: p?.checkStored }),
         APP_GET_HISTORY: async () => ({ records: await ns.appLogin.getHistory() }),
         APP_DELETE_HISTORY: (p) => ns.appLogin.deleteHistory(p),
@@ -470,6 +502,12 @@
     }
 
     if (msg.type === 'GET_REQUEST_LOG' && commonNs.mockHandler) {
+      if (_sender.id !== chrome.runtime.id || _sender.url !== chrome.runtime.getURL('devtools/panel.html') ||
+          (_sender.tab && _sender.tab.url !== _sender.url) || (_sender.frameId != null && _sender.frameId !== 0) ||
+          (_sender.origin && _sender.origin !== 'chrome-extension://' + chrome.runtime.id)) {
+        sendResponse({ ok: false, error: '请从开发者工具读取接口日志' });
+        return true;
+      }
       commonNs.mockHandler
         .handleGetRequestLog(msg)
         .then((result) => sendResponse(result))
@@ -595,7 +633,7 @@
     return false;
   }
 
-  const adminActions = new Set(['LOGIN_API', 'VERIFY_LOGIN_API', 'APPLY_ADMIN_LOGIN_HISTORY', 'INJECT_ADMIN_TOKEN']);
+  const adminActions = new Set(['LOGIN_API', 'VERIFY_LOGIN_API', 'APPLY_ADMIN_LOGIN_HISTORY', 'INJECT_ADMIN_TOKEN', 'REFRESH_ADMIN_TOKEN_SILENT']);
   const relationActions = new Set(['SAVE_CLOSING_QUERY', 'QUICK_LOGIN', 'RESOLVE_USER_SESSION', 'OPEN_LOGIN_URL',
     'GET_QUICK_LOGIN_RECENT', 'DELETE_QUICK_LOGIN_RECENT']);
 
@@ -613,8 +651,13 @@
     const relation = relationActions.has(msg.type) || msg.type.startsWith('FETCH_') || payload.source === 'relations';
     if (relation || adminActions.has(msg.type)) {
       const context = await env.assertMessage(msg);
+      if (msg.type === 'REFRESH_ADMIN_TOKEN_SILENT' &&
+          !await ns.tokenRefresh?.isNonProductionAdmin(context.scope, context.baseUrl)) {
+        return reply({ ok: true, refreshed: false });
+      }
       payload.scope = context.scope;
       payload.adminSessionId = context.sessionId;
+      if (payload.source === 'relations') payload.baseUrl = context.baseUrl;
       if (relation) {
         payload.cacheRevision ??= msg.cacheRevision;
         if (typeof payload.cacheRevision !== 'string' ||

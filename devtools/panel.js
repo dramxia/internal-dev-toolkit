@@ -1368,6 +1368,14 @@ async function init() {
   // 监听导航事件，导航后重新激活，使“打开面板 → 刷新页面 → 操作”能正常捕获。
   chrome.devtools.network.onNavigated.addListener(() => {
     console.log('[Mock Panel] Navigation detected, re-activating hook for tab', tabId);
+    dataLoadRevision++;
+    requestLog = [];
+    selectedRequest = selectedRequestKey = null;
+    if (listMode === 'capture') {
+      editorDraftState = null;
+      renderEmptyState();
+      renderList();
+    }
     setHookActive(true);
   });
 
@@ -1452,16 +1460,10 @@ async function init() {
     });
   }
 
-  // 监听来自 content script 的新请求通知
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg.type === 'REQUEST_LOGGED') {
-      // 关闭态编辑器是只读的；真实请求回来后同步刷新原始数据回显。
-      loadData().then((applied) => {
-        if (!applied) return;
-        const ctx = buildContext();
-        if (ctx && !isRuleMocked(ctx.existingRule)) renderEditor();
-      });
-    }
+  // 通知无正文，且只为正在检查的标签页主帧刷新列表。
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (msg.type === 'REQUEST_LOGGED' && sender.id === chrome.runtime.id &&
+        sender.tab?.id === tabId && sender.frameId === 0) void loadData();
   });
 }
 
@@ -1586,7 +1588,9 @@ async function loadData({ checkCapturedConflicts = true } = {}) {
 
   mockRules = rulesRes.rules || [];
   monitorDisabled = Array.isArray(disRes.disabled) ? disRes.disabled : [];
-  requestLog = logRes.requests || [];
+  requestLog = (logRes.requests || []).map(row => Object.freeze({
+    ...row, documentId: logRes.documentId, windowId: logRes.windowId,
+  }));
   csReady = logRes.csReady !== false; // 未显式标记为 false 则视为就绪
 
   // 过滤掉禁监接口：已禁监的接口不显示在捕获列表中
@@ -1595,13 +1599,13 @@ async function loadData({ checkCapturedConflicts = true } = {}) {
     requestLog = requestLog.filter(r => !disabledSet.has(requestKeyOf(r)));
   }
 
-  // 轮询接口刷新时，requestLog 中记录对象会被替换（id 重新生成）。
-  // 若当前有选中请求，按 key 重新解析到最新记录，保持选中态与数据同步；
-  // 若对应接口已不在列表（被禁监/清空），则清除选中。
-  if (selectedRequestKey) {
+  // 固定用户所选的那一次。列表更新只提示有新记录，重新点击才替换详情。
+  if (selectedRequestKey && selectedRequest) {
     const latest = requestLog.find(r => requestKeyOf(r) === selectedRequestKey);
-    selectedRequest = latest || null;
-    if (!latest) selectedRequestKey = null;
+    if (!latest || latest.documentId !== selectedRequest.documentId) {
+      selectedRequest = selectedRequestKey = null;
+      renderEmptyState();
+    }
   }
 
   // 更新三个 tab 的计数角标。Emo 展示从捕获页保存的规则，已编展示导入/手工规则。
@@ -1752,7 +1756,8 @@ function renderCaptureList(container) {
     const time = new Date(req.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     // 轮询接口每次捕获都会重新生成 id，按不含请求参数的稳定 key 判定高亮。
     const reqKey = requestKeyOf(req);
-    const isActive = selectedRequestKey === reqKey ? ' active' : '';
+    const isActive = selectedRequest?.id === req.id ? ' active' : '';
+    const newer = !isActive && selectedRequestKey === reqKey;
     const statusOk = req.status >= 200 && req.status < 400;
     const statusClass = req.status === 0 ? '' : (statusOk ? ' ok' : ' err');
     const rule = findRuleForRequest(req);
@@ -1771,8 +1776,8 @@ function renderCaptureList(container) {
         </div>
         <div class="request-meta">
           <span class="status-dot${statusClass}"></span>
-          <span>${req.status || '—'}</span>
-          <span>${time}</span>
+          <span>${escapeHtml(req.status ?? '—')}</span>
+          <span>${time}</span>${newer ? '<span>有新记录，点击切换</span>' : ''}
         </div>
       </div>
     `;
@@ -1878,8 +1883,7 @@ function selectRequest(id) {
   selectedRuleId = null;
   if (!selectedRequest) return;
 
-  // 记录稳定 key：轮询接口每次捕获会重新生成 id，但接口路径 key 不变，
-  // 后续 loadData 刷新列表后据此保持高亮，并重新解析到最新记录以同步编辑器。
+  // 稳定 key 仅用于识别同一接口，不用于替换本次详情。
   selectedRequestKey = requestKeyOf(selectedRequest);
   selectedDataTab = 'response';
   editorDraftState = null;
@@ -2096,6 +2100,49 @@ function renderEmptyState() {
   `;
 }
 
+// 仅从当前捕获记录取值。规则编辑器中的 captured、original、草稿均不参与定位。
+function lookupMessage(row) {
+  const before = globalThis.IDTServiceRoutes.summarize(row);
+  if (!before || !row.documentId || !row.epoch || before.source === 'local') return null;
+  const { documentId, windowId, epoch } = row;
+  return { lookup: 'open', tabId, documentId, windowId, epoch, captureId: row.id, before };
+}
+
+function showObservation(row) {
+  const block = document.getElementById('lookupObservation');
+  if (!block || !row) return;
+  const label = ({ original: '原样发出', modified: '改参发出', local: '纯本地响应' })[row.source] || '来源不明';
+  const hint = row.source === 'local' ? '。请先核对本地模拟规则' : row.status === 0 ? '。请先检查连接、取消操作或浏览器拦截' :
+    row.evidence === 'browser' ? '。浏览器有对应资源记录，服务去向待核实' : '。仅页面上报，未核实网络请求';
+  const note = document.createElement('div');
+  note.textContent = [new Date(row.timestamp).toLocaleTimeString('zh-CN'), row.method, row.status ?? '—',
+    Number.isFinite(row.durationMs) ? row.durationMs + ' ms' : '', label].join(' · ') + hint;
+  block.appendChild(note);
+  const button = document.createElement('button');
+  button.className = 'btn btn-secondary';
+  const local = row.source === 'local';
+  button.id = local ? 'showCapturedRule' : 'findService';
+  button.textContent = local ? '查看模拟规则' : '查服务';
+  button.addEventListener('click', async () => {
+    if (row !== selectedRequest) return;
+    if (local) {
+      const rule = findRuleForRequest(row);
+      if (!rule) { note.textContent = '未找到该模拟规则，请检查规则是否已更改'; return; }
+      const mode = isCaptureRule(rule) ? 'emo' : 'edited';
+      await switchListMode(mode);
+      if (listMode === mode) selectRule(rule.id);
+      return;
+    }
+    const message = lookupMessage(row);
+    if (!message) { note.textContent = '无法核对这条记录，请重新捕获'; return; }
+    button.disabled = true;
+    const result = await sendMessage(message);
+    button.disabled = false;
+    if (!result.ok) note.textContent = result.error || '无法打开，请重新选取请求';
+  });
+  block.appendChild(button);
+}
+
 function renderEditor() {
   const sessionRevision = ++editorSessionRevision;
   const ctx = buildContext();
@@ -2127,7 +2174,7 @@ function renderEditor() {
     ? (retainedDraft?.overrides.url || parts.mockUrl || ctx.url)
     : ctx.url;
   const displayedHeaderUrl = displayInterfaceUrl(headerUrl);
-  const statusText = ctx.status || '—';
+  const statusText = escapeHtml(ctx.status ?? '—');
 
   const statusOk = ctx.status >= 200 && ctx.status < 400;
   const statusBadgeClass = ctx.status === 0 ? '' : (statusOk ? ' ok' : ' err');
@@ -2139,7 +2186,7 @@ function renderEditor() {
   const METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
   const methodList = [...new Set([headerMethod, ...METHODS])];
   const methodOptions = methodList
-    .map(m => `<option value="${m}"${m === headerMethod ? ' selected' : ''}>${m}</option>`)
+    .map(m => `<option value="${escapeHtml(m)}"${m === headerMethod ? ' selected' : ''}>${escapeHtml(m)}</option>`)
     .join('');
   const statusValue = interceptOn
     ? (retainedDraft?.overrides.status || parts.responseMock.status || 200)
@@ -2183,10 +2230,12 @@ function renderEditor() {
       <!-- Left: config -->
       <div class="config-col">
         <div class="section">
-          <div class="section-title">Request Info</div>
+          ${ctx.mode === 'capture' && selectedRequest ?
+            '<div class="section-title">所选请求 · 浏览器观测</div><div class="section-body" id="lookupObservation"></div>' : ''}
+          <div class="section-title">Request Info · 模拟编辑器</div>
           <div class="section-body">
             <div class="kv">
-              <div class="kv-row"><div class="kv-key">Source</div><div class="kv-val">${ctx.mode === 'emo' ? 'Emo（捕获后持久化）' : ctx.mode === 'edited' ? '已编（本地持久化）' : '捕获（实时请求）'}</div></div>
+              <div class="kv-row"><div class="kv-key">Source</div><div class="kv-val">${ctx.mode === 'emo' ? 'Emo（捕获后持久化）' : ctx.mode === 'edited' ? '已编（本地持久化）' : '捕获（编辑器快照）'}</div></div>
               <div class="kv-row"><div class="kv-key">URL</div><div class="kv-val" style="word-break:break-all">${escapeHtml(displayInterfaceUrl(ctx.url))}</div></div>
               <div class="kv-row"><div class="kv-key">Method</div><div class="kv-val">${escapeHtml(ctx.method)}</div></div>
               <div class="kv-row"><div class="kv-key">Status</div><div class="kv-val">${statusText}</div></div>
@@ -2241,6 +2290,7 @@ function renderEditor() {
   `;
 
   content.innerHTML = html;
+  if (ctx.mode === 'capture') showObservation(selectedRequest);
 
   // 初始化 CodeJar 代码编辑器（Prism JSON 高亮）
   // 数据回填规则（核心）：

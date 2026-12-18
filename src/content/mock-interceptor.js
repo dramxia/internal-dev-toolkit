@@ -17,8 +17,72 @@
   let mockEnabled = true; // 接口 Mock 总开关：关闭后页面 hook 不拦截、不上报
   const MAX_LOG_SIZE = 100; // 最多保留 100 条记录
 
+  // 编号只在隔离环境产生，不相信页面发来的编号、来源证据、角色或历史快照。
+  // 同路径覆盖后，仅短暂保留脱敏字段，用于核对开发者工具固定的那一次。
+  const snapshots = new Map();
+  function nonce() {
+    if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+    if (!globalThis.crypto?.getRandomValues) return;
+    const hex = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+    return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+  }
+  let epoch = nonce();
+  let changedAt = 0;
+  let active = false;
+  function invalidate() {
+    snapshots.clear();
+    epoch = nonce();
+    changedAt = Date.now();
+  }
+
+  function accountOrRuleChange(changes) {
+    return Object.entries(changes).some(([key, { oldValue, newValue }]) => {
+      if (/^ks\.connection(?:\.next)?$/.test(key)) {
+        return ['accountEpoch', 'accountSubject', 'accountPageSubject'].some(k => oldValue?.[k] !== newValue?.[k]);
+      }
+      return /^(?:mockRules:|monitorDisabled:|mockEnabled$|adminEnvironment:|adminSession:|currentProjectId$|quickLoginRecent)/.test(key);
+    });
+  }
+
+  // Resource Timing 只佐证浏览器观察到同地址、同时间和状态的资源，无法证明经过哪台后端。
+  // 改写类型仍是页面报告。跨域缺证、同刻重叠、状态 0、旧记录均不提升证据。
+  function evidence(row, startedAt, source) {
+    if (!['original', 'modified'].includes(source) || !row.status || !globalThis.performance?.getEntriesByName)
+      return 'page';
+    const entries = performance.getEntriesByName(row.url.split('#')[0], 'resource').filter(entry =>
+      ['fetch', 'xmlhttprequest'].includes(entry.initiatorType) &&
+      Math.abs(performance.timeOrigin + entry.startTime - startedAt) <= 5 &&
+      entry.responseStatus === row.status && entry.responseEnd > 0 &&
+      performance.timeOrigin + entry.responseEnd <= row.timestamp + 2);
+    return entries.length === 1 ? 'browser' : 'page';
+  }
+
+  // 后台按 documentId 在隔离环境调用。本接口只返回受审模板、计时和状态。
+  async function lookup(expected, before, since, captureId) {
+    if (chrome.storage?.local) await syncClearTime();
+    if (!epoch || expected !== epoch || !mockEnabled || !active) return null;
+    const routes = globalThis.IDTServiceRoutes;
+    if (!routes?.valid(before)) return null;
+    if (captureId) {
+      const selected = snapshots.get(captureId);
+      if (!selected || !Object.keys(selected).every(key => selected[key] === before[key])) return null;
+    }
+    let after;
+    if (since && before.template) {
+      for (const row of requestLog) {
+        if (row.epoch !== epoch || row.startedAt <= since || row.method !== before.method ||
+            disabledKeys.has(row.key)) continue;
+        const next = routes.summarize(row);
+        if (next && next.host === before.host && next.template === before.template &&
+            (!after || next.timestamp > after.timestamp)) after = next;
+      }
+    }
+    return { epoch, after };
+  }
+
   function applyClear(time) {
     if (!(time > clearedAt)) return;
+    invalidate();
     clearedAt = time;
     requestLog = requestLog.filter(record => record.startedAt > time);
   }
@@ -89,31 +153,63 @@
     const restore = () => {
       restoring = syncClearTime().then(() => true, () => false);
     };
+    // 单页应用切换路由时 documentId 可能保持不变。切回原路径也要重新选取。
+    window.addEventListener('hashchange', invalidate);
+    window.addEventListener('popstate', invalidate);
+    window.navigation?.addEventListener('currententrychange', invalidate);
     if (chrome.storage?.local) {
       restore();
-      window.addEventListener('pagehide', event => { if (event.persisted) restoring = null; });
+      window.addEventListener('pagehide', () => { invalidate(); restoring = null; });
+      window.addEventListener('storage', e => {
+        if (e.key == null || /(?:login|session|role|token|account|userInfo)/i.test(e.key)) invalidate();
+      });
       window.addEventListener('pageshow', event => { if (event.persisted) restore(); });
       chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local') applyClear(changes.pluginLogClearedAt?.newValue);
+        if (area !== 'local') return;
+        if (accountOrRuleChange(changes)) invalidate();
+        applyClear(changes.pluginLogClearedAt?.newValue);
       });
     }
     window.addEventListener('message', async (event) => {
       if (event.source !== window) return;
 
-      if (event.data.type === 'IDT_REQUEST_LOGGED') {
+      // MAIN world 的开关和模拟规则也可被页面自行改动，偏离隔离环境时废弃旧上下文。
+      if (event.data?.type === 'IDT_SET_MOCK_ENABLED' && (event.data.enabled !== false) !== mockEnabled) invalidate();
+      if (event.data?.type === 'IDT_UPDATE_MOCK_RULES') {
+        try { if (JSON.stringify(event.data.rules) !== JSON.stringify(mockRules)) invalidate(); }
+        catch { invalidate(); }
+      }
+      if (event.data?.type === 'IDT_REQUEST_LOGGED' && active && mockEnabled) {
         if (chrome.storage?.local) {
           if (!restoring) restore();
           if (!await restoring) { restoring = null; return; }
         }
         if (clearedAt && !(event.data.startedAt > clearedAt)) return;
-        let record = event.data.record;
-        console.log('[Mock Interceptor] Received request from page context:', record.method, record.url);
-
-        const key = requestKey(record.method, record.url);
-        record = { ...record, key, startedAt: event.data.startedAt };
+        const row = event.data.record;
+        if (!row || typeof row.method !== 'string' || typeof row.url !== 'string' ||
+            !/^[A-Z]{1,24}$/.test(row.method) ||
+            (row.status != null && !Number.isSafeInteger(row.status))) return;
+        const key = requestKey(row.method, row.url);
+        const { startedAt } = event.data;
+        const { url, method, requestPayload, responsePayload, timestamp, status, mocked } = row;
+        const durationMs = Number.isSafeInteger(startedAt) && Number.isSafeInteger(timestamp) ?
+          timestamp - startedAt : undefined;
+        const source = ['original', 'modified', 'local'].includes(row.source) &&
+          mocked === (row.source !== 'original') ? row.source : 'unknown';
+        let record = {
+          id: nonce() || String(row.id), key, startedAt, url, method, status,
+          pageOrigin: globalThis.location?.origin, requestPayload, responsePayload, timestamp, mocked: !!mocked,
+          durationMs, source, evidence: evidence(row, startedAt, source),
+          epoch: startedAt > changedAt && timestamp <= Date.now() ? epoch : undefined,
+        };
         // 命中禁监池：不接收、不上报面板（与 hook 双保险）
         if (disabledKeys.size > 0 && disabledKeys.has(key)) return;
 
+        const summary = record.epoch && globalThis.IDTServiceRoutes?.summarize(record);
+        if (summary) {
+          snapshots.set(record.id, summary);
+          if (snapshots.size > 1024) snapshots.delete(snapshots.keys().next().value);
+        }
         // 同一 method+接口路径只保留最新一条，query/hash 或请求体变化直接覆盖。
         const existingIdx = requestLog.findIndex(r => requestKey(r.method, r.url) === key);
         if (existingIdx >= 0) {
@@ -129,11 +225,8 @@
           requestLog = requestLog.slice(0, MAX_LOG_SIZE);
         }
 
-        // 通知 DevTools Panel
-        chrome.runtime.sendMessage({
-          type: 'REQUEST_LOGGED',
-          request: record,
-        }).catch((err) => {
+        // 仅通知变化，原始日志由面板按主文档拉取。
+        chrome.runtime.sendMessage({ type: 'REQUEST_LOGGED' }).catch((err) => {
           console.log('[Mock Interceptor] Failed to notify DevTools:', err.message);
         });
       }
@@ -142,6 +235,7 @@
     // 2) runtime 消息：规则更新 / 日志查询
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === 'APPLY_MOCK_RULES') {
+        if (JSON.stringify(mockRules) !== JSON.stringify(msg.rules)) invalidate();
         mockRules = msg.rules || [];
         console.log('[Mock Interceptor] Updated rules via message:', mockRules.length);
         // 同步到页面上下文（hook 已注入则生效，未注入则被丢弃）
@@ -162,6 +256,7 @@
       }
 
       if (msg.type === 'CLEAR_REQUEST_LOG') {
+        invalidate();
         clearedAt = Date.now();
         requestLog = [];
         console.log('[Mock Interceptor] Request log cleared');
@@ -172,6 +267,7 @@
       // 捕获列表删除只操作请求日志，Emo / 已编规则及页面 hook 缓存保持不变。
       if (msg.type === 'DELETE_CAPTURED_REQUEST') {
         const key = requestKey(msg.method, msg.url);
+        invalidate();
         const before = requestLog.length;
         requestLog = requestLog.filter(r => requestKey(r.method, r.url) !== key);
         console.log('[Mock Interceptor] Captured request deleted:', key);
@@ -182,6 +278,7 @@
       // 单接口删除：同时清理请求日志、content 规则缓存与页面 hook 缓存。
       if (msg.type === 'DELETE_MOCK_ENDPOINT_CACHE') {
         const key = requestKey(msg.method, msg.url);
+        invalidate();
         const before = requestLog.length;
         requestLog = requestLog.filter(r => requestKey(r.method, r.url) !== key);
         mockRules = Array.isArray(msg.rules) ? msg.rules : [];
@@ -194,7 +291,9 @@
       // 更新禁监接口池：同步内存并桥接到页面主上下文（hook 据此跳过记录）
       if (msg.type === 'APPLY_MONITOR_DISABLED') {
         const arr = Array.isArray(msg.disabled) ? msg.disabled : [];
-        disabledKeys = new Set(arr.map(normalizeRequestKey));
+        const keys = arr.map(normalizeRequestKey);
+        if (keys.length !== disabledKeys.size || keys.some(k => !disabledKeys.has(k))) invalidate();
+        disabledKeys = new Set(keys);
         console.log('[Mock Interceptor] Monitor disabled updated:', disabledKeys.size);
         // 总开关关闭时页面无 hook，无需广播
         if (mockEnabled) {
@@ -208,7 +307,8 @@
       // hook 按需注入（总开关开启才注入），仅通过本开关控制是否记录上报，
       // 实现“仅在控制台打开时捕获”。
       if (msg.type === 'SET_HOOK_ACTIVE') {
-        const active = !!msg.active;
+        active = !!msg.active;
+        if (!active) invalidate();
         console.log('[Mock Interceptor] Set hook active:', active);
         // 总开关关闭：页面无 hook，不向页面广播
         if (!mockEnabled) {
@@ -225,6 +325,7 @@
       // 接口 Mock 总开关：同步内存并桥接到页面主上下文。
       // 关闭时 hook 既不拦截（出参/入参改写失效），也不记录上报。
       if (msg.type === 'APPLY_MOCK_ENABLED') {
+        if (mockEnabled !== (msg.enabled !== false)) invalidate();
         mockEnabled = msg.enabled !== false;
         console.log('[Mock Interceptor] Mock enabled set to:', mockEnabled);
         syncMockEnabledToPage();
@@ -256,6 +357,6 @@
   }
 
   ns.mockInterceptor = {
-    init,
+    init, lookup,
   };
 })();

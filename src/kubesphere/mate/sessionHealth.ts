@@ -1,24 +1,21 @@
 import { pingProject } from './api'
 import { KEEP_ALIVE } from './defaults'
-import { object, string } from './shared'
-import { readReply, type Reply } from './transport'
+import { readReply, subjectDigest, type Reply } from './transport'
 import type { KeepAliveRecord, KeepAliveRetry, Project, Store } from './types'
 
 export type SessionSignal = Exclude<KeepAliveRecord['source'], KeepAliveRetry['source'] | 'legacy'>
-type Check = Pick<KeepAliveRecord, 'status' | 'response' | 'reason'> & {
-  identityValid?: boolean
-  retryable?: boolean
-}
-type Identity = {
+export type KeepAliveSource = KeepAliveRetry['source']
+export type Identity = {
+  subject?: string
   valid: boolean
   expired: boolean
   failure?: Reply['authFailure']
   denied: boolean
   response: string
   reason: string
-  page: boolean
 }
 const verifying = new Map<string, Promise<Identity>>()
+const MAX_KEEP_ALIVE_HISTORY = 200
 
 /** 升级时仅迁入仍在保留期内的最后一次结果，无法追溯的响应信息留空。 */
 export function pruneSessionHistory(state: Store) {
@@ -54,11 +51,22 @@ export function pruneSessionHistory(state: Store) {
     if (
       !state.keepAlive.enabled ||
       !pending?.nextAt ||
-      !KEEP_ALIVE.recoveryOffsetsMs.some((offset) => pending.at + offset === pending.nextAt)
+      !validRecoveryTime(pending)
     ) {
       expireSession(state, '会话复核已中断，请重新连接或登录 KubeSphere')
     }
   }
+}
+
+type Recovery = KeepAliveRecord & { networkRetries?: number; directoryRetries?: number }
+
+function validRecoveryTime(record: Recovery) {
+  const due = record.nextAt
+  if (!due || !Number.isSafeInteger(due) || due <= record.at) return false
+  if (KEEP_ALIVE.recoveryOffsetsMs.some(offset => record.at + offset === due)) return true
+  const retries = [record.networkRetries, record.directoryRetries]
+  return retries.some(count => count && Number.isInteger(count) && count > 0 &&
+    count <= KEEP_ALIVE.retryDelaysMs.length) && due <= Date.now() + Math.max(...KEEP_ALIVE.retryDelaysMs)
 }
 
 /** 令牌丢失的原始记录同时保存复核进度，多个来源共享一次恢复窗口。 */
@@ -71,7 +79,7 @@ export function pendingRecovery(state: Store) {
 function finishRecovery(
   state: Store,
   record: KeepAliveRecord,
-  status: 'login' | 'recovered' | 'uncertain',
+  status: 'login' | 'recovered' | 'denied' | 'error',
   reason: string,
 ) {
   delete record.nextAt
@@ -84,12 +92,68 @@ function finishRecovery(
   }
 }
 
-/** 仅在认证失效时提示登录，网络或同步异常单独提示重连。 */
-export function expireSession(state: Store, reason: string, confirmed = true) {
+/** 认证失效或旧复核中断时要求重新登录，保留原始记录。 */
+export function expireSession(state: Store, reason: string) {
   const pending = pendingRecovery(state)
-  if (pending) finishRecovery(state, pending, confirmed ? 'login' : 'uncertain', reason)
-  state.connection = confirmed ? 'login' : 'error'
-  state.warning = confirmed ? '请登录 KubeSphere，登录后将自动同步服务。' : reason
+  if (pending) finishRecovery(state, pending, 'login', reason)
+  state.connection = 'login'
+  state.warning = '请登录 KubeSphere，登录后将自动同步服务。'
+}
+
+/** 身份接口和项目目录分别计数，网络失败从本轮结束时开始等待，休眠后不追赶过期时点。 */
+export function recoveryFailure(state: Store, kind: 'network' | 'directory' | 'denied') {
+  const record: Recovery | undefined = pendingRecovery(state)
+  if (!record) return
+  if (kind !== 'denied') {
+    const key = kind === 'network' ? 'networkRetries' : 'directoryRetries'
+    const count = record[key] ?? 0
+    const delay = KEEP_ALIVE.retryDelaysMs[count]
+    if (delay !== undefined) {
+      record[key] = count + 1
+      record.nextAt = Date.now() + delay
+      record.reason = kind === 'network' ? '无法核实登录状态，稍后再试' : '暂时无法读取项目目录，稍后再试'
+      return
+    }
+  }
+  const denied = kind === 'denied'
+  const reason = denied ? '登录有效，当前账号没有已配置项目的目录权限。' : '网络或目录读取异常，请稍后刷新。'
+  const status = denied ? 'denied' : 'error'
+  finishRecovery(state, record, status, reason)
+  state.warning = reason
+  state.connection = status
+}
+
+/** 按 recoveryOffsetsMs 推进一次只读复核；确认有效由调用方同步恢复，耗尽或确认失效则收敛为 login。 */
+export function advanceRecovery(
+  state: Store,
+  pendingAt: number,
+  identity: Identity,
+): 'stale' | 'ok' | 'retry' | 'expired' {
+  if (state.connection !== 'recovering') return 'stale'
+  const current = pendingRecovery(state)
+  if (!current || current.at !== pendingAt) return 'stale'
+  const retryCount = (current.retryCount ?? 0) + 1
+  const responses = [...(current.responses ?? [current.response ?? '未找到会话令牌']), identity.response]
+  current.retryCount = retryCount
+  current.responses = responses
+  if (identity.valid) return 'ok'
+  if (identity.failure === 'revoked') {
+    const nextOffset = KEEP_ALIVE.recoveryOffsetsMs.find((offset, index) =>
+      index >= retryCount && current.at + offset > Date.now())
+    if (nextOffset !== undefined) {
+      current.nextAt = current.at + nextOffset
+      current.reason = '服务端暂时找不到会话令牌，正在等待控制台恢复'
+      return 'retry'
+    }
+    expireSession(state, identity.reason)
+    return 'expired'
+  }
+  if (identity.expired) {
+    expireSession(state, identity.reason)
+    return 'expired'
+  }
+  recoveryFailure(state, 'network')
+  return 'retry'
 }
 
 /** 由目录同步事务调用。已确认过期的历史仍保留失败原因，另记恢复时刻。 */
@@ -107,29 +171,25 @@ export function linkSessionRecovery(state: Store) {
 }
 
 /** 在同一次存储更新中写入检查结果。并发服务返回的同类认证错误按分钟合并。 */
-export function recordSession(state: Store, event: KeepAliveRecord, stale = false) {
-  if (!stale) {
-    if (pendingRecovery(state)) return
-    if (event.status === 'recovering') {
-      if (state.keepAlive.enabled && state.connection !== 'login') {
-        delete state.keepAliveRetry
-        state.connection = 'recovering'
-        state.warning = '正在复核 KubeSphere 会话，暂时无法提交部署或打包。已提交的任务会保留。'
-        event.nextAt = event.at + KEEP_ALIVE.recoveryOffsetsMs[0]
-        event.responses ??= [event.response ?? '未找到会话令牌']
-        event.retryCount ??= 0
-        event.reason = '服务端暂时找不到会话令牌，正在等待控制台恢复'
-      } else {
-        event.status = 'login'
-      }
+export function recordSession(state: Store, event: KeepAliveRecord) {
+  if (pendingRecovery(state)) return
+  if (event.status === 'recovering') {
+    if (state.keepAlive.enabled && state.connection !== 'login') {
+      delete state.keepAliveRetry
+      state.connection = 'recovering'
+      state.warning = '正在复核 KubeSphere 会话，暂时无法提交部署或打包。已提交的任务会保留。'
+      event.nextAt = event.at + KEEP_ALIVE.recoveryOffsetsMs[0]
+      event.responses ??= [event.response ?? '未找到会话令牌']
+      event.retryCount ??= 0
+      event.reason = '服务端暂时找不到会话令牌，正在等待控制台恢复'
+    } else {
+      event.status = 'login'
     }
-    if (event.status === 'login') expireSession(state, event.reason ?? '登录已失效')
   }
+  if (event.status === 'login') expireSession(state, event.reason ?? '登录已失效')
   if (!state.keepAlive.enabled) return
   const history = (state.keepAliveHistory ??= [])
-  if (event.source === 'timer' || event.source === 'startup' || event.source === 'wake') {
-    if (!stale) state.keepAliveResult = { at: event.at, status: event.status }
-  } else if (
+  if (
     event.status !== 'recovering' &&
     history.some(
       (entry) =>
@@ -143,9 +203,13 @@ export function recordSession(state: Store, event: KeepAliveRecord, stale = fals
   ) {
     return
   }
-  history.unshift(
-    stale ? { ...event, status: 'superseded', reason: '会话已更新，本次结果未用于判断登录状态' } : event,
-  )
+  history.unshift(event)
+  if (history.length > MAX_KEEP_ALIVE_HISTORY) {
+    const kept = history.slice(0, MAX_KEEP_ALIVE_HISTORY)
+    const active = history.find((row) => row.status === 'recovering')
+    if (active && !kept.includes(active)) kept[kept.length - 1] = active
+    state.keepAliveHistory = kept
+  }
 }
 
 // 仅保留白名单状态，避免把接口返回的任意文本写入本机记录。
@@ -181,14 +245,14 @@ function failureReason(failure: NonNullable<Reply['authFailure']>) {
   }
 }
 
-async function queryIdentity(project?: Project, directoryValid = false): Promise<Identity> {
+async function queryIdentity(project?: Project): Promise<Identity> {
   const reply = await readReply('/oauth/userinfo')
   const response = responseLabel(reply)
   const success = reply.status >= 200 && reply.status < 300
-  const valid = success && !!string(object(reply.data).sub).trim()
+  const subject = success ? await subjectDigest(reply.data) : undefined
+  const valid = !!subject
   // 3.x 控制台可能把 userinfo 交给网页路由。此时改查已知项目，不依据网页认定失效。
-  const conflict = directoryValid && reply.status === 401 && !reply.authFailure
-  if (project && (isPage(reply) || reply.status === 404 || (success && !valid) || conflict)) {
+  if (project && (isPage(reply) || reply.status === 404 || (success && !valid))) {
     const probe = await pingProject(project)
     const expired = !!probe.authFailure || (probe.status === 401 && !isPage(probe))
     const reason = probe.authFailure
@@ -205,7 +269,6 @@ async function queryIdentity(project?: Project, directoryValid = false): Promise
       denied: probe.status === 403,
       response: response + ' → 项目 ' + responseLabel(probe),
       reason,
-      page: isPage(probe) || isPage(reply),
     }
   }
   const expired = !!reply.authFailure || (reply.status === 401 && !isPage(reply))
@@ -215,33 +278,33 @@ async function queryIdentity(project?: Project, directoryValid = false): Promise
   else if (expired) reason = '身份接口确认需要登录'
   else if (success) reason = '身份响应缺少有效用户标识'
   return {
+    subject,
     valid,
     expired,
     failure: reply.authFailure,
     denied: reply.status === 403,
     response,
     reason,
-    page: isPage(reply),
   }
 }
 
 /** 并发的目录、流水线和面板检查共享一次只读复核，不缓存用户标识。 */
-export function verifyIdentity(project?: Project, directoryValid = false) {
-  const key = project ? project.cluster + '/' + project.projectId + '/' + directoryValid : ''
+export function verifyIdentity(project?: Project, epoch?: string) {
+  const key = JSON.stringify([project?.cluster, project?.projectId, epoch])
   const active = verifying.get(key)
   if (active) return active
-  const check = queryIdentity(project, directoryValid).finally(() => verifying.delete(key))
+  const check = queryIdentity(project).finally(() => verifying.delete(key))
   verifying.set(key, check)
   return check
 }
 
 /** 复核业务请求或控制台登录页的信号，不重发原操作。 */
-export async function verifySignal(source: SessionSignal, project?: Project): Promise<KeepAliveRecord> {
-  const identity = await verifyIdentity(project)
+export async function verifySignal(source: SessionSignal, project?: Project, epoch?: string) {
+  const identity = await verifyIdentity(project, epoch)
   const loginPage = source === 'console'
   // 部分网关在登录页上同时对所有接口返回 403。
   const denied = loginPage && identity.denied
-  return {
+  const event: KeepAliveRecord = {
     at: Date.now(),
     source,
     status: denied ? 'login' : identityStatus(identity),
@@ -250,58 +313,11 @@ export async function verifySignal(source: SessionSignal, project?: Project): Pr
       ? '控制台显示登录页，身份接口拒绝访问'
       : (loginPage ? '检测到登录页，' : '请求提示需要登录，') + identity.reason,
   }
+  return { event, identity }
 }
 
 function identityStatus(identity: Identity) {
   if (identity.valid) return 'ok'
   if (identity.failure === 'revoked') return 'recovering'
   return identity.expired ? 'login' : 'error'
-}
-
-/** 对保活请求返回脱敏结果。目录受限与登录失效分别处理。 */
-export async function assessSession(
-  reply: Reply & { valid: boolean },
-  project: Project | undefined,
-  first: boolean,
-): Promise<Check> {
-  const response = responseLabel(reply)
-  if (reply.status >= 200 && reply.status < 300) {
-    if (!reply.valid) return { status: 'error', response, reason: '目录响应缺少项目列表' }
-    // 目录可能早于控制台的会话切换返回。只读检查身份，旧控制台仍可用已知项目复核。
-    const identity = await verifyIdentity(project, true)
-    const detail = response + ' → 身份 ' + identity.response
-    if (identity.valid) return { status: 'ok', response: detail }
-    return {
-      status: identityStatus(identity),
-      response: detail,
-      reason: identity.reason,
-      retryable: !identity.expired && !identity.denied,
-    }
-  }
-  // 正常续签写入 Cookie 后也会返回 302。稍后只读重查原目录，避免跳去登录页。
-  if (first && reply.issue === 'redirect') {
-    return { status: 'error', retryable: true, response, reason: '目录重定向，等待复核续签结果' }
-  }
-  if (reply.status === 401 || reply.authFailure) {
-    const identity = await verifyIdentity(reply.authFailure ? undefined : project)
-    // 新会话可能已经写入。身份有效时不因旧请求的令牌丢失而打断使用。
-    const expired = !identity.valid && (identity.expired || !!reply.authFailure)
-    const missing = (identity.failure ?? reply.authFailure) === 'revoked'
-    return {
-      identityValid: identity.valid,
-      retryable: !expired && !identity.valid && (isPage(reply) || identity.page),
-      status: expired ? (missing ? 'recovering' : 'login') : identity.valid ? 'denied' : 'error',
-      response: response + ' → ' + identity.response,
-      reason:
-        expired && reply.authFailure
-          ? failureReason(reply.authFailure)
-          : '目录请求未通过，' + identity.reason,
-    }
-  }
-  if (reply.status === 403) return { status: 'denied', response, reason: '目录访问受限' }
-  if (reply.issue === 'network' || reply.issue === 'timeout') {
-    return { status: 'error', retryable: true, response, reason: '网络中断或请求超时，暂时无法核实会话' }
-  }
-  const reason = reply.issue === 'invalid' ? '目录响应无法解析' : '未能读取项目目录，下次保活时重试'
-  return { status: 'error', response, reason }
 }

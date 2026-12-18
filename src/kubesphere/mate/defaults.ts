@@ -1,13 +1,9 @@
-import type { OpenMode, PipelineChecks, Project, Service, Store, Workload } from './types'
+import type { OpenMode, PipelineChecks, Project, Store } from './types'
 
-/** 仅允许当前控制台，配置导入不能改变请求目标。 */
+/** 请求和原生页面链接使用同一个控制台。 */
 export const ORIGIN = 'https://kubesphere.hwzxs.com'
 
-/** 独立窗口与普通标签使用面板入口，工具栏下拉使用单独的尺寸配置。 */
-export const MATE_PANEL = 'mate.html'
-export const MATE_TOOLBAR = 'toolbar.html'
-
-/** 兼容尚未记录打开方式的设置，保持网页内嵌为默认。 */
+/** 仅兼容读取旧缓存中的打开方式。 */
 export function normalizeOpenMode(value: unknown): OpenMode {
   return value === 'popup' || value === 'window' ? value : 'dock'
 }
@@ -21,21 +17,14 @@ export function normalizePipelineChecks(value?: Store['pipelineChecks']): Store[
   return { deploy: checks(value?.deploy), package: checks(value?.package) }
 }
 
-/** 浮层宽度单位为像素。嵌入页握手超时（毫秒）后改用工具栏下拉。 */
-export const DOCK = { page: 'dock.html', width: 500, waitMs: 3500 }
-
-/** 安装和升级时默认启用登录保活。间隔为整数分钟，用户设置仅保存在本机。 */
+/** 兼容旧版保活设置和历史，仍用于处理登录失效后的会话复核。 */
 export const KEEP_ALIVE = {
   enabled: true,
-  // 提前进入控制台的续签窗口，避免把唯一一次检查安排在到期边界。
   minutes: 5,
-  // 首次确认会话失效时发送一次 Chrome 通知，可在偏好设置中关闭。
   notifyOnExpiry: true,
   minMinutes: 1,
   maxMinutes: 1440,
-  // 周期事件迟到超过此毫秒数时，按唤醒补查处理，避免错过后再等待一整个周期。
-  wakeDelayMs: 60_000,
-  // 登录跳转后，每次只读复核与上一次检查完成之间的等待时间（毫秒）。
+  // 旧缓存恢复时校验重试次数和最大间隔（毫秒）。
   retryDelaysMs: [3_000, 15_000, 60_000] as const,
   // 缓存中暂时找不到令牌时，相对首次发现时间的只读复核时点（毫秒）。
   recoveryOffsetsMs: [3_000, 15_000, 30_000] as const,
@@ -70,38 +59,6 @@ export function keyOf(project: Project, pipeline: string): string {
   return [project.cluster, project.projectId, pipeline].join(':')
 }
 
-function initial(
-  project: Project,
-  alias: string,
-  pipeline: string,
-  repository: string,
-  workload?: Workload,
-): Service {
-  return {
-    ...project,
-    id: keyOf(project, pipeline),
-    alias,
-    pipeline,
-    repository,
-    ...(workload && { workload }),
-    favorite: false,
-    lastUsed: 0,
-  }
-}
-
-export const DEFAULT_SERVICES: Service[] = [
-  initial(education, 'homework', 'anxun-ai-homework-java', 'ai/homework', {
-    cluster: education.cluster,
-    namespace: 'anxun-ai',
-    kind: 'deployments',
-    name: 'anxun-ai-homework-java',
-  }),
-  initial(education, 'evaluation', 'ai-evaluation-java', 'ai/evaluation'),
-  initial(education, 'huayun-fastgpt', 'anxun-ai-fastgpt-java', 'ai/huayun-fastgpt'),
-  initial(education, 'huayun-tool', 'anxun-ai-pandoc-java', 'ai/huayun-tool'),
-  initial(zhique, 'zhique', 'zhique-java', 'zhique/zhique'),
-]
-
 /** 网络请求上限及面板、后台任务同步间隔，单位为毫秒（alarm 以分钟为单位）。 */
 export const POLICY = {
   timeout: 18_000,
@@ -116,15 +73,13 @@ export const POLICY = {
   // 仅在用户主动登录后等待控制台渲染钉钉入口，超时后保留原生登录页面。
   loginEntryWait: 8_000,
   panelPoll: 10_000,
-  // 生产视图仅在面板可见时查询正在更新的部署，单位为毫秒。
-  rolloutPoll: 15_000,
-  // 同一面板核实当前账号后，可先展示最近一次完整目录的时限（毫秒）。每次进入仍重新读取。
-  observerTtl: 60_000,
   alarmMinutes: 1,
   pageSize: 50,
   concurrency: 4,
   historyLimit: 30,
   prepareTimeout: 45_000,
+  // 整个工作区的项目分批读取。单次请求和最后的账号复核仍各自限时。
+  catalogTimeout: 90_000,
   // 流水线已发布后继续只读核实滚动更新，最多十分钟。
   readinessTimeout: 10 * 60_000,
   reconcileWindow: 180_000,

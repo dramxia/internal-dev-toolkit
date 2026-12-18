@@ -477,7 +477,7 @@
         total: Number(res.total) || 0,
         current: Number(res.current) || nextPage,
         size: Number(res.size) || TEACHER_PAGE_SIZE,
-        siteUrl, token,
+        siteUrl, token: lastSavedToken,
         defaultPassword: res.defaultPassword || DEFAULT_TEACHER_PASSWORD,
       };
       renderTeacherList(reset ? '暂无教师数据' : '暂无更多教师');
@@ -590,6 +590,11 @@
         clearButton: $('otherClearTokenToolBtn'), show: showToken,
         copyButton: $('copyTokenBtn'), getType: 'OTHER_GET_TOKEN', storageKey: 'otherLoginToken',
         credentials, input: tokenEl, saved: () => lastSavedToken,
+        onRefresh(result) {
+          // 同站点同账号续期时保留名单和正在进行的查询，只更新后续操作使用的凭证。
+          showToken(result);
+          if (teacherState.siteUrl === result.siteUrl) teacherState.token = lastSavedToken;
+        },
         apply(result) {
           showToken(result);
           if (!loading) {

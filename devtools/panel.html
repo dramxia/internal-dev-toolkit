@@ -8,6 +8,7 @@
     @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap');
 
     :root {
+      color-scheme: light;
       /* ── Core palette (Light Minimalist Theme) ── */
       --bg:           #f8fafc; /* Slate-50 */
       --bg-sidebar:   #ffffff;
@@ -37,6 +38,10 @@
       --delete-bg:    #fee2e2; /* Red-100 */
       --patch:        #7c3aed; /* Violet-600 */
       --patch-bg:     #ede9fe; /* Violet-100 */
+      --head:         #0284c7; /* Sky-600 */
+      --head-bg:      #e0f2fe; /* Sky-100 */
+      --options:      #475569; /* Slate-600 */
+      --options-bg:   #e2e8f0; /* Slate-200 */
 
       /* ── Semantic ── */
       --success:      #059669;
@@ -76,6 +81,11 @@
       /* ── Font ── */
       --font-ui:      'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
       --font-mono:    'JetBrains Mono', 'SF Mono', Consolas, 'Liberation Mono', Menlo, monospace;
+
+      /* ── Select chevron ── */
+      --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      --select-arrow-hover: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%230f172a' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      --select-arrow-disabled: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     }
 
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -339,11 +349,13 @@
       letter-spacing: 0.02em;
       flex-shrink: 0;
     }
-    .method-GET    { color: var(--get);    background: var(--get-bg);    }
-    .method-POST   { color: var(--post);   background: var(--post-bg);   }
-    .method-PUT    { color: var(--put);    background: var(--put-bg);    }
-    .method-DELETE { color: var(--delete); background: var(--delete-bg); }
-    .method-PATCH  { color: var(--patch);  background: var(--patch-bg);  }
+    .method-GET     { color: var(--get);     background-color: var(--get-bg);     }
+    .method-POST    { color: var(--post);    background-color: var(--post-bg);    }
+    .method-PUT     { color: var(--put);     background-color: var(--put-bg);     }
+    .method-DELETE  { color: var(--delete);  background-color: var(--delete-bg);  }
+    .method-PATCH   { color: var(--patch);   background-color: var(--patch-bg);   }
+    .method-HEAD    { color: var(--head);    background-color: var(--head-bg);    }
+    .method-OPTIONS { color: var(--options); background-color: var(--options-bg); }
 
     .request-url {
       flex: 1;
@@ -558,14 +570,21 @@
 
     /* ── 可编辑的 Method / URL / Status ── */
     .editor-method-select {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
+      max-width: 112px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      appearance: none;
+      -webkit-appearance: none;
       min-width: 60px;
       height: 28px;
-      padding: 0 6px;
+      padding: 0 22px 0 8px;
       border: 1px solid transparent;
       border-radius: var(--radius-sm);
+      background-image: var(--select-arrow);
+      background-repeat: no-repeat;
+      background-position: right 6px center;
+      background-size: 11px 11px;
       font-family: var(--font-mono);
       font-size: 12px;
       font-weight: 700;
@@ -573,9 +592,31 @@
       flex-shrink: 0;
       cursor: pointer;
       outline: none;
-      transition: border-color 0.15s ease;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    .editor-method-select:focus { border-color: var(--border-focus); }
+    .editor-method-select:hover:not(:disabled):not(:focus) {
+      border-color: rgba(15, 23, 42, 0.18);
+      background-image: var(--select-arrow-hover);
+    }
+    .editor-method-select:focus {
+      border-color: var(--border-focus);
+      background-image: var(--select-arrow-hover);
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
+    }
+    .editor-method-select:focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 1px;
+    }
+    .editor-method-select:disabled {
+      opacity: 0.55;
+      background-image: var(--select-arrow-disabled);
+      cursor: not-allowed;
+    }
+    .editor-method-select option {
+      background: #ffffff;
+      color: #0f172a;
+      font-weight: 600;
+    }
     .editor-url-input {
       flex: 1;
       min-width: 0;
@@ -592,21 +633,57 @@
     }
     .editor-url-input:focus { border-color: var(--border-focus); }
     .editor-status-input {
-      height: 24px;
-      padding: 0 8px;
+      appearance: none;
+      -webkit-appearance: none;
+      height: 28px;
+      max-width: 170px;
+      padding: 0 24px 0 9px;
       border: 1px solid var(--border);
-      border-radius: 12px;
-      background: var(--bg-hover);
+      border-radius: var(--radius-sm);
+      background-color: var(--bg);
+      background-image: var(--select-arrow);
+      background-repeat: no-repeat;
+      background-position: right 8px center;
+      background-size: 11px 11px;
       color: var(--text-secondary);
       font-family: var(--font-mono);
       font-size: 11px;
       font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
       outline: none;
       flex-shrink: 0;
       cursor: pointer;
-      transition: all 0.15s ease;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
     }
-    .editor-status-input:focus { border-color: var(--border-focus); }
+    .editor-status-input:hover:not(:disabled):not(:focus) {
+      background-color: var(--bg-hover);
+      border-color: #cbd5e1;
+      color: var(--text-primary);
+      background-image: var(--select-arrow-hover);
+    }
+    .editor-status-input:focus {
+      border-color: var(--border-focus);
+      background-color: var(--bg-input);
+      color: var(--text-primary);
+      background-image: var(--select-arrow-hover);
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
+    }
+    .editor-status-input:focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 1px;
+    }
+    .editor-status-input:disabled {
+      opacity: 0.55;
+      background-image: var(--select-arrow-disabled);
+      cursor: not-allowed;
+    }
+    .editor-status-input option {
+      background: #ffffff;
+      color: #0f172a;
+      font-weight: 500;
+    }
     .badge {
       display: inline-flex;
       align-items: center;
@@ -1545,6 +1622,7 @@
   <script src="vendor/codejar.min.js"></script>
   <script src="vendor/js-yaml.min.js"></script>
   <script src="toast.js"></script>
+  <script src="service-routes.js"></script>
   <script src="panel.js"></script>
 </body>
 </html>

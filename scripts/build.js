@@ -45,6 +45,7 @@ const popupFiles = [
   'src/common/toast.js',
   'src/popup/ui.js',
   'src/popup/workspace-ui.js',
+  'src/popup/service-loader.js',
   'src/popup/component-installer.js',
   'src/popup/component-inspector-ui.js',
   'src/popup/user-card.js',
@@ -77,6 +78,7 @@ const backgroundFiles = [
   'src/background/quick-login.js',
   'src/background/other-login.js',
   'src/background/app-login.js',
+  'src/background/token-refresh.js',
   'src/background/mock-handler.js',
   'src/background/component-inspector.js',
   'src/background/plugin-cache.js',
@@ -109,7 +111,7 @@ function buildServices(entry) {
     entryPoints: [path.join(root, 'src/kubesphere', entry)],
     bundle: true, format: 'iife', target: 'chrome116', write: false,
     jsx: 'automatic', define: { 'process.env.NODE_ENV': '"production"' },
-    legalComments: 'inline',
+    minify: true, legalComments: 'inline',
   }).outputFiles[0].text;
 }
 
@@ -213,7 +215,10 @@ writeGenerated('ks-session.js', buildServices('session.ts'));
 writeGenerated('services.js', buildServices('panel.tsx'));
 writeGenerated('component-inspector.js', bundle(['src/common/component-settings.js', 'src/common/toast.js', 'src/inspector/content.js'], '/* Generated component inspector, isolated world. */'));
 writeGenerated('component-document-ready.js', fs.readFileSync(path.join(root, 'src/inspector/document-ready.js'), 'utf8'));
-for (const file of ['native-host/host.cjs', 'native-host/lib.cjs', 'native-host/installation.cjs', 'scripts/install-component-host.js', 'THIRD_PARTY_NOTICES.md', 'docs/component-inspector.md']) {
+for (const file of [
+  'native-host/host.cjs', 'native-host/lib.cjs', 'native-host/installation.cjs', 'scripts/install-component-host.js',
+  'THIRD_PARTY_NOTICES.md', 'docs/component-inspector.md', 'docs/kubesphere-pipeline.md', 'docs/kubesphere-repair-plan.md',
+]) {
   copyFile(path.join(root, file), path.join(dist, file));
 }
 for (const name of ['@jridgewell/trace-mapping', '@jridgewell/resolve-uri', '@jridgewell/sourcemap-codec']) {

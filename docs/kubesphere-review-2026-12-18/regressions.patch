@@ -1,0 +1,186 @@
+--- a/tests/ks-02-platform.test.js
++++ b/tests/ks-02-platform.test.js
+@@ -604,4 +604,166 @@
+   assert.equal(task.deployed, true)
+   assert.equal(task.ready, false)
+   assert.equal(f.server.posts.length, 1)
++})
++
++for (const [id, action] of [
++  ['01a', 'rollout restart deployment/other'],
++  ['01b', 'rollout status deployment/api-java'],
++]) {
++  test('KS审视 ' + id + ' 旧模板的发布阶段必须确实写入选定负载', async () => {
++    const s = new Server().legacy()
++    s.file = s.file.replace('helm upgrade app ./chart --kube-context learnking-pre',
++      'kubectl --context learnking-pre -n ai ' + action)
++    const f = await online(s)
++    const result = await f.ok('preview', deploy)
++    assert.equal(!!result.token, false, '目标不符或只有查询时应停止签发确认单')
++    assert.equal(s.posts.length, 0)
++  })
++}
++
++test('KS审视 02 同一批中两条流水线指向同一个预生产部署时应阻断', async () => {
++  const s = new Server()
++  s.namespace = () => 'ai'
++  const define = s.definition.bind(s)
++  s.definition = id => ({
++    ...define(project),
++    metadata: { name: 'api-java', namespace: id, uid: 'pipeline-' + id },
++  })
++  const f = await online(s)
++  const result = await f.ok('preview', { ...deploy, ids: [serviceId, otherId] })
++  assert.equal(!!result.token, false, '应按实际目标检查冲突')
++  assert.equal(s.posts.length, 0)
++})
++
++for (const request of [deploy, pack]) {
++  test('KS审视 04 ' + request.target + ' 两处构建编号冲突时应暂停核验', async () => {
++    const s = new Server()
++    const makeRun = s.run.bind(s)
++    s.run = (...args) => {
++      const run = makeRun(...args)
++      run.metadata.annotations['devops.kubesphere.io/jenkins-pipelinerun-status'] =
++        JSON.stringify({ id: '999', state: 'FINISHED', result: 'SUCCESS' })
++      return run
++    }
++    const f = await online(s)
++    await ordinary(f, request)
++    await eventually(() => f.first().phase === 'success' || f.first().phase === 'unverified')
++    const observed = { phase: f.first().phase }
++    if (request === pack) {
++      const history = await f.send('packageHistory', { id: serviceId, runName: s.runs[0].metadata.name })
++      observed.reusable = history.value?.run?.verification?.status === 'complete'
++    }
++    assert.deepEqual(observed, { phase: 'unverified', ...(request === pack && { reusable: false }) })
++  })
++}
++
++test('KS审视 05 已知运行 UID 改变时保留原对象并停止判成功', async () => {
++  const s = Object.assign(new Server(), { phase: 'Running' })
++  const makeRun = s.run.bind(s)
++  s.run = (...args) => {
++    const run = makeRun(...args)
++    run.metadata.uid = 'first-uid'
++    return run
++  }
++  const f = await online(s)
++  await ordinary(f)
++  await eventually(() => f.first().phase === 'running' && f.first().run?.uid === 'first-uid')
++  s.runs[0].metadata.uid = 'replacement-uid'
++  s.runs[0].status.phase = 'Succeeded'
++  await f.ok('poll')
++  assert.notEqual(f.first().phase, 'success')
++  assert.equal(f.first().run?.uid, 'first-uid')
++})
++
++test('KS审视 06 主容器就绪但辅助容器异常、缺少 Pod Ready 时不能判成功', async () => {
++  const s = new Server()
++  const resources = s.resources.bind(s)
++  s.resources = (ns, kind) => {
++    const rows = resources(ns, kind)
++    if (kind === 'pods') for (const pod of rows) {
++      delete pod.status.conditions
++      pod.status.containerStatuses.push({
++        name: 'sidecar', ready: false, state: { waiting: { reason: 'CrashLoopBackOff' } },
++      })
++    }
++    return rows
++  }
++  const f = await online(s)
++  await ordinary(f)
++  await eventually(() => f.first().lastCheckedAt || f.first().finished)
++  assert.notEqual(f.first().phase, 'success')
+ })
++
++test('KS审视 07 发布后其他阶段失败时不把更早记录当最近部署', async () => {
++  const f = await online()
++  const s = f.server
++  await ordinary(f)
++  await f.done()
++  const older = s.runs[0]
++  older.metadata.creationTimestamp = new Date(Date.now() - 30000).toISOString()
++  const latest = s.run(project, structuredClone(older.spec.parameters))
++  latest.status.phase = 'Failed'
++  latest.spec.parameters.find(p => p.name === 'BRANCH').value = 'feature/one'
++  latest.spec.parameters.find(p => p.name === 'IDT_REQUEST_ID').value = require('node:crypto').randomUUID()
++  const stages = s.stages.bind(s)
++  s.stages = run => run === latest ? [...stages(run),
++    { displayName: '发布后验证', state: 'FINISHED', result: 'FAILURE' }] : stages(run)
++  const card = await f.ok('latest', { id: serviceId, cluster })
++  assert.equal(card.runName, latest.metadata.name)
++  assert.notEqual(card.deployment?.runName, older.metadata.name)
++})
++
++test('KS审视 08 切到另一个有相同项目权限的账号后暂停原任务回查和详情通知', async () => {
++  const s = Object.assign(new Server(), { phase: 'Running' })
++  const fetch = s.fetch.bind(s)
++  let sub = 'first'
++  s.fetch = (url, ...args) => url.endsWith('/oauth/userinfo') ? Response.json({ sub }) : fetch(url, ...args)
++  const f = await online(s)
++  await ordinary(f)
++  await eventually(() => f.first().phase === 'running' && f.first().lastCheckedAt)
++  sub = 'second'
++  await f.ok('observe', { request: { action: 'identity' } })
++  const before = s.requests.length
++  s.runs[0].status.phase = 'Succeeded'
++  const next = await f.ok('sync')
++  assert.equal(next.batches.length, 0)
++  const old = s.requests.slice(before).filter(r => r.path.includes('/pipelineruns/') || r.path.includes('/log/'))
++  assert.deepEqual({ reads: old.length, notices: f.notices.size }, { reads: 0, notices: 0 })
++})
++
++test('KS审视 09 目录属于原账号且直连身份已变时重新同步后才可预览', async () => {
++  const s = new Server()
++  const fetch = s.fetch.bind(s)
++  let sub = 'first'
++  s.fetch = (url, ...args) => url.endsWith('/oauth/userinfo') ? Response.json({ sub }) : fetch(url, ...args)
++  const f = await online(s)
++  sub = 'second'
++  const result = await f.send('preview', deploy)
++  assert.equal(!!result.value?.token, false)
++  assert.equal(s.posts.length, 0)
++})
++
++test('KS审视 10 单项无运行权应保留当前账号可读目录', async () => {
++  const f = await online()
++  f.server.allowed = false
++  const result = await f.ok('preview', deploy)
++  assert.equal(!!result.token, false)
++  assert.equal((await f.ok('read')).services.length, 2)
++})
++
++test('KS审视 11 同路径更换仓库主机后普通预览应阻断并要求重新核对', async () => {
++  const f = await online()
++  f.server.params.find(p => p.name === 'GITURL').default_value = 'https://mirror.invalid/ai/api.git'
++  const result = await f.send('preview', deploy)
++  assert.equal(!!result.value?.token, false)
++})
++
++test('KS审视 12 旧模板仅有同名占位步骤时不能认定强制扫描已落实', async () => {
++  const s = new Server().legacy()
++  assert.match(s.file, /echo 'check'/)
++  s.annotations = { 'idt.kubesphere.io/required-checks': 'check-code' }
++  const f = await online(s)
++  const result = await f.ok('preview', deploy)
++  assert.equal(!!result.token, false)
++  assert.equal(s.posts.length, 0)
++})
+--- a/tests/ks-05-handoff.test.js
++++ b/tests/ks-05-handoff.test.js
+@@ -562,4 +562,14 @@
+     await assert.rejects(send('release.retry', { jobId }), /明确失败/)
+     assert.equal(server.posts.length, 1)
+   }
++})
++
++test('KS审视 03 原运行仍失败但部署阶段更正为成功时停止仅重试', async () => {
++  const { server, original, retry } = await failedRelease()
++  const stages = server.stages.bind(server)
++  server.stages = run => run !== original ? stages(run) : stages(run).map(stage =>
++    stage.displayName === '发布到预生产环境' ? { ...stage, state: 'FINISHED', result: 'SUCCESS' } : stage)
++  const before = server.posts.length
++  await retry()
++  assert.equal(server.posts.length, before, '仅重试前应重新确认原运行所有发布阶段均跳过')
+ })

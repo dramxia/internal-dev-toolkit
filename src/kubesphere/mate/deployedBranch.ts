@@ -1,6 +1,9 @@
+import type { ReadScope } from '../display/budget'
 import { history, nodes, runInfo } from './api'
+import { cardQuery, pipelineKey, type CardAccount } from './cardQuery'
 import { DEFAULT_CLUSTER, POLICY, PRODUCTION_CLUSTER, TEST_CLUSTER } from './defaults'
-import { cancelledStages, completed, skipped, summary } from './runstate'
+import { cancelledStages, completed, consistentStages, sameRun, skipped, summary } from './runstate'
+import { KsError } from './shared'
 import { branchError, disabledSwitch } from './template'
 import type { RunDetail, RunSummary, Service, Stage } from './types'
 
@@ -9,7 +12,15 @@ export interface CardRun extends RunSummary {
   branch?: string
   cancelled?: boolean
   outcome?: 'image' | 'skipped' | { published: string[] }
-  deployment?: Pick<RunSummary, 'runName' | 'number' | 'created'> & { branch: string; cluster: string }
+  deploymentUnverified?: boolean
+  deployment?: Pick<RunSummary, 'runName' | 'number' | 'created'> & {
+    branch: string
+    cluster: string
+    /** 目标阶段结束、运行结束、运行创建三种时间分开标记。 */
+    timeSource: 'stage' | 'run' | 'created'
+    at: number
+    runPhase: RunSummary['phase']
+  }
 }
 
 const releaseName = /发布|部署|上线|\b(?:deploy(?:ment)?|rollout|release)\b/i
@@ -36,10 +47,20 @@ function disabled(run: RunDetail, cluster: string) {
   return !!flag && !run.invalidParameters && disabledSwitch.test(run.values[flag] ?? '')
 }
 
-async function readLatest(service: Service, first: RunDetail, deadline: number) {
+// 阶段权限可能独立受限，仍可显示运行链接。认证失败则整次作废。
+function optional(error: unknown) {
+  if (error instanceof KsError && error.code === 401) throw error
+  return undefined
+}
+
+async function readLatest(service: Service, first: RunDetail, deadline: number, scope: ReadScope) {
   if (first.values.BRANCH || first.invalidParameters) return first
-  const detail = await runInfo(service, first.runName, deadline).catch(() => undefined)
+  const detail = await runInfo(service, first.runName, deadline, false, scope).catch(optional)
   if (!detail) return first
+  if (first.invalidEvidence || !sameRun(first, detail) ||
+      (first.values.IDT_REQUEST_ID && first.values.IDT_REQUEST_ID !== detail.values.IDT_REQUEST_ID) ||
+      Object.entries(first.values).some(([key, value]) => value && key in detail.values && detail.values[key] !== value))
+    return { ...first, invalidEvidence: true, phase: 'unverified' as const }
   // 详情可能只补充部分参数，保留列表里的编号、时间与已知环境开关。
   return {
     ...detail,
@@ -52,12 +73,13 @@ async function readLatest(service: Service, first: RunDetail, deadline: number) 
 function outcome(run: RunDetail, stages: Stage[]): CardRun['outcome'] {
   const releases = stages.filter((stage) => releaseName.test(stage.name))
   const allSkipped = releases.length > 0 && releases.every(skipped)
-  if (run.phase === 'success' && !run.invalidParameters) {
+  if (!run.invalidEvidence && !run.invalidParameters) {
     const published = [DEFAULT_CLUSTER, TEST_CLUSTER, PRODUCTION_CLUSTER].filter((cluster) => {
       const matches = releases.filter((stage) => stageCluster(stage.name) === cluster)
       return matches.length > 0 && matches.every(completed) && !disabled(run, cluster)
     })
     if (published.length) return { published }
+    if (run.phase !== 'success') return
     // 仅当发布均跳过或不存在，且可识别已执行的构建步骤时，才标注仅构建镜像。
     const executed = stages.filter((stage) => !skipped(stage))
     if (
@@ -79,58 +101,89 @@ async function findDeployment(
   cluster: string,
   latest: CardRun,
   deadline: number,
+  scope: ReadScope,
 ) {
   let checked = 0
+  const candidates: NonNullable<CardRun['deployment']>[] = []
+  let unknownUntil = 0
+  // 未读到阶段的运行只能用可信结束时间排除，早创建不代表早发布。
+  function uncertain(run: RunDetail) {
+    unknownUntil = Math.max(unknownUntil, !run.invalidEvidence && run.completedAt || Infinity)
+  }
   for (const run of rows) {
     const current = run.runName === latest.runName
-    // 关闭的开关只用于排除候选。最新运行还需核实是否实际发布到其他环境、仅构建或取消。
-    const candidate = run.phase === 'success' && !disabled(run, cluster)
-    if (!candidate && !(current && (run.phase === 'success' || run.phase === 'failed'))) continue
-    if (++checked > POLICY.branchStageLimit || Date.now() >= deadline) return
-    const stages = await nodes(service, run.runName, deadline).catch(() => [])
+    if (run.invalidEvidence || run.invalidParameters) {
+      uncertain(run)
+      continue
+    }
+    if (!current && disabled(run, cluster)) continue
+    if (++checked > POLICY.branchStageLimit || Date.now() >= deadline) {
+      uncertain(run)
+      continue
+    }
+    const stages = await nodes(service, run.runName, deadline, false, scope).catch(optional)
+    if (!stages?.length || !consistentStages(run, stages)) {
+      if (!disabled(run, cluster)) uncertain(run)
+      continue
+    }
     if (current) {
       if (run.phase === 'failed' && cancelledStages(stages)) latest.cancelled = true
       latest.outcome = outcome(run, stages)
     }
-    const matches = stages.filter((stage) => stageCluster(stage.name) === cluster)
-    if (!candidate) {
-      // 关闭的开关与已执行的发布阶段相互矛盾时，也不能把更旧的部署标为最近一次。
-      if (run.phase === 'success' && matches.some((stage) => !skipped(stage))) return
+    const matches = stages.filter(stage => stageCluster(stage.name) === cluster)
+    if (!matches.length || matches.every(skipped)) continue
+    if (!matches.every(completed) || disabled(run, cluster)) {
+      uncertain(run)
       continue
     }
-    if (!stages.length) return
-    if (!matches.length || matches.every(skipped)) continue
-    // 已发布但缺少分支时，不能用更旧的分支冒充本次部署。
-    if (!matches.every(completed) || run.invalidParameters) return
-    const detail = current || run.values.BRANCH ? run : await runInfo(service, run.runName, deadline)
-    if (detail.phase !== 'success' || disabled(detail, cluster)) return
+    const detail = current || run.values.BRANCH ? run : await readLatest(service, run, deadline, scope)
     const branch = branchOf(detail)
-    if (!branch) return
-    return {
-      branch,
-      cluster,
-      runName: run.runName,
-      number: run.number || detail.number,
-      created: run.created || detail.created,
+    if (!branch || detail.invalidEvidence || disabled(detail, cluster) || !consistentStages(detail, stages)) {
+      uncertain(detail)
+      continue
     }
+    const ended = matches.every(s => s.completedAt) ? Math.max(...matches.map(s => s.completedAt!)) : undefined
+    const at = ended ?? detail.completedAt ?? detail.created
+    if (!at) {
+      uncertain(detail)
+      continue
+    }
+    candidates.push({
+      branch, cluster, runName: detail.runName, number: detail.number, created: detail.created,
+      at, timeSource: ended ? 'stage' : detail.completedAt ? 'run' : 'created', runPhase: detail.phase,
+    })
   }
+  candidates.sort((a, b) => b.at - a.at)
+  const best = candidates[0]
+  if ((unknownUntil && (!best || unknownUntil >= best.at)) || (best && best.at === candidates[1]?.at)) {
+    latest.deploymentUnverified = true
+    return
+  }
+  return best
 }
 
-/** 最新运行只读本次 BRANCH。按需核对当前环境最近成功的发布，生产打包入口不推断生产部署。 */
-export async function latestForCard(service: Service, cluster?: string): Promise<CardRun | null> {
-  const rows = [...(await history(service, cluster ? POLICY.branchHistoryLimit : 1))]
-  rows.sort((a, b) => b.created - a.created)
-  const first = rows[0]
-  if (!first) return null
-  const deadline = Date.now() + POLICY.branchLookupTimeout
+async function describeLatest(service: Service, rows: RunDetail[], scope: ReadScope, cluster?: string) {
+  const first = rows[0]!
+  const deadline = Math.min(scope.deadline, Date.now() + POLICY.branchLookupTimeout)
   // 最新运行和部署信息共用一次详情回读，分支缺失时不猜测默认值。
-  const current = await readLatest(service, first, deadline)
+  const current = await readLatest(service, first, deadline, scope)
   const latest: CardRun = { ...summary(current), branch: branchOf(current) }
   if (current.cancelled) latest.cancelled = true
   if (cluster) {
-    // 阶段权限和运行记录权限可能不同，不能因分支不可核实而丢失可访问的运行链接。
     rows[0] = current
-    latest.deployment = await findDeployment(service, rows, cluster, latest, deadline).catch(() => undefined)
+    latest.deployment = await findDeployment(service, rows, cluster, latest, deadline, scope).catch(optional)
   }
   return latest
+}
+
+/** 最新运行只读本次 BRANCH。按需核对当前环境最近成功的发布，生产打包入口不推断生产部署。 */
+export function latestForCard(service: Service, cluster?: string, state?: CardAccount, signal?: AbortSignal): Promise<CardRun | null> {
+  const limit = cluster ? POLICY.branchHistoryLimit : 1
+  return cardQuery(['latest', ...pipelineKey(service, cluster ?? ''), limit], async ({ account, scope }) => {
+    // 排序和详情补全只修改卡片副本，不能改动同时打开的历史列表。
+    const rows = [...await history(service, limit, cluster, account, scope.signal, scope.deadline)]
+    if (!rows.length) return null
+    rows.sort((a, b) => b.created - a.created)
+    return describeLatest(service, rows, scope, cluster)
+  }, state, signal)
 }

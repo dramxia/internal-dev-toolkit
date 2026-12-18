@@ -1,7 +1,9 @@
-import type { Service } from '../mate/types'
+import { serviceMapping } from '../mate/mateRequests'
+import type { ReleasePlan } from '../mate/types'
 
 export interface Binding {
   id: string
+  revision?: number
   name: string
   repoId: string
   path: string
@@ -19,6 +21,10 @@ export interface Repo extends Pick<Binding, 'repoId' | 'path' | 'host' | 'reposi
   branch: string
   head: string
   staged: number
+  stagedTotal?: number
+  stagedFiles?: string[]
+  stagedHooks?: boolean
+  hookKey?: string
   unstaged: number
   untracked: number
   ahead: number
@@ -26,6 +32,7 @@ export interface Repo extends Pick<Binding, 'repoId' | 'path' | 'host' | 'reposi
   target?: string
   targetHead?: string
   targetContainsSource?: boolean
+  sourceHead?: string
 }
 
 type Status = 'running' | 'success' | 'failed' | 'unverified'
@@ -36,7 +43,7 @@ interface Step {
   note?: string
 }
 
-export interface ReleaseJob {
+export interface ReleaseJob extends ReleasePlan {
   id: string
   bindingId: string
   name: string
@@ -45,6 +52,7 @@ export interface ReleaseJob {
   target: string
   sourceCommit?: string
   commit?: string
+  skipped?: boolean
   batchId?: string
   started: number
   finished?: number
@@ -52,12 +60,26 @@ export interface ReleaseJob {
   steps: Step[]
   error?: string
   canRetry: boolean
+  proof?: ReleaseProof
 }
 
-export interface Evidence {
+// 批次淘汰后仍可核实成功。只保留一次已核验的运行，不保存参数和构建日志。
+export interface ReleaseProof {
+  serviceId: string
+  target: string
+  commit: string
+  runName: string
+  number: string
+  image: { ref: string; digest: string }
+  deployed: true
+  ready: true
+}
+
+export interface Evidence extends ReleasePlan {
   signature: string
   configuration?: string
   accountKey?: string
+  accountEpoch?: string
   serviceKey: string
 }
 
@@ -66,11 +88,13 @@ export interface Job extends ReleaseJob, Evidence {
   binding: Binding
   retryOf?: string
   noticePending?: boolean
+  checkedFinished?: number
   phase: 'check' | 'source' | 'merge' | 'verify' | 'submit' | 'track' | 'done'
 }
 
 export interface State {
   confirm: boolean
+  settingsRevision?: number
   bindings: Binding[]
   jobs: Job[]
 }
@@ -110,6 +134,10 @@ export const reason = (error: unknown) => safeText(error instanceof Error ? erro
 export const sameRepository = (a: Binding, b: Binding) =>
   a.repoId === b.repoId || a.path === b.path || (a.host === b.host && a.repository === b.repository)
 
+export const bindingKey = (b: Binding) => JSON.stringify([
+  b.id, b.revision ?? 0, b.name, b.repoId, b.path, b.remote, b.host, b.repository, b.target, b.serviceId, b.confirm,
+])
+
 export function checkIdentity(binding: Binding, info: Repo) {
   requireValue(info?.target === binding.target, '目标分支与关联不一致，请重新确认')
   requireValue(
@@ -119,11 +147,5 @@ export function checkIdentity(binding: Binding, info: Repo) {
   )
 }
 
-// 收藏和最近使用时间的变化不影响发布。工作负载、服务或项目变化要重新确认。
-export function serviceKey(service: Service) {
-  const w = service.workload
-  return JSON.stringify([
-    service.id, service.cluster, service.workspace, service.projectId, service.pipeline, service.repository,
-    service.alias, w?.cluster, w?.namespace, w?.kind, w?.name,
-  ])
-}
+// 与普通发布共用仓库主机、端口、流水线和负载身份。
+export const serviceKey = serviceMapping

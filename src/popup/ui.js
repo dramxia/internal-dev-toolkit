@@ -632,7 +632,7 @@
   }
 
   // 同一版编辑只提交一次。离开超时只结束导航等待，原请求继续跟踪到后台确认。
-  function bindTokenEditor({ input, saved, show, apply, saveType, clearType, credentials, copyButton, clearButton, getType, storageKey }) {
+  function bindTokenEditor({ input, saved, show, apply, onRefresh, saveType, clearType, credentials, copyButton, clearButton, getType, storageKey }) {
     let revision = 0;
     let editedAt = 0;
     let dirty = false;
@@ -761,11 +761,28 @@
     }
 
     let copyRevision = 0;
-    chrome.storage.onChanged.addListener((changes, area) => {
+    chrome.storage.onChanged.addListener(async (changes, area) => {
       const change = changes[storageKey];
       if (area !== 'local' || !change) return;
-      readVersion++;
+      const read = ++readVersion;
       const state = change.newValue || {};
+      // 即使覆盖值已移除标记，仍须撤销旧收据。手动保存事件继续同步处理。
+      const verification = onRefresh && (state.refreshNonce || change.oldValue?.refreshNonce)
+        ? ns.token.verifyOtherRefresh(change).catch(() => false) : null;
+      if (verification && state.refreshNonce && !pending && credentials.matches(state)) {
+        const valid = await verification;
+        if (read !== readVersion) return;
+        if (valid && credentials.matches(state)) {
+          copyRevision++;
+          if (dirty || pending) uncertain = true;
+          else {
+            seen = state;
+            conflict = retryBase = null;
+            onRefresh(state);
+          }
+          return;
+        }
+      }
       // 回执先到时，识别已经显示过的本次保存，保留等待中的复制操作。
       if (!pending && state.updatedAt && state.updatedAt === seen.updatedAt &&
           state.token === seen.token && credentials.matches(state) && !dirty) {

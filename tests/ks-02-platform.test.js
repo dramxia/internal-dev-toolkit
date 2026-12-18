@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
+const { partKey } = require('./helpers/ks-storage')
 const {
   fixture,
   Server,
@@ -36,12 +37,26 @@ async function ordinary(f, payload = deploy) {
   assert.ok(preview.token, JSON.stringify(preview.items))
   return f.ok('submit', { token: preview.token })
 }
-async function one(f, id = 'job-1') {
+async function expand(f, item, checks) {
+  assert.equal(item.candidateStatus, 'unverified')
+  assert.ok(item.candidateRun)
+  assert.equal(item.reusable, undefined)
+  const result = await f.ok('packageHistory', {
+    id: item.id, runName: item.candidateRun.runName, expectedRun: item.candidateRun,
+    expectedSignature: item.signature, expectedCommit: item.expectedCommit, checks,
+  })
+  return result.run.verification
+}
+const pinned = { ...deploy, expectedCommits: { [serviceId]: expected } }
+async function pinnedDeployment(f) {
   const preview = await f.ks.preparePre(target)
   safe(preview)
   assert.equal(options(preview.params).INSTALLPRE, 'true')
   assert.equal(options(preview.params).INSTALLTEST, false)
-  return f.ks.submitPre(preview, id)
+  const item = await f.ok('preview', pinned)
+  assert.equal(item.items[0].signature, preview.signature)
+  assert.ok(item.token)
+  return (await f.ok('submit', { token: item.token })).batchId
 }
 
 test('C1 只接受 popup.html 与其 hash，区分旧协议、内容脚本和其他扩展，路由 C5', async () => {
@@ -78,7 +93,7 @@ test('C1 只接受 popup.html 与其 hash，区分旧协议、内容脚本和其
 
 test('A02 登录失效、钉钉入口只点一次、回跳同步与无权限反馈，隔离后台登录环境', async () => {
   const f = await fixture()
-  f.data.currentProject = 'old'
+  f.storage.raw.currentProject = 'old'
   f.server.login = true
   assert.equal((await f.ok('sync')).connection, 'login')
   let clicks = 0
@@ -106,7 +121,7 @@ test('A02 登录失效、钉钉入口只点一次、回跳同步与无权限反�
     { url: origin + '/', active: true, status: 'complete' },
   )
   await eventually(() => f.data.mate.connection === 'online')
-  assert.equal(f.data.currentProject, 'old')
+  assert.equal(f.storage.raw.currentProject, 'old')
   const no = await fixture()
   no.server.noProjects = true
   assert.equal((await no.ok('sync')).connection, 'denied')
@@ -167,10 +182,13 @@ test('A03/A04 批量测试部署按定义转换开关，部分失败和成功均
     assert.equal(p.INSTALLTEST, 'true')
     assert.equal(p['check-code'], post.id === project ? 'true' : 'True')
   }
-  assert.equal(f.notices.size, 2)
-  const summary = [...f.notices].find(([, item]) => /成功 1 项/.test(item.message))
-  f.chrome.notifications.onClicked.fire(summary[0])
-  assert.equal(f.tabs.at(-1).url, popup.url + '#service-runs')
+  const summary = 'ks-run-' + f.data.mate.batches[0].id
+  assert.deepEqual([...f.notices.keys()], [summary])
+  assert.match(f.notices.get(summary).message, /共 2 项，成功 1 项，需关注 1 项/)
+  f.chrome.notifications.onClicked.fire(summary)
+  const link = popup.url + '#service-runs/' + encodeURIComponent(f.data.mate.batches[0].id)
+  await eventually(() => f.tabs.at(-1)?.url === link)
+  assert.equal(f.tabs.at(-1).url, link)
   safe(f.data)
 })
 
@@ -190,13 +208,16 @@ test('A03 生产打包锁定 release、关闭环境开关，核实历史包完�
   assert.equal(result.run.verification.checkedOutCommit, expected)
   safe(result)
   const preview = await f.ok('preview', pack)
-  assert.equal(preview.items[0].reusable.commit, expected)
+  const candidate = preview.items[0]
+  assert.equal((await expand(f, candidate)).checkedOutCommit, expected)
   f.server.commit = expected.slice(0, 9)
-  assert.equal((await f.ok('preview', pack)).items[0].reusable, undefined)
+  assert.notEqual((await expand(f, candidate)).status, 'complete')
   f.server.commit = 'd'.repeat(40)
-  assert.equal((await f.ok('preview', pack)).items[0].reusable.commit, f.server.commit)
+  assert.equal((await expand(f, candidate)).checkedOutCommit, f.server.commit)
   f.server.extraPre = true
-  assert.equal((await f.ok('preview', pack)).items[0].reusable, undefined)
+  const denied = await expand(f, candidate)
+  assert.equal(denied.status, 'unavailable')
+  assert.ok(denied.missingEvidence.length)
   assert.equal(f.server.posts.length, 1)
   assert.equal(f.server.posts[0].id, project)
   assert.equal((await f.send('packageHistory', { id: serviceId, runName: '../x' })).ok, false)
@@ -244,6 +265,7 @@ test('A06/C4 预检拒绝错误主机、路径、参数、集群、权限及过�
   f.server.login = true
   await assert.rejects(f.ks.preparePre(target), /登录/)
   f.server.login = false
+  assert.equal((await f.ok('sync')).connection, 'online')
   f.server.params = f.server.params.filter((p) => p.name !== 'INSTALLPRE')
   await assert.rejects(f.ks.preparePre(target), /预生产/)
   assert.equal(f.server.posts.length, 0)
@@ -256,7 +278,7 @@ test('A03 请求授权只能使用一次，绑定项目和流水线，禁止生�
     '/kapis/clusters/learnking-pre/devops.kubesphere.io/v1alpha3/namespaces/' +
     project +
     '/pipelines/api-java/pipelineruns'
-  const body = { parameters: [] }
+  const body = { parameters: [{ name: 'GITURL', value: 'https://git.invalid/ai/api.git' }] }
   await f.ks.permission(
     service,
     async (channel) => {
@@ -277,7 +299,7 @@ test('A03 请求授权只能使用一次，绑定项目和流水线，禁止生�
   assert.equal(f.server.posts.length, 1)
 })
 
-test('A03 旧版权限接口缺失时以控制台原生运行按钮核权，独立端口仅转发一次', async () => {
+test('A03 权限接口缺失时原生页面只能只读，运行按钮与独立端口都无法写入', async () => {
   const f = await online()
   f.server.allowed = undefined
   f.server.roleStatus = 404
@@ -287,35 +309,44 @@ test('A03 旧版权限接口缺失时以控制台原生运行按钮核权，独�
   const document = { body: { innerText: '流水线配置' }, querySelectorAll: () => [button] }
   f.page(url, document)
   document.body.innerText = '无权访问'
-  await assert.rejects(f.ks.preparePre(target), /拒绝/)
+  await assert.rejects(f.ks.preparePre(target), /权限/)
   document.body.innerText = '流水线配置'
-  await one(f)
-  const task = await f.done()
-  assert.equal(task.phase, 'success', task.note)
-  assert.equal(f.server.posts.length, 1)
-  assert.equal(f.server.posts[0].fromPage, true)
+  await assert.rejects(f.ks.preparePre(target), /权限/)
+  assert.equal((await f.ok('preview', deploy)).token, '')
+  assert.equal(f.server.posts.length, 0)
   const duplicate = await new Promise((resolve) => {
     const port = f.chrome.tabs.connect(0, { name: 'kubesphere:session' })
     port.onMessage.addListener(resolve)
     port.postMessage({
       action: 'ks-request',
-      spec: { path: f.server.posts[0].path, body: { parameters: [] } },
+      spec: {
+        path:
+          '/kapis/clusters/learnking-pre/devops.kubesphere.io/v1alpha3/namespaces/' +
+          project +
+          '/pipelines/api-java/pipelineruns',
+        body: { parameters: [] },
+      },
     })
   })
   assert.equal(duplicate.status, 403)
-  assert.equal(f.server.posts.length, 1)
+  assert.equal(f.server.posts.length, 0)
 })
 
-test('A09/C4 V1.1 一键预生产先落盘再发请求，完整提交、阶段、实例摘要就绪后成功', async () => {
+test('A09/C4 V1.1 指定提交预生产先落盘再发请求，完整提交、阶段、实例摘要就绪后成功', async () => {
   const f = await online()
   let evidence
   f.server.beforePost = async () => {
     evidence = structuredClone(f.data.mate.batches[0])
   }
-  const id = await one(f)
+  const id = await pinnedDeployment(f)
   const task = await f.done()
+  const submitted = options(f.server.posts[0].parameters)
+  assert.equal(submitted.EXPECTED_COMMIT, expected)
+  assert.equal(submitted.IDT_REQUEST_ID, evidence.tasks[0].requestId)
+  assert.match(submitted.IDT_REQUEST_ID, /^[0-9a-f-]{36}$/)
+  assert.equal(submitted['check-code'], 'true')
   assert.equal(evidence.id, id)
-  assert.equal(evidence.releaseJobId, 'job-1')
+  assert.equal(evidence.releaseJobId, undefined)
   assert.equal(evidence.tasks[0].expectedCommit, expected)
   assert.equal(evidence.tasks[0].phase, 'unknown')
   assert.equal(task.phase, 'success')
@@ -329,7 +360,9 @@ test('A09/C4 V1.1 一键预生产先落盘再发请求，完整提交、阶段�
   assert.equal(options(f.server.posts[0].parameters).INSTALLTEST, 'false')
   assert.equal(options(f.server.posts[0].parameters).BRANCH, target.branch)
   const restarted = await fixture(f.server, structuredClone(f.data))
-  await assert.rejects(one(restarted), /已有批次/)
+  assert.equal(restarted.first().expectedCommit, expected)
+  assert.equal(restarted.first().run.uid, task.run.uid)
+  await assert.rejects(restarted.ks.submitPre(await restarted.ks.preparePre(target), 'unconfirmed'), /一键|任务|交接/)
   assert.equal(f.server.posts.length, 1)
   safe(f.data)
 })
@@ -347,7 +380,13 @@ for (const [scenario, override] of Object.entries({
 })) {
   test('A09 ' + scenario + '不报成功', async () => {
     const f = await online(Object.assign(new Server(), override))
-    await one(f)
+    if (override.otherNamespace || override.missing) {
+      await assert.rejects(pinnedDeployment(f), /目标|负载/)
+      assert.equal((await f.ok('preview', deploy)).token, '')
+      assert.equal(f.server.posts.length, 0)
+      return
+    }
+    await pinnedDeployment(f)
     const task = await f.done()
     assert.equal(task.phase, override.skipPre ? 'skipped' : 'unverified', task.note)
     assert.notEqual(task.ready, true)
@@ -363,7 +402,7 @@ for (const [scenario, override] of Object.entries({
 test('A09 控制器代次落后、实例仍未就绪时继续跟踪，重启并等待新副本后再成功', async () => {
   const f = await online()
   f.server.rolling = true
-  await one(f)
+  await pinnedDeployment(f)
   await eventually(() => f.first().readinessUntil)
   assert.equal(f.first().phase, 'running')
   assert.equal(f.notices.size, 0)
@@ -384,19 +423,24 @@ test('A06/C4 V1.1 同一服务普通与一键竞争，同令牌重放、不同�
   const b = await f.ok('preview', deploy)
   const release = f.ks.withServiceGate(async () => {
     await tick()
-    f.release.busy = true
+    const { raw } = f.storage
+    raw[partKey(raw, 'jobs.active')].push({ id: 'busy-job', phase: 'source', serviceId })
+    raw[partKey(raw, 'jobs.order')].push(['busy-job', 'another-owner'])
   })
   const blocked = f.send('submit', { token: a.token })
   await release
-  assert.match((await blocked).error, /一键/)
-  f.release.busy = false
+  const conflict = await blocked
+  assert.match(conflict.error, /目标有其他任务/)
+  assert.doesNotMatch(conflict.error, /busy-job|another-owner/)
+  const { raw } = f.storage
+  raw[partKey(raw, 'jobs.active')].pop()
+  raw[partKey(raw, 'jobs.order')].pop()
   assert.equal((await f.send('submit', { token: a.token })).ok, false)
   const c = await f.ok('preview', deploy)
   f.release.holdSave = async () => tick()
   const requests = [b.token, c.token, b.token].map((token) => f.send('submit', { token }))
-  const claimed = f.ks.withServiceGate(async () => (await f.ks.read()).batches.length)
-  assert.equal(await claimed, 1)
   assert.equal((await Promise.all(requests)).filter((reply) => reply.ok).length, 1)
+  assert.equal(await f.ks.withServiceGate(async () => (await f.ks.read()).batches.length), 1)
   await f.done()
   assert.equal(f.server.posts.length, 1)
 })
@@ -415,12 +459,15 @@ test('A03/A06 参数、权限或在途任务于确认后变化，提交复核停
     },
   ]) {
     const f = await online()
-    const p = await f.ks.preparePre(target)
+    const { token } = await f.ok('preview', pinned)
+    assert.ok(token)
     update(f.server)
-    await f.ks.submitPre(p, 'changed')
-    assert.equal((await f.done()).phase, 'failed')
+    await f.ok('submit', { token })
+    const stopped = await f.done()
+    assert.equal(stopped.phase, 'failed')
+    assert.match(stopped.note, /权限|定义|参数|在途/)
     assert.equal(f.server.posts.length, 0)
-    await assert.rejects(f.ks.submitPre(p, 'changed-again'))
+    assert.equal((await f.send('submit', { token })).ok, false)
   }
 })
 
@@ -451,13 +498,13 @@ test('A10 回包丢失，只认领同时满足时间、参数和定义的唯一�
   f.server.beforePost = async () => {
     checkpoint = structuredClone(f.data)
   }
-  await one(f)
+  await pinnedDeployment(f)
   await f.done()
   const restored = await fixture(f.server, checkpoint)
   await restored.ks.recover()
   assert.equal(restored.first().run.runName, 'run-1')
   assert.equal(restored.first().phase, 'success')
-  assert.equal(restored.data.mate.batches[0].releaseJobId, 'job-1')
+  assert.equal(restored.first().expectedCommit, expected)
   assert.equal(f.server.posts.length, 1)
 })
 
@@ -468,18 +515,21 @@ test('A04/A10 零条与多条均保持受理未知，手动关联仍逐项复核
     f.release.holdSave = async (state) => {
       if (state.batches[0]?.tasks[0].phase === 'submitting') before = { mate: structuredClone(state) }
     }
-    const batchId = await one(f)
+    const batchId = await pinnedDeployment(f)
     await eventually(() => f.first().note?.includes('唯一匹配'))
     const restored = await fixture(f.server, structuredClone(f.data))
     await restored.ks.recover()
     assert.equal(restored.first().phase, 'unknown')
     assert.equal(f.server.posts.length, 1)
-    await assert.rejects(restored.ks.preparePre(target), /跟踪/)
+    await assert.rejects(restored.ks.preparePre(target), /目标有其他任务/)
     const prior = await fixture(f.server, before)
     assert.equal(prior.first().phase, 'skipped')
     assert.ok(prior.data.mate.batches[0].finished)
     const args = { id: serviceId, batchId }
     if (flags.ambiguous) {
+      // 模拟第二条运行确实发布了不同内容。单纯补录运行记录不会改动模拟集群。
+      f.server.digest = 'sha256:' + 'd'.repeat(64)
+      f.server.current('ai', cluster).ref = f.server.image(project) + '@' + f.server.digest
       f.server.runs[0].spec.parameters = []
       await restored.ks.recover()
       assert.equal(restored.first().phase, 'unknown')
@@ -490,7 +540,11 @@ test('A04/A10 零条与多条均保持受理未知，手动关联仍逐项复核
       // 手动选择 run-1 不能覆盖实例已经运行 run-2 的镜像这一事实。
       assert.equal(restored.first().phase, 'unverified')
     } else {
-      await restored.ok('resolve', args)
+      await restored.ok('resolve', {
+        ...args,
+        expectedStarted: restored.first().started,
+        expectedRunName: '',
+      })
       assert.equal(restored.first().phase, 'unverified')
     }
     assert.equal(f.server.posts.length, 1)
@@ -500,7 +554,7 @@ test('A04/A10 零条与多条均保持受理未知，手动关联仍逐项复核
 test('A04 通知失败后保留待通知状态，后台唤醒补通知，不重发构建', async () => {
   const f = await online()
   f.release.mute = true
-  await one(f)
+  await pinnedDeployment(f)
   await eventually(() => f.data.mate.batches[0]?.noticePending)
   await f.ks.badge()
   assert.ok(f.alarms.has('ks-follow'))
@@ -547,10 +601,13 @@ test('A03 打包开关、脚本与历史包复用同时核实扫描结果，禁�
   const checked = { ...pack, checks: { sonar: true } }
   await ordinary(f, checked)
   await f.done()
-  assert.equal((await f.ok('preview', pack)).items[0].reusable, undefined)
-  assert.equal((await f.ok('preview', checked)).items[0].reusable.commit, expected)
+  const candidate = async payload => (await f.ok('preview', payload)).items[0]
+  assert.equal((await expand(f, await candidate(pack))).checkedOutCommit, expected)
+  assert.equal((await candidate({ ...pack, checks: { sonar: false } })).candidateRun, undefined)
+  const scanned = await candidate(checked)
+  assert.equal((await expand(f, scanned, checked.checks)).checkedOutCommit, expected)
   f.server.missingScan = true
-  assert.equal((await f.ok('preview', checked)).items[0].reusable, undefined)
+  assert.equal((await expand(f, scanned, checked.checks)).status, 'unavailable')
   const verified = await f.ok('packageHistory', { id: serviceId, runName: 'run-1', checks: checked.checks })
   assert.equal(verified.run.verification.status, 'unavailable')
   assert.equal(f.server.posts.length, 1)
@@ -579,7 +636,7 @@ test('A06 仓库或分支被脚本覆盖、未知权限格式、篡改预览和�
 test('A09 构建阶段与实例独立核验，十分钟仍未就绪保持待核实，不补发', async () => {
   const f = await online()
   f.server.unready = true
-  await one(f)
+  await pinnedDeployment(f)
   await eventually(() => f.first().readinessUntil)
   f.release.offset = 601_000
   await f.ks.recover()

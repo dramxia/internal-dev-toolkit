@@ -1264,13 +1264,82 @@ if (typeof module !== 'undefined' && module.exports) {
     return project?.adminEnvironments?.[scope.environment] || project?.baseUrl || '';
   }
 
-  function environmentFor(baseUrl, projectId) {
-    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
-    const origin = new URL(baseUrl).origin;
-    return environments.find((name) => addresses?.[name] && new URL(addresses[name]).origin === origin);
+  // URL 已消去 HTTP/HTTPS 默认端口。根点只影响写法，不改变站点归属。
+  function normalizeOrigin(value) {
+    try {
+      const url = new URL(value);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+      const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+      return host ? url.protocol + '//' + host + (url.port ? ':' + url.port : '') : '';
+    } catch (_) { return ''; }
   }
 
-  // 默认后台域名有明确归属，自定义域名可以由用户指定。
+  const productionKey = name => /^customBaseUrl:.+:production$/.test(name);
+  const customProduction = new Map();
+  function updateProduction(name, value) {
+    const origin = normalizeOrigin(value?.baseUrl ?? value);
+    if (origin) customProduction.set(name, origin);
+    else customProduction.delete(name);
+  }
+
+  // 同步表单校验使用当前快照。自动请求前重新读取，覆盖其他窗口及已移除的项目。
+  globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== 'local') return;
+    for (const [name, change] of Object.entries(changes)) {
+      if (productionKey(name)) updateProduction(name, change.newValue);
+    }
+  });
+
+  async function loadProductionOrigins() {
+    const local = chrome.storage.local;
+    const keys = local.getKeys ? (await local.getKeys()).filter(productionKey) : null;
+    const data = await local.get(keys);
+    customProduction.clear();
+    for (const [name, value] of Object.entries(data)) {
+      if (productionKey(name)) updateProduction(name, value);
+    }
+    const origins = new Set(customProduction.values());
+    for (const project of ns.projects?.PROJECTS || []) {
+      const origin = normalizeOrigin(project.adminEnvironments?.production);
+      if (origin) origins.add(origin);
+    }
+    return origins;
+  }
+
+  async function isNonProductionSiteUrl(value) {
+    const origin = normalizeOrigin(value);
+    if (!origin) return false;
+    try { return !(await loadProductionOrigins()).has(origin); }
+    catch (_) { return false; }
+  }
+
+  function environmentFor(baseUrl, projectId) {
+    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
+    const origin = normalizeOrigin(baseUrl);
+    if (!origin) return undefined;
+    if ([...customProduction.values()].includes(origin)) return 'production';
+    const owner = environments.find(name => normalizeOrigin(addresses?.[name]) === origin);
+    if (owner) return owner;
+    if (ns.projects.PROJECTS?.some(project => normalizeOrigin(project.adminEnvironments?.production) === origin)) {
+      return 'production';
+    }
+    return undefined;
+  }
+
+  function isAuthFailureResponse(status, json, text = '') {
+    if (Number(status) === 401) return true;
+    if (!json && text) {
+      try { json = JSON.parse(text); } catch (_) {}
+    }
+    const layers = [json, json?.data, json?.result];
+    if (layers.some(item => Number(item?.code) === 401 || Number(item?.status) === 401)) return true;
+    const expired = /token.*(?:过期|失效|无效)|(?:过期|失效|无效).*token|未登录|登录.*(?:过期|失效|超时)|会话.*(?:过期|失效)|unauthorized|token.*expired|invalid.*token/i;
+    const matches = msg => typeof msg === 'string' && expired.test(msg);
+    return layers.some(item => [item?.msg, item?.message, item?.error, item?.errorMessage].some(matches)) ||
+      matches(json?._raw) || matches(json) || ((!json || Number(status) >= 400) && matches(text));
+  }
+
+  // 生产自定义地址和登记的生产地址都不能再用作测试后台。
   function validateAddress(value, scope = current()) {
     const url = ns.adminLoginHistory.normalizeBaseUrl(value);
     const owner = environmentFor(url, scope.projectId);
@@ -1309,6 +1378,7 @@ if (typeof module !== 'undefined' && module.exports) {
   function load() {
     return exclusive(async () => {
       const id = ns.currentProject.getCachedProjectId();
+      await loadProductionOrigins();
       const data = await chrome.storage.local.get([selectionKey(id),
         ...environments.map((name) => key('customBaseUrl', create(id, name)))]);
       const scope = storedScope(data, id);
@@ -1320,6 +1390,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const id = ns.currentProject.getCachedProjectId();
     return exclusive(async () => {
       if (expectedScope) await assertCurrent(expectedScope);
+      await loadProductionOrigins();
       const scope = create(id, environment, crypto.randomUUID());
       const data = await chrome.storage.local.get(['currentProjectId', key('customBaseUrl', scope)]);
       if ((data.currentProjectId || ns.projects.DEFAULT_PROJECT_ID) !== id) throw new Error('项目已切换，请重试');
@@ -1375,6 +1446,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   ns.adminEnvironment = {
+    normalizeOrigin, loadProductionOrigins, isNonProductionSiteUrl, isAuthFailureResponse,
     current, create, load, switchTo, key, selectionKey, defaultBaseUrl, environmentFor,
     validateAddress, resolve, isCurrent, assertCurrent, assertMessage, capture, exclusive, resetSession,
   };
@@ -2153,15 +2225,165 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   function normalize(value = {}) {
-    return {
+    const result = {
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
       baseUrl: typeof value.baseUrl === 'string' ? value.baseUrl : '',
       origin: typeof value.origin === 'string' ? value.origin : '',
       siteToken: typeof value.siteToken === 'string' ? value.siteToken : '',
       userInfo: value.userInfo && typeof value.userInfo === 'object' && !Array.isArray(value.userInfo)
-        ? value.userInfo : null,
+        ? stripAiToken(value.userInfo) : null,
     };
+    if (typeof value.refreshedForSessionId === 'string' && value.refreshedForSessionId) {
+      result.refreshedForSessionId = value.refreshedForSessionId;
+      if (value.refreshNonce) result.refreshNonce = value.refreshNonce;
+    }
+    return result;
+  }
+
+  // 只截断当前路径上的环，兄弟节点共享的对象仍保留完整字段。
+  function stripAiToken(value, parents = new WeakSet()) {
+    if (!value || typeof value !== 'object') return value;
+    if (parents.has(value)) return null;
+    parents.add(value);
+    const clean = Array.isArray(value)
+      ? value.map(item => stripAiToken(item, parents))
+      : Object.fromEntries(Object.entries(value)
+        .filter(([key]) => key !== 'aiToken')
+        .map(([key, item]) => [key, stripAiToken(item, parents)]));
+    parents.delete(value);
+    return clean;
+  }
+
+  // 同一进程内的存储事件可能在 set 返回前到达，两处监听共用本次已算出的摘要。
+  const committing = new Map();
+  async function sha256Hex(text) {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  // 收据独立于可编辑的 Token，旧版运行环境只在当前进程中保留。
+  const receipts = new Map();
+  const adminReceiptKey = scope => namespace.adminEnvironment.key('adminTokenRefreshReceipt', scope);
+  const otherReceiptKey = 'otherLoginTokenRefreshReceipt';
+
+  async function writeReceipt(key, receipt) {
+    const store = chrome.storage.session;
+    if (store) {
+      if (!receipt && store.remove) await store.remove(key);
+      else await store.set({ [key]: receipt });
+    } else if (receipt) receipts.set(key, receipt);
+    else receipts.delete(key);
+  }
+
+  async function readReceipt(key) {
+    const store = chrome.storage.session;
+    return store ? (await store.get(key))[key] : receipts.get(key);
+  }
+
+  // 主动保存直接撤销。异步校验失败时只撤销当时读到的收据，避免迟到的监听误删后续续期。
+  function revokeReceipt(key, expected) {
+    if (!expected) return writeReceipt(key, null);
+    return namespace.adminEnvironment.exclusive(async () => {
+      const current = await readReceipt(key);
+      if (current && current.refreshNonce === expected.refreshNonce) await writeReceipt(key, null);
+    });
+  }
+
+  function clearRefreshReceipt(scope, expected) {
+    return revokeReceipt(adminReceiptKey(scope), expected);
+  }
+
+  function clearOtherReceipt(expected) {
+    return revokeReceipt(otherReceiptKey, expected);
+  }
+
+  // 按键串行处理变更，即使外部连续写入替换值和旧值，后一次也必须看到前一次的撤销。
+  // 在收到事件时就读取收据，排队期间若已签发另一张收据，旧事件不得撤销它。
+  const pendingChecks = new Map();
+  async function verifyReceipt(key, matches, clear) {
+    const previous = pendingChecks.get(key);
+    const snapshot = readReceipt(key);
+    const check = (async () => {
+      const receipt = await snapshot;
+      if (!receipt) return false;
+      if (previous) {
+        await previous.catch(() => {});
+        if ((await readReceipt(key))?.refreshNonce !== receipt.refreshNonce) return false;
+      }
+      if (await matches(receipt)) return true;
+      await clear(receipt);
+      return false;
+    })();
+    pendingChecks.set(key, check);
+    try { return await check; }
+    finally { if (pendingChecks.get(key) === check) pendingChecks.delete(key); }
+  }
+
+  function hasRefreshMarker(value, sessionId) {
+    return Boolean(sessionId && value?.token && value.refreshNonce && value.refreshedForSessionId === sessionId);
+  }
+
+  function sameRefresh(a, b) {
+    return a?.refreshNonce === b?.refreshNonce && a?.token === b?.token;
+  }
+
+  async function verifySilentRefresh(scope, sessionId, value) {
+    if (!scope?.storageId) return false;
+    const env = namespace.adminEnvironment;
+    const sessionKey = env.key('adminSession', scope);
+    const tokenKey = env.key(KEY_PREFIX, scope);
+    const marked = hasRefreshMarker(value, sessionId);
+    const cachedHash = marked && committing.get(sessionId + '\0' + value.token);
+    // 记录收到事件时的存储值。外部覆盖后立即回放旧记录，不能把中间的覆盖误认成迟到的续期。
+    const initial = marked ? chrome.storage.local.get(tokenKey).catch(() => null) : null;
+    async function matches(candidate, receipt, hash) {
+      if (!hasRefreshMarker(candidate, sessionId) || scope.environment !== 'test' ||
+          receipt.sessionId !== sessionId || receipt.refreshNonce !== candidate.refreshNonce ||
+          receipt.tokenHash !== (hash || await sha256Hex(sessionId + '\0' + candidate.token))) return false;
+      const stored = await chrome.storage.local.get([sessionKey, tokenKey]);
+      const token = stored[tokenKey];
+      return stored[sessionKey]?.id === sessionId && sameRefresh(token, candidate) &&
+        token.refreshedForSessionId === sessionId;
+    }
+    return verifyReceipt(adminReceiptKey(scope), receipt => matches(value, receipt, cachedHash), async receipt => {
+      const current = (await initial)?.[tokenKey];
+      if (current && !sameRefresh(current, value) && await matches(current, receipt)) return;
+      await clearRefreshReceipt(scope, receipt);
+    });
+  }
+
+  // 仅供处理存储通知。旧事件本身仍然无法通过严格校验。
+  async function isSilentRefreshOrSuperseded(scope, sessionId, value) {
+    if (await verifySilentRefresh(scope, sessionId, value)) return true;
+    if (!scope?.storageId || !hasRefreshMarker(value, sessionId)) return false;
+    const key = namespace.adminEnvironment.key(KEY_PREFIX, scope);
+    const current = (await chrome.storage.local.get(key))[key];
+    return Boolean(current && !sameRefresh(current, value) && await verifySilentRefresh(scope, sessionId, current));
+  }
+
+  function otherTokenHash(value) {
+    return sha256Hex([value.siteUrl, value.account, value.token].join('\0'));
+  }
+
+  async function recordOtherRefresh(value) {
+    const refreshNonce = crypto.randomUUID();
+    const tokenHash = await otherTokenHash(value);
+    await namespace.adminEnvironment.exclusive(() => writeReceipt(otherReceiptKey, { refreshNonce, tokenHash }));
+    return refreshNonce;
+  }
+
+  async function verifyOtherRefresh({ oldValue, newValue }) {
+    return verifyReceipt(otherReceiptKey, async receipt => {
+      if (!newValue?.refreshNonce || !newValue.token || !newValue.siteUrl || !newValue.account ||
+          newValue.siteUrl !== oldValue?.siteUrl || newValue.account !== oldValue.account ||
+          receipt.refreshNonce !== newValue.refreshNonce || receipt.tokenHash !== await otherTokenHash(newValue)) return false;
+      const { otherLoginToken: token, otherLoginCredentials: creds } =
+        await chrome.storage.local.get(['otherLoginToken', 'otherLoginCredentials']);
+      return creds?.siteUrl === newValue.siteUrl && creds.account === newValue.account &&
+        token?.refreshNonce === receipt.refreshNonce && token.token === newValue.token &&
+        token.siteUrl === newValue.siteUrl && token.account === newValue.account;
+    }, clearOtherReceipt);
   }
 
   function assertSource(value, baseUrl) {
@@ -2194,12 +2416,13 @@ if (typeof module !== 'undefined' && module.exports) {
     const scope = env.resolve(target);
     const baseUrl = namespace.currentProject.getBaseUrl();
     if (details.origin || details.baseUrl) assertSource({ origin: new URL(baseUrl).origin, ...details }, baseUrl);
-    const next = normalize({ ...details, baseUrl, origin: new URL(baseUrl).origin,
+    const next = normalize({ ...details, refreshedForSessionId: '', baseUrl, origin: new URL(baseUrl).origin,
       token: String(token || '').trim(), updatedAt: Date.now() });
     if (!hasChromeStorage()) return next;
     return env.exclusive(async () => {
       const context = await env.capture({ scope, baseUrl, sessionId: details.adminSessionId ?? details.sessionId });
       const account = await namespace.adminLoginHistory.sessionAccount(context);
+      await clearRefreshReceipt(scope);
       const reset = env.resetSession(scope, account, baseUrl);
       await chrome.storage.local.set({
         ...reset,
@@ -2209,11 +2432,90 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
+  async function refreshTokenInPlace(details = {}, target, expectedSessionId) {
+    const env = namespace.adminEnvironment;
+    const scope = env.resolve(target);
+    if (scope.environment !== 'test') {
+      throw new Error('生产环境禁止自动刷新 Token');
+    }
+    if (typeof expectedSessionId !== 'string' || !expectedSessionId) {
+      throw new Error('缺少有效的后台会话信息');
+    }
+    const cleanToken = String(details.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!cleanToken) {
+      throw new Error('缺少有效的刷新 Token');
+    }
+    const baseUrl = details.baseUrl
+      ? namespace.adminLoginHistory.normalizeBaseUrl(details.baseUrl)
+      : namespace.currentProject.getBaseUrl();
+    if (!await env.isNonProductionSiteUrl(baseUrl)) {
+      throw new Error('生产环境地址禁止自动刷新 Token');
+    }
+    if (details.origin || details.baseUrl) {
+      assertSource({ origin: new URL(baseUrl).origin, ...details }, baseUrl);
+    }
+    const next = normalize({
+      ...details,
+      baseUrl,
+      origin: new URL(baseUrl).origin,
+      token: cleanToken,
+      siteToken: typeof details.siteToken === 'string' && details.siteToken.trim()
+        ? details.siteToken.trim()
+        : `Bearer ${cleanToken}`,
+      updatedAt: typeof details.updatedAt === 'number' && details.updatedAt > 0 ? details.updatedAt : Date.now(),
+      refreshedForSessionId: expectedSessionId,
+    });
+    if (!hasChromeStorage()) return { ...next, adminSessionId: expectedSessionId };
+    return env.exclusive(async () => {
+      const context = await env.capture({ scope, baseUrl, sessionId: expectedSessionId });
+      if (context.scope.environment !== 'test' || !await env.isNonProductionSiteUrl(context.baseUrl)) {
+        throw new Error('生产环境禁止自动刷新 Token');
+      }
+      const tokenKey = env.key(KEY_PREFIX, context.scope);
+      const writes = { [tokenKey]: next };
+      const account = String(details.account || '').trim();
+      const history = namespace.adminLoginHistory;
+      if (account && history?.patchHistoryToken) {
+        const historyKey = env.key(history.KEY_PREFIX, context.scope);
+        const existingRecords = (await chrome.storage.local.get(historyKey))[historyKey];
+        const patched = history.patchHistoryToken(existingRecords, {
+          account,
+          baseUrl: context.baseUrl,
+          tokenState: next,
+        });
+        if (patched.updated) {
+          writes[historyKey] = patched.records;
+        }
+      }
+      next.refreshNonce = crypto.randomUUID();
+      const tokenHash = await sha256Hex(expectedSessionId + '\0' + next.token);
+      // 外部编辑可能只改 Token，不会跟着更新会话编号。
+      if (details.expectedToken !== undefined) {
+        const current = (await chrome.storage.local.get(tokenKey))[tokenKey];
+        if (current?.token !== details.expectedToken) throw new Error('后台 Token 已更改');
+      }
+      await writeReceipt(adminReceiptKey(scope), { sessionId: expectedSessionId, refreshNonce: next.refreshNonce, tokenHash });
+      const input = expectedSessionId + '\0' + next.token;
+      committing.set(input, tokenHash);
+      try { await chrome.storage.local.set(writes); }
+      catch (error) {
+        await clearRefreshReceipt(scope);
+        throw error;
+      } finally { committing.delete(input); }
+      return { ...next, adminSessionId: expectedSessionId };
+    });
+  }
+
   async function clearToken(target, sessionId) {
     return saveToken('', target, { adminSessionId: sessionId });
   }
 
-  namespace.token = { EMPTY, assertSource, getToken, hasToken, saveToken, clearToken };
+  namespace.token = {
+    EMPTY, assertSource, getToken, hasToken, saveToken, clearToken, refreshTokenInPlace,
+    sha256Hex, stripAiToken, sanitizeUserInfo: stripAiToken, clearRefreshReceipt, verifySilentRefresh,
+    isSilentRefreshOrSuperseded, recordOtherRefresh, verifyOtherRefresh, clearOtherReceipt,
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = namespace.token;
 })();
 
 
@@ -2363,6 +2665,7 @@ if (typeof module !== 'undefined' && module.exports) {
       const account = String(record.account || '').trim();
       const password = String(record.password || '');
       const token = String(record.token || '').replace(/^Bearer\s+/i, '').trim();
+      await env.loadProductionOrigins();
       const baseUrl = env.validateAddress(record.baseUrl, scope);
       if (!account || !password || !token) throw new Error('登录记录缺少账号、密码或 Token，请重新登录');
       if (record.origin && normalizeBaseUrl(record.origin) !== new URL(baseUrl).origin) {
@@ -2374,7 +2677,7 @@ if (typeof module !== 'undefined' && module.exports) {
         updatedAt: record.updatedAt || now,
         origin: new URL(baseUrl).origin,
         siteToken: record.siteToken || `Bearer ${token}`,
-        userInfo: record.userInfo || null,
+        userInfo: ns.token.stripAiToken(record.userInfo || null),
       };
       const saved = {
         ...tokenState, id: identity(account, baseUrl), account, password, baseUrl, lastUsedAt: now,
@@ -2383,9 +2686,10 @@ if (typeof module !== 'undefined' && module.exports) {
       const session = { id: crypto.randomUUID(), account, baseUrl };
       await env.assertCurrent(scope, sessionId);
       const override = env.defaultBaseUrl(scope) === baseUrl ? '' : baseUrl;
+      await ns.token.clearRefreshReceipt(scope);
       // 一次写入完整账号信息，避免新域名与旧 Token 混用。
       await chrome.storage.local.set({
-        [env.key(KEY_PREFIX, scope)]: [saved, ...records.filter((item) => item.id !== saved.id)],
+        [env.key(KEY_PREFIX, scope)]: [saved, ...ns.token.stripAiToken(records.filter(item => item.id !== saved.id))],
         [env.key(SESSION_KEY_PREFIX, scope)]: session,
         [env.key('adminCredentials', scope)]: { account, password, baseUrl },
         [env.key('adminToken', scope)]: tokenState,
@@ -2397,7 +2701,43 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate };
+  function patchHistoryToken(records, { account, baseUrl, tokenState } = {}) {
+    if (!Array.isArray(records) || !records.length) return { records: Array.isArray(records) ? records : [], updated: false };
+    const cleanAccount = String(account || '').trim();
+    const cleanToken = String(tokenState?.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!cleanAccount || !baseUrl || !cleanToken) return { records, updated: false };
+    let normalizedUrl;
+    try {
+      normalizedUrl = normalizeBaseUrl(baseUrl);
+    } catch (_) {
+      return { records, updated: false };
+    }
+    const targetId = identity(cleanAccount, normalizedUrl);
+    const index = records.findIndex((item) => item && item.id === targetId);
+    if (index < 0) return { records, updated: false };
+    const existing = records[index];
+    const nextItem = {
+      ...existing,
+      token: cleanToken,
+      baseUrl: normalizedUrl,
+      origin: new URL(normalizedUrl).origin,
+      siteToken: typeof tokenState.siteToken === 'string' && tokenState.siteToken.trim()
+        ? tokenState.siteToken.trim()
+        : `Bearer ${cleanToken}`,
+      userInfo: tokenState.userInfo ?? existing.userInfo ?? null,
+      updatedAt: typeof tokenState.updatedAt === 'number' && tokenState.updatedAt > 0
+        ? tokenState.updatedAt
+        : Date.now(),
+    };
+    const nextRecords = records.slice();
+    nextRecords[index] = nextItem;
+    return { records: ns.token.stripAiToken(nextRecords), updated: true };
+  }
+
+  ns.adminLoginHistory = {
+    KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt,
+    patchHistoryToken, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.adminLoginHistory;
 })();
 
@@ -4412,12 +4752,20 @@ if (typeof module !== 'undefined' && module.exports) {
   async function clear(scope = currentScope(), adminSessionId, tokenChange) {
     if (!hasChromeStorage()) return;
     const key = await getStorageKey(scope);
+    const tokenKey = scope && tokenChange && namespace.adminEnvironment.key('adminToken', scope);
+    const matchesChange = current => current?.token === tokenChange.newValue?.token &&
+      current?.refreshNonce === tokenChange.newValue?.refreshNonce &&
+      current?.updatedAt === tokenChange.newValue?.updatedAt;
+    // 校验失败时撤销收据也需要同一把锁，先在锁外校验，进锁后再确认仍是同一笔写入。
+    if (tokenKey) {
+      const current = await read(tokenKey);
+      if (!matchesChange(current)) return;
+      if (current?.refreshNonce && current.refreshedForSessionId === adminSessionId &&
+          await namespace.token.verifySilentRefresh(scope, adminSessionId, current)) return;
+    }
     return exclusive(async () => {
       await assertContext({ scope, adminSessionId });
-      if (scope && tokenChange) {
-        const current = await read(namespace.adminEnvironment.key('adminToken', scope));
-        if (current?.token !== tokenChange.newValue?.token) return;
-      }
+      if (tokenKey && !matchesChange(await read(tokenKey))) return;
       await storage('remove', key);
     });
   }
@@ -4746,6 +5094,9 @@ if (typeof module !== 'undefined' && module.exports) {
     if (cookieHeader) headers.Cookie = cookieHeader;
 
     await check(context);
+    if (context.silent && !await commonNs.adminEnvironment.isNonProductionSiteUrl(baseUrl)) {
+      throw new Error('生产环境禁止自动刷新');
+    }
     const res = await fetch(url, {
       method: 'POST',
       credentials: 'include', redirect: 'error',
@@ -4758,6 +5109,8 @@ if (typeof module !== 'undefined' && module.exports) {
       try {
         extra = await res.text();
       } catch (_) {}
+      const failure = context.silent && ns.tokenRefresh?.loginFailure(null, res.status, extra);
+      if (failure) throw Object.assign(new Error('登录验证失败'), failure);
       throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + extra.slice(0, 200) : ''}`);
     }
 
@@ -4865,7 +5218,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
   async function completeLogin(token, response, context) {
     const data = response.data ?? response.result ?? response;
-    const userInfo = data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+    const userInfo = data && typeof data === 'object' && !Array.isArray(data) ? commonNs.token.stripAiToken(data) : null;
     const siteToken = typeof userInfo?.accessToken === 'string'
       ? userInfo.accessToken.trim()
       : `Bearer ${token}`;
@@ -4983,7 +5336,84 @@ if (typeof module !== 'undefined' && module.exports) {
     return { token: tokenState.token, session, reused: true };
   }
 
-  ns.api = { doLogin, verifyLogin, applyHistory, isHistoryTokenValid, encryptPassword, getCaptcha, login, valid, extractToken, saveToken };
+  function isAuthFailureResponse(status, data, rawText) {
+    return commonNs.adminEnvironment.isAuthFailureResponse(status, data, rawText);
+  }
+
+  // 非生产环境静默重登：在 adminEnvironment.exclusive 锁外走 getCaptcha -> encryptPassword -> login，
+  // 绝不调 completeLogin / adminTokenInjection / resetSession。
+  async function silentRelogin({ account, password, baseUrl, scope, sessionId } = {}) {
+    const cleanAccount = String(account || '').trim();
+    const cleanPassword = String(password || '');
+    if (!cleanAccount || !cleanPassword) {
+      return { ok: false, reason: 'no-credentials', error: '缺少账号或密码' };
+    }
+    if (!scope || scope.environment !== 'test') {
+      return { ok: false, reason: 'production-blocked', error: '生产环境禁止自动刷新' };
+    }
+    try {
+      const active = await commonNs.adminEnvironment.capture({ scope, sessionId, baseUrl });
+      if (active.scope.environment !== 'test' || !await commonNs.adminEnvironment.isNonProductionSiteUrl(active.baseUrl)) {
+        return { ok: false, reason: 'production-blocked', error: '生产环境禁止自动刷新' };
+      }
+      const context = {
+        ...getLoginContext({ projectId: active.scope.projectId, baseUrl: active.baseUrl }),
+        scope: active.scope,
+        sessionId: active.sessionId,
+        activeUrl: active.baseUrl,
+        account: cleanAccount,
+        silent: true,
+      };
+      const captcha = await getCaptcha(context);
+      const captchaFailure = ns.tokenRefresh.loginFailure(captcha);
+      if (captchaFailure) return captchaFailure;
+      assertResponseSuccess(captcha, '获取验证码失败');
+      if (!extractTicket(captcha)) {
+        return { ok: false, reason: 'login-failed', error: 'getCaptcha 未返回 ticket' };
+      }
+      const passwordHash = await encryptPassword(cleanPassword);
+      const loginRes = await login(cleanAccount, passwordHash, captcha, context);
+      const failure = ns.tokenRefresh.loginFailure(loginRes);
+      if (failure) return failure;
+      try {
+        assertResponseSuccess(loginRes, '登录失败');
+      } catch (err) {
+        return { ok: false, reason: 'login-failed', authRejected: true, error: err.message };
+      }
+      const token = extractToken(loginRes);
+      if (!token && isCodeSent(loginRes)) {
+        return { ok: false, requiresVerification: true, reason: 'requires-verification' };
+      }
+      if (!token) {
+        const msg = extractErrorMessage(loginRes);
+        return { ok: false, reason: 'login-failed', error: msg ? `登录失败: ${msg}` : '登录接口未返回 token' };
+      }
+      const data = loginRes.data ?? loginRes.result ?? loginRes;
+      const userInfo = data && typeof data === 'object' && !Array.isArray(data)
+        ? commonNs.token.stripAiToken(data) : null;
+      const siteToken = typeof userInfo?.accessToken === 'string' && userInfo.accessToken.trim()
+        ? userInfo.accessToken.trim()
+        : `Bearer ${token}`;
+      return { ok: true, token, siteToken, userInfo, baseUrl: context.baseUrl };
+    } catch (err) {
+      if (err?.requiresVerification || err?.authRejected) {
+        return { ok: false, reason: err.reason, requiresVerification: !!err.requiresVerification, authRejected: !!err.authRejected };
+      }
+      const message = err?.message || String(err);
+      if (/环境已切换|账号已切换|地址已更改|项目已切换/.test(message)) {
+        return { ok: false, reason: 'context-changed', error: message };
+      }
+      if (/^HTTP (401|403)\b/.test(message) || ns.tokenRefresh.loginFailure(message)?.authRejected) {
+        return { ok: false, reason: 'login-failed', authRejected: true, error: message };
+      }
+      return { ok: false, reason: 'login-failed', error: message };
+    }
+  }
+
+  ns.api = {
+    doLogin, verifyLogin, applyHistory, isHistoryTokenValid, silentRelogin, isAuthFailureResponse,
+    encryptPassword, getCaptcha, login, valid, extractToken, saveToken,
+  };
 })();
 
 
@@ -5014,6 +5444,19 @@ if (typeof module !== 'undefined' && module.exports) {
       .replace(/((?:token|accessToken|authorization|jwt)[=:\s]+)[^\s&"']+/gi, '$1<redacted>');
   }
 
+  function parseBusinessResponse(status, text, invalidJsonMessage) {
+    let json;
+    try { json = text ? JSON.parse(text) : {}; }
+    catch (_) {
+      // 登录过期也可能只返回一行纯文本。其他非 JSON 响应保留原拦截提示。
+      if (!commonNs.adminEnvironment?.isAuthFailureResponse?.(status, null, text)) {
+        throw new Error(invalidJsonMessage);
+      }
+      return { json: null, authFailed: true };
+    }
+    return { json, authFailed: commonNs.adminEnvironment?.isAuthFailureResponse?.(status, json, text) };
+  }
+
   function isBusinessSuccess(json) {
     if (!json || typeof json !== 'object') return false;
     // 部分接口会同时返回 HTTP 200 / code=200 与 success=false；显式失败优先，
@@ -5028,62 +5471,92 @@ if (typeof module !== 'undefined' && module.exports) {
     const context = await requestContext(options);
     const baseUrl = context.baseUrl || commonNs.currentProject.getBaseUrl();
     const state = await commonNs.token.getToken(context.scope);
-    const token = (state.token || '').replace(/^Bearer\s+/i, '').trim();
+    let token = (state.token || '').replace(/^Bearer\s+/i, '').trim();
     if (!token) throw new Error('未获取后台 Token，请先登录');
     commonNs.token.assertSource(state, baseUrl);
+
+    const tokenRefresh = ns.tokenRefresh;
+    const canAutoRefresh = Boolean(await tokenRefresh?.isNonProductionAdmin?.(context.scope, baseUrl));
+    if (canAutoRefresh && tokenRefresh.isTokenExpiringSoon(token)) {
+      const pre = await tokenRefresh.ensureFreshAdminToken(context, { force: false }).catch(() => null);
+      if (pre?.refreshed && pre.token) {
+        token = String(pre.token).replace(/^Bearer\s+/i, '').trim();
+      }
+    }
+
     const finalReferer = baseUrl + referer;
-    const cookieHeader = ns.cookies.getWafCookiesForUrl
-      ? await ns.cookies.getWafCookiesForUrl(baseUrl)
-      : await ns.cookies.getWafCookies();
-    await check(context);
-    if (!cookieHeader) {
-      console.warn(`[内部开发工具箱] 未读取到 WAF Cookie，请先在浏览器中打开 ${baseUrl} 完成一次登录`);
-    }
-
-    const headers = {
-      Accept: 'application/json, text/plain, */*',
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      Origin: new URL(baseUrl).origin,
-      Referer: finalReferer,
-    };
-    if (cookieHeader) {
-      headers.Cookie = cookieHeader;
-    }
-
-    console.log('[内部开发工具箱] 后台请求:', path, 'cookie:', cookieHeader ? '有' : '无');
-
     const url = `${baseUrl}${path}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      credentials: 'include', redirect: 'error',
-      headers,
-      body: JSON.stringify(body),
-    });
 
-    if (!res.ok) {
-      let extra = '';
-      try { extra = await res.text(); } catch (_) {}
-      throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + redact(extra).slice(0, 200) : ''}`);
-    }
+    const executeOnce = async (currentToken, retried) => {
+      const cookieHeader = ns.cookies.getWafCookiesForUrl
+        ? await ns.cookies.getWafCookiesForUrl(baseUrl)
+        : await ns.cookies.getWafCookies();
+      await check(context);
+      if (retried && !await tokenRefresh.isNonProductionAdmin(context.scope, baseUrl)) {
+        throw new Error('生产环境禁止自动重试');
+      }
+      if (!cookieHeader) {
+        console.warn(`[内部开发工具箱] 未读取到 WAF Cookie，请先在浏览器中打开 ${baseUrl} 完成一次登录`);
+      }
 
-    const text = await res.text();
-    await check(context);
-    let json;
-    try { json = text ? JSON.parse(text) : {}; }
-    catch (_) {
-      // 非 JSON 响应：通常是被 WAF 拦截（挑战页 / 登录页 HTML）
-      throw new Error(`非 JSON 响应（疑似被 WAF 拦截，请先在浏览器打开 ${baseUrl} 完成登录）`);
-    }
+      const headers = {
+        Accept: 'application/json, text/plain, */*',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${currentToken}`,
+        Origin: new URL(baseUrl).origin,
+        Referer: finalReferer,
+      };
+      if (cookieHeader) {
+        headers.Cookie = cookieHeader;
+      }
 
-    // 业务层错误：HTTP 200 但 code != 200 / success === false（如 token 失效）
-    const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
-    const bizOk = isBusinessSuccess(json);
-    if (!bizOk) {
-      const msg = redact(helpers?.extractErrorMessage?.(json) || `code=${json?.code ?? '?'} success=${json?.success ?? '?'}`);
-      throw new Error(`接口返回失败: ${msg}`);
-    }
-    return json;
+      console.log('[内部开发工具箱] 后台请求:', path, 'cookie:', cookieHeader ? '有' : '无');
+
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'include', redirect: 'error',
+        headers,
+        body: JSON.stringify(body),
+      });
+
+      if (!res.ok) {
+        let extra = '';
+        try { extra = await res.text(); } catch (_) {}
+        if (!retried && canAutoRefresh && tokenRefresh.isAuthFailureResponse(res.status, null, extra)) {
+          const refreshed = await tokenRefresh
+            .ensureFreshAdminToken(context, { force: true, failedToken: currentToken })
+            .catch(() => null);
+          if (refreshed?.refreshed && refreshed.token) {
+            const nextToken = String(refreshed.token).replace(/^Bearer\s+/i, '').trim();
+            if (nextToken) return executeOnce(nextToken, true);
+          }
+        }
+        throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + redact(extra).slice(0, 200) : ''}`);
+      }
+
+      const text = await res.text();
+      await check(context);
+      const { json, authFailed } = parseBusinessResponse(res.status, text,
+        `非 JSON 响应（疑似被 WAF 拦截，请先在浏览器打开 ${baseUrl} 完成登录）`);
+      if (authFailed || !isBusinessSuccess(json)) {
+        if (!retried && canAutoRefresh && authFailed) {
+          const refreshed = await tokenRefresh
+            .ensureFreshAdminToken(context, { force: true, failedToken: currentToken })
+            .catch(() => null);
+          if (refreshed?.refreshed && refreshed.token) {
+            const nextToken = String(refreshed.token).replace(/^Bearer\s+/i, '').trim();
+            if (nextToken) return executeOnce(nextToken, true);
+          }
+        }
+        if (authFailed) throw new Error('后台登录已失效（401）');
+        const helpers = ns.tenant || commonNs.tenant;
+        const msg = redact(helpers?.extractErrorMessage?.(json) || `code=${json?.code ?? '?'} success=${json?.success ?? '?'}`);
+        throw new Error(`接口返回失败: ${msg}`);
+      }
+      return json;
+    };
+
+    return executeOnce(token, false);
   }
 
   async function fetchTenantPage(opts) {
@@ -5123,132 +5596,195 @@ if (typeof module !== 'undefined' && module.exports) {
   // 这些接口走用户态域名（如 https://uuu.huayungpt.com），而非 admin 域名。
   // Client API 只接受 virtualLogin 返回的 AI 平台 token，绝不回落后台 token。
 
-  async function fetchClientJson(origin, path, body, { referer, aiToken, contextOptions } = {}) {
+  async function fetchClientJson(origin, path, body, { referer, aiToken, contextOptions, sessionUser } = {}) {
     const context = await requestContext(contextOptions);
-    const token = aiToken ? String(aiToken).replace(/^Bearer\s+/i, '').trim() : '';
+    let token = aiToken ? String(aiToken).replace(/^Bearer\s+/i, '').trim() : '';
     if (!token) throw new Error('未获取 AI 平台 token，请先选中账号');
-    const cleanOrigin = String(origin || '').replace(/\/+$/, '');
+    const initialOrigin = String(origin || '').replace(/\/+$/, '');
+    let cleanOrigin = initialOrigin;
     if (!cleanOrigin) throw new Error('缺少目标域名');
 
-    const cookieHeader = ns.cookies.getWafCookiesForUrl
-      ? await ns.cookies.getWafCookiesForUrl(cleanOrigin)
-      : await ns.cookies.getWafCookies();
-    await check(context);
-    const finalReferer = referer || `${cleanOrigin}/`;
+    const tokenRefresh = ns.tokenRefresh;
+    const effectiveSessionUser = sessionUser || contextOptions?.sessionUser || null;
+    const canRefreshClient = Boolean(
+      await tokenRefresh?.isNonProductionAdmin?.(context.scope, context.baseUrl) &&
+      await tokenRefresh.isNonProductionSiteUrl(initialOrigin) &&
+      effectiveSessionUser?.tenantId &&
+      effectiveSessionUser?.id
+    );
+    let refreshedSession = null;
 
-    const headers = {
-      Accept: 'application/json, text/plain, */*',
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      Origin: cleanOrigin,
-      Referer: finalReferer,
+    if (canRefreshClient && tokenRefresh.isTokenExpiringSoon(token)) {
+      const nextSession = await tokenRefresh
+        .refreshClientSession(context, effectiveSessionUser, token, initialOrigin)
+        .catch(() => null);
+      if (nextSession?.aiToken && nextSession?.origin) {
+        token = String(nextSession.aiToken).replace(/^Bearer\s+/i, '').trim();
+        cleanOrigin = String(nextSession.origin).replace(/\/+$/, '');
+        refreshedSession = { origin: cleanOrigin, aiToken: token };
+      }
+    }
+
+    const resolveReferer = (currentOrigin) => {
+      if (!referer) return `${currentOrigin}/`;
+      if (currentOrigin !== initialOrigin && referer.startsWith(initialOrigin)) {
+        return `${currentOrigin}${referer.slice(initialOrigin.length)}`;
+      }
+      return referer;
     };
-    if (cookieHeader) {
-      headers.Cookie = cookieHeader;
-    }
 
-    console.log('[内部开发工具箱] Client API 请求:', `${cleanOrigin}${path}`);
+    const executeOnce = async (currentOrigin, currentToken, retried) => {
+      const cookieHeader = ns.cookies.getWafCookiesForUrl
+        ? await ns.cookies.getWafCookiesForUrl(currentOrigin)
+        : await ns.cookies.getWafCookies();
+      await check(context);
+      if ((retried || refreshedSession) && !await tokenRefresh.isNonProductionSiteUrl(currentOrigin)) {
+        throw new Error('生产环境禁止自动重签');
+      }
+      const finalReferer = resolveReferer(currentOrigin);
 
-    const url = `${cleanOrigin}${path}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      credentials: 'include', redirect: 'error',
-      headers,
-      body: JSON.stringify(body),
-    });
+      const headers = {
+        Accept: 'application/json, text/plain, */*',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${currentToken}`,
+        Origin: currentOrigin,
+        Referer: finalReferer,
+      };
+      if (cookieHeader) {
+        headers.Cookie = cookieHeader;
+      }
 
-    if (!res.ok) {
-      let extra = '';
-      try { extra = await res.text(); } catch (_) {}
-      throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + redact(extra).slice(0, 200) : ''}`);
-    }
+      console.log('[内部开发工具箱] Client API 请求:', `${currentOrigin}${path}`);
 
-    const text = await res.text();
-    await check(context);
-    let json;
-    try { json = text ? JSON.parse(text) : {}; }
-    catch (_) {
-      throw new Error('非 JSON 响应（请检查 AI 平台会话或 WAF Cookie）');
-    }
+      const url = `${currentOrigin}${path}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'include', redirect: 'error',
+        headers,
+        body: JSON.stringify(body),
+      });
 
-    const bizOk = isBusinessSuccess(json);
-    if (!bizOk) {
-      const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
-      const msg = redact(helpers?.extractErrorMessage?.(json) || `code=${json?.code ?? '?'} success=${json?.success ?? '?'}`);
-      throw new Error(`接口返回失败: ${msg}`);
-    }
-    return json;
+      if (!res.ok) {
+        let extra = '';
+        try { extra = await res.text(); } catch (_) {}
+        if (!retried && canRefreshClient && tokenRefresh.isAuthFailureResponse(res.status, null, extra)) {
+          const nextSession = await tokenRefresh
+            .refreshClientSession(context, effectiveSessionUser, currentToken, currentOrigin)
+            .catch(() => null);
+          if (nextSession?.aiToken && nextSession?.origin) {
+            const nextToken = String(nextSession.aiToken).replace(/^Bearer\s+/i, '').trim();
+            const nextOrigin = String(nextSession.origin).replace(/\/+$/, '');
+            if (nextToken && nextOrigin) {
+              refreshedSession = { origin: nextOrigin, aiToken: nextToken };
+              return executeOnce(nextOrigin, nextToken, true);
+            }
+          }
+        }
+        throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + redact(extra).slice(0, 200) : ''}`);
+      }
+
+      const text = await res.text();
+      await check(context);
+      const { json, authFailed } = parseBusinessResponse(res.status, text,
+        '非 JSON 响应（请检查 AI 平台会话或 WAF Cookie）');
+      if (authFailed || !isBusinessSuccess(json)) {
+        if (!retried && canRefreshClient && authFailed) {
+          const nextSession = await tokenRefresh
+            .refreshClientSession(context, effectiveSessionUser, currentToken, currentOrigin)
+            .catch(() => null);
+          if (nextSession?.aiToken && nextSession?.origin) {
+            const nextToken = String(nextSession.aiToken).replace(/^Bearer\s+/i, '').trim();
+            const nextOrigin = String(nextSession.origin).replace(/\/+$/, '');
+            if (nextToken && nextOrigin) {
+              refreshedSession = { origin: nextOrigin, aiToken: nextToken };
+              return executeOnce(nextOrigin, nextToken, true);
+            }
+          }
+        }
+        const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
+        if (authFailed) throw new Error('AI 平台登录已失效（401）');
+        const msg = redact(helpers?.extractErrorMessage?.(json) || `code=${json?.code ?? '?'} success=${json?.success ?? '?'}`);
+        throw new Error(`接口返回失败: ${msg}`);
+      }
+
+      // 只有后台重签能产生此字段，忽略远端响应内的同名字段。
+      delete json._refreshedSession;
+      if (refreshedSession) json._refreshedSession = refreshedSession;
+      return json;
+    };
+
+    return executeOnce(cleanOrigin, token, false);
   }
 
   // 外部应用列表：与 AI 平台侧边栏的 getOtherAppList 保持一致。
   async function fetchOtherAppList(contextOptions) {
-    const { origin, aiToken } = contextOptions;
-    return fetchClientJson(origin, '/huayun-ai/client/other/app/list', {}, { aiToken, contextOptions });
+    const { origin, aiToken, sessionUser } = contextOptions;
+    return fetchClientJson(origin, '/huayun-ai/client/other/app/list', {}, { aiToken, contextOptions, sessionUser });
   }
 
   // 教师列表：/client/teacher/page
   async function fetchTeacherPage(contextOptions) {
-    const { origin, aiToken, current = 1, size = 10, name = '', account = '', phone = '' } = contextOptions;
+    const { origin, aiToken, sessionUser, current = 1, size = 10, name = '', account = '', phone = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildTeacherPageBody({ current, size, name, account, phone }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/teacher/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken, contextOptions,
+      aiToken, contextOptions, sessionUser,
     });
   }
 
   // 学生列表：/client/student/page
   async function fetchStudentPage(contextOptions) {
-    const { origin, aiToken, current = 1, size = 10, name = '', code = '', account = '', className = '', clazzId = '', clazzIds = [] } = contextOptions;
+    const { origin, aiToken, sessionUser, current = 1, size = 10, name = '', code = '', account = '', className = '', clazzId = '', clazzIds = [] } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildStudentPageBody({ current, size, name, code, account, className, clazzId, clazzIds }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/student/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/student`,
-      aiToken, contextOptions,
+      aiToken, contextOptions, sessionUser,
     });
   }
 
   // 学期列表：/client/semester/page
   async function fetchSemesterPage(contextOptions) {
-    const { origin, aiToken, current = 1, size = 999 } = contextOptions;
+    const { origin, aiToken, sessionUser, current = 1, size = 999 } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildSemesterPageBody({ current, size }) || { current, size };
     return fetchClientJson(origin, '/huayun-ai/client/semester/page', body, {
       referer: `${origin}/v2/tenant/teamManagement/administration`,
-      aiToken, contextOptions,
+      aiToken, contextOptions, sessionUser,
     });
   }
 
   // 教师详情：/client/teacher/detail
   async function fetchTeacherDetail(contextOptions) {
-    const { origin, aiToken, id } = contextOptions;
+    const { origin, aiToken, sessionUser, id } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildTeacherDetailBody({ id }) || { id: String(id) };
     return fetchClientJson(origin, '/huayun-ai/client/teacher/detail', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken, contextOptions,
+      aiToken, contextOptions, sessionUser,
     });
   }
 
   // 年级/学段/班级树：/client/schoolDept/tree（semesterId 为空时不传）
   async function fetchSchoolDeptTree(contextOptions) {
-    const { origin, aiToken, semesterId = '' } = contextOptions;
+    const { origin, aiToken, sessionUser, semesterId = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildSchoolDeptTreeBody({ semesterId }) || {};
     return fetchClientJson(origin, '/huayun-ai/client/schoolDept/tree', body, {
       referer: `${origin}/v2/tenant/teamManagement/teacher`,
-      aiToken, contextOptions,
+      aiToken, contextOptions, sessionUser,
     });
   }
 
   // 班级对应教师：/client/schoolManageTeacher/listByClazz
   async function fetchClassTeachers(contextOptions) {
-    const { origin, aiToken, semesterId = '' } = contextOptions;
+    const { origin, aiToken, sessionUser, semesterId = '' } = contextOptions;
     const helpers = (ns.tenant || globalThis.InternalDevToolkit?.tenant);
     const body = helpers?.buildClazzTeacherListBody({ semesterId }) || {};
     return fetchClientJson(origin, '/huayun-ai/client/schoolManageTeacher/listByClazz', body, {
       referer: `${origin}/v2/tenant/teamManagement/administration`,
-      aiToken, contextOptions,
+      aiToken, contextOptions, sessionUser,
     });
   }
 
@@ -5635,11 +6171,14 @@ if (typeof module !== 'undefined' && module.exports) {
   'use strict';
 
   const ns = (globalThis.InternalDevToolkitBg = globalThis.InternalDevToolkitBg || {});
+  const { stripAiToken } = globalThis.InternalDevToolkit?.token || require('../common/token.js');
 
   const DEFAULT_SITE_URL = 'https://high-school.huayuntiantu.com';
   const API_PATH_PREFIX = '/huayun-ai';
   const CRED_KEY = 'otherLoginCredentials';
   const TOKEN_KEY = 'otherLoginToken';
+  const silentWrite = Symbol('silentWrite');
+  const tokenStore = () => globalThis.InternalDevToolkit?.token;
   const HISTORY_KEY = 'otherLoginHistory';
   const MAX_HISTORY = 20;
   const DEFAULT_ACCOUNT = '19068529991';
@@ -5680,7 +6219,9 @@ if (typeof module !== 'undefined' && module.exports) {
       ...(value.siteUrl ? { siteUrl: normalizeSiteUrl(value.siteUrl), account: value.account || '' } : {}),
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
-      user: value.user && typeof value.user === 'object' ? value.user : null,
+      ...(value.refreshNonce ? { refreshNonce: value.refreshNonce } : {}),
+      user: value.user && typeof value.user === 'object' ? stripAiToken(value.user) : null,
+      ...(value.manual === true ? { manual: true } : {}),
     };
   }
 
@@ -5692,12 +6233,13 @@ if (typeof module !== 'undefined' && module.exports) {
     };
   }
 
-  async function getCredentials() {
+  async function getCredentials(options) {
     if (!hasChromeStorage()) return defaultCredentials();
     return new Promise((resolve, reject) => {
       chrome.storage.local.get(CRED_KEY, (items) => {
         if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
         const stored = items[CRED_KEY];
+        if (options?.storedOnly) return resolve(normalizeCreds(stored || {}));
         if (!stored) return resolve(defaultCredentials());
         const form = normalizeCreds(stored);
         // 旧版空地址表示尚未配置。新版明确记录用户清空地址的选择。
@@ -5715,6 +6257,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const previous = await getCredentials();
     const writes = { [CRED_KEY]: next };
     if (next.siteUrl !== previous.siteUrl || next.account !== previous.account) {
+      await tokenStore()?.clearOtherReceipt();
       writes[TOKEN_KEY] = { token: '' };
     }
     options.checkEdit?.();
@@ -5748,10 +6291,17 @@ if (typeof module !== 'undefined' && module.exports) {
       account: options.account || '',
       token: String(token || ''),
       updatedAt: Date.now(),
-      user: user && typeof user === 'object' ? user : null,
+      user: user && typeof user === 'object' ? stripAiToken(user) : null,
+      ...(options.manual === true ? { manual: true } : {}),
     };
     if (!hasChromeStorage()) return next;
     await options.checkStored?.(TOKEN_KEY);
+    options.checkEdit?.();
+    if (options[silentWrite]) next.refreshNonce = await tokenStore().recordOtherRefresh(next);
+    else {
+      await tokenStore()?.clearOtherReceipt();
+      lastSilentRefresh = null;
+    }
     options.checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.set({ [TOKEN_KEY]: next }, () => {
@@ -5767,6 +6317,9 @@ if (typeof module !== 'undefined' && module.exports) {
   async function clearToken(checkEdit, checkStored) {
     if (!hasChromeStorage()) return;
     await checkStored?.(TOKEN_KEY);
+    checkEdit?.();
+    await tokenStore()?.clearOtherReceipt();
+    lastSilentRefresh = null;
     checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.remove(TOKEN_KEY, () => chrome.runtime?.lastError
@@ -5786,7 +6339,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const password = typeof item.password === 'string' ? item.password : '';
     const lastAction = item.lastAction === 'zhique' ? 'zhique' : 'enter';
     const at = typeof item.at === 'number' ? item.at : Date.now();
-    const user = item.user && typeof item.user === 'object' ? item.user : null;
+    const user = item.user && typeof item.user === 'object' ? stripAiToken(item.user) : null;
     return {
       siteUrl,
       account,
@@ -5903,7 +6456,11 @@ if (typeof module !== 'undefined' && module.exports) {
       }
     }
 
+    if (options.silent && !await ns.tokenRefresh.isNonProductionSiteUrl(origin)) {
+      throw new Error('生产环境禁止自动刷新');
+    }
     const res = await fetch(url, {
+      ...(options.silent ? { redirect: 'error' } : {}),
       method: 'POST',
       credentials: 'include',
       headers,
@@ -5915,15 +6472,21 @@ if (typeof module !== 'undefined' && module.exports) {
       try {
         extra = await res.text();
       } catch (_) {}
-      throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + extra.slice(0, 200) : ''}`);
+      const error = new Error('HTTP ' + res.status + ': ' + res.statusText + (extra ? ' | ' + extra.slice(0, 200) : ''));
+      error.isAuthFailure = ns.tokenRefresh?.isAuthFailureResponse(res.status, null, extra);
+      if (options.login) Object.assign(error, ns.tokenRefresh.loginFailure(null, res.status, extra));
+      throw error;
     }
 
     const text = await res.text();
-    try {
-      return text ? JSON.parse(text) : {};
-    } catch (_) {
-      return { _raw: text };
+    let result;
+    try { result = text ? JSON.parse(text) : {}; }
+    catch (_) { result = { _raw: text }; }
+    if (options.login) {
+      const failure = ns.tokenRefresh.loginFailure(result, res.status, text);
+      if (failure) throw Object.assign(new Error('高校登录验证失败'), failure);
     }
+    return result;
   }
 
   function extractErrorMessage(response) {
@@ -5967,7 +6530,7 @@ if (typeof module !== 'undefined' && module.exports) {
   function extractUserSummary(response) {
     const data = response?.data;
     if (!data || typeof data !== 'object') return null;
-    return {
+    return stripAiToken({
       userId: data.userId || '',
       username: data.username || '',
       account: data.account || data.phone || '',
@@ -5985,7 +6548,7 @@ if (typeof module !== 'undefined' && module.exports) {
       roleType: data.roleType,
       roleName: data.roleName || '',
       status: data.status,
-    };
+    });
   }
 
   // 与高职校前端一致：login 返回 data.status === "0" 表示必须先修改密码
@@ -6401,6 +6964,125 @@ if (typeof module !== 'undefined' && module.exports) {
     return { records, total, current, size };
   }
 
+  let lastSilentRefresh = null;
+
+  // 仅供非生产环境静默保活使用：不写 otherLoginHistory、不调用 openWithToken、不调用 saveCredentials；
+  // 写入前若存储已被用户修改则放弃覆盖。
+  async function silentRefreshToken({ siteUrl, account } = {}) {
+    const creds = await getCredentials({ storedOnly: true });
+    const tokenState = await getToken();
+    const targetSiteUrl = normalizeSiteUrl(siteUrl || tokenState.siteUrl || creds.siteUrl);
+    if (!await ns.tokenRefresh?.isNonProductionSiteUrl(targetSiteUrl)) {
+      return { ok: false, reason: 'production' };
+    }
+
+    const currentToken = String(tokenState.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!currentToken) {
+      return { ok: false, reason: 'no-token' };
+    }
+    if (tokenState.manual === true) {
+      return { ok: false, reason: 'manual-token' };
+    }
+    if (
+      !creds.account ||
+      !creds.password ||
+      targetSiteUrl !== creds.siteUrl ||
+      !tokenState.siteUrl ||
+      tokenState.siteUrl !== targetSiteUrl ||
+      tokenState.account !== creds.account ||
+      (account != null && String(account).trim() !== creds.account)
+    ) {
+      return { ok: false, reason: 'no-credentials' };
+    }
+
+    const snapshot = {
+      siteUrl: creds.siteUrl,
+      account: creds.account,
+      password: creds.password,
+      token: tokenState.token,
+      updatedAt: tokenState.updatedAt,
+    };
+
+    try {
+      const captcha = await postJson(targetSiteUrl, '/client/auth/getCaptcha', {}, { silent: true, login: true });
+      if (captcha && captcha.success === false) {
+        return { ok: false, reason: 'captcha-failed', error: extractErrorMessage(captcha) || '获取验证码失败' };
+      }
+      const ticket = extractTicket(captcha);
+      if (!ticket) {
+        return { ok: false, reason: 'captcha-failed', error: 'getCaptcha 未返回 ticket' };
+      }
+      const moveLength = extractMoveLength(captcha);
+      const passwordHash = await encryptPassword(creds.password);
+
+      const loginRes = await postJson(targetSiteUrl, '/client/auth/university/login', {
+        account: creds.account,
+        password: passwordHash,
+        ticket: String(ticket),
+        moveLength,
+      }, { silent: true, login: true });
+      if (loginRes && loginRes.success === false) {
+        return {
+          ok: false,
+          reason: 'login-failed',
+          authRejected: true,
+          error: extractErrorMessage(loginRes) || '登录失败',
+        };
+      }
+      if (isNeedResetPassword(loginRes)) {
+        return {
+          ok: false,
+          reason: 'need-reset-password',
+          authRejected: true,
+          error: NEED_RESET_PASSWORD_MSG,
+        };
+      }
+      const newToken = extractAccessToken(loginRes);
+      if (!newToken) {
+        return {
+          ok: false,
+          reason: 'login-failed',
+          error: extractErrorMessage(loginRes) || '登录接口未返回 token',
+        };
+      }
+      const user = extractUserSummary(loginRes);
+
+      const latestCreds = await getCredentials({ storedOnly: true });
+      const latestToken = await getToken();
+      if (
+        latestCreds.siteUrl !== snapshot.siteUrl ||
+        latestCreds.account !== snapshot.account ||
+        latestCreds.password !== snapshot.password ||
+        latestToken.token !== snapshot.token ||
+        latestToken.updatedAt !== snapshot.updatedAt ||
+        latestToken.siteUrl !== snapshot.siteUrl ||
+        latestToken.account !== snapshot.account
+      ) {
+        return { ok: false, reason: 'storage-changed' };
+      }
+
+      const saved = await saveToken(newToken, user, { [silentWrite]: true, siteUrl: targetSiteUrl, account: creds.account });
+      lastSilentRefresh = {
+        siteUrl: targetSiteUrl,
+        account: creds.account,
+        fromToken: snapshot.token,
+        toToken: saved.token,
+      };
+      return {
+        ok: true,
+        token: saved.token,
+        user: saved.user,
+        siteUrl: targetSiteUrl,
+        account: creds.account,
+      };
+    } catch (err) {
+      return {
+        ok: false, reason: err?.reason || 'login-failed', error: err?.message || String(err),
+        requiresVerification: Boolean(err?.requiresVerification), authRejected: Boolean(err?.authRejected),
+      };
+    }
+  }
+
   // 登录后拉取教师列表：/ai-university/client/teacher/pageList
   // 列表项统一按手机号登录，默认密码 DEFAULT_PASSWORD
   async function listTeachers({ siteUrl, account, token, current = 1, size = 10 } = {}) {
@@ -6409,28 +7091,87 @@ if (typeof module !== 'undefined' && module.exports) {
     if (!finalSiteUrl) throw new Error('站点地址无效，请输入 HTTP(S) 地址');
 
     const tokenState = await getToken();
+    const tokenMatchesSilentRefresh = Boolean(
+      token &&
+      lastSilentRefresh &&
+      lastSilentRefresh.siteUrl === finalSiteUrl &&
+      lastSilentRefresh.account === creds.account &&
+      lastSilentRefresh.fromToken === token &&
+      lastSilentRefresh.toToken === tokenState.token &&
+      await tokenStore().verifyOtherRefresh({ oldValue: lastSilentRefresh, newValue: tokenState })
+    );
     if (finalSiteUrl !== creds.siteUrl || (account != null && account !== creds.account) ||
         (tokenState.siteUrl != null && (tokenState.siteUrl !== finalSiteUrl || tokenState.account !== creds.account)) ||
-        (token && token !== tokenState.token)) {
+        (token && token !== tokenState.token && !tokenMatchesSilentRefresh)) {
       throw new Error('站点或账号已变更，请重新登录');
     }
-    const finalToken = tokenState.token.replace(/^Bearer\s+/i, '').trim();
+    let finalToken = tokenState.token.replace(/^Bearer\s+/i, '').trim();
     if (!finalToken) {
       throw new Error('请先登录获取 token');
     }
 
+    const tokenRefresh = ns.tokenRefresh;
+    const canRefresh = Boolean(
+      await tokenRefresh?.isNonProductionSiteUrl?.(finalSiteUrl) &&
+      typeof tokenRefresh?.ensureFreshOtherToken === 'function'
+    );
+
+    let renewed = false;
+    if (canRefresh && tokenRefresh.isTokenExpiringSoon(finalToken)) {
+      const pre = await tokenRefresh
+        .ensureFreshOtherToken({ siteUrl: finalSiteUrl, account: creds.account, force: false })
+        .catch(() => null);
+      if (pre?.refreshed && pre.token) {
+        renewed = true;
+        finalToken = String(pre.token).replace(/^Bearer\s+/i, '').trim();
+      }
+    }
+
     const pageCurrent = Math.max(1, Number(current) || 1);
     const pageSize = Math.max(1, Number(size) || 10);
-    const res = await postJson(
+
+    const requestPage = (authToken, silent = false) => postJson(
       finalSiteUrl,
       '/client/teacher/pageList',
       { current: pageCurrent, size: pageSize },
       {
-        token: finalToken,
+        token: authToken, silent,
         apiPrefix: '/ai-university',
         referer: `${finalSiteUrl}/admin/teaching/teachers`,
       },
     );
+
+    async function readPage(replay) {
+      const result = await requestPage(finalToken, replay);
+      if (tokenRefresh?.isAuthFailureResponse(200, result)) {
+        throw Object.assign(new Error(extractErrorMessage(result) || '教师列表登录失效（401）'), { isAuthFailure: true });
+      }
+      return result;
+    }
+
+    let res;
+    try {
+      res = await readPage(false);
+    } catch (error) {
+      if (!canRefresh || !error.isAuthFailure) throw error;
+      if (!renewed) {
+        const refreshed = await tokenRefresh.ensureFreshOtherToken({
+          siteUrl: finalSiteUrl, account: creds.account, force: true, failedToken: finalToken,
+        });
+        if (!refreshed?.refreshed || !refreshed.token) throw error;
+        finalToken = refreshed.token;
+      }
+      const latest = await getCredentials({ storedOnly: true });
+      if (latest.siteUrl !== finalSiteUrl || latest.account !== creds.account || latest.password !== creds.password) {
+        throw error;
+      }
+      try {
+        res = await readPage(true);
+      } catch (replayError) {
+        if (replayError.isAuthFailure) await tokenRefresh.pauseOtherReplay(creds);
+        throw replayError;
+      }
+    }
 
     if (res && res.success === false) {
       throw new Error(extractErrorMessage(res) || '获取教师列表失败');
@@ -6459,6 +7200,7 @@ if (typeof module !== 'undefined' && module.exports) {
     recordHistory,
     deleteHistory,
     listTeachers,
+    silentRefreshToken,
     doLogin,
     openWithToken,
     doEnter,
@@ -6475,6 +7217,7 @@ if (typeof module !== 'undefined' && module.exports) {
   'use strict';
 
   const ns = (globalThis.InternalDevToolkitBg = globalThis.InternalDevToolkitBg || {});
+  const { stripAiToken } = globalThis.InternalDevToolkit?.token || require('../common/token.js');
 
   const CRED_KEY = 'appLoginCredentials';
   const TOKEN_KEY = 'appLoginToken';
@@ -6582,17 +7325,18 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function normalizeToken(value = {}) {
     const userDetail = value.userDetail && typeof value.userDetail === 'object'
-      ? value.userDetail
+      ? stripAiToken(value.userDetail)
       : null;
     const placement = extractStudentPlacement(userDetail);
     return {
       ...(value.siteUrl ? { siteUrl: normalizeSiteUrl(value.siteUrl), account: value.account || '' } : {}),
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
-      user: value.user && typeof value.user === 'object' ? value.user : null,
+      user: value.user && typeof value.user === 'object' ? stripAiToken(value.user) : null,
       userDetail,
       gradeName: placement.gradeName || String(value.gradeName || '').trim(),
       className: placement.className || String(value.className || '').trim(),
+      ...(value.manual === true ? { manual: true } : {}),
     };
   }
 
@@ -6648,6 +7392,7 @@ if (typeof module !== 'undefined' && module.exports) {
       chrome.storage.local.get(key, (items) => {
         if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
         const stored = items[key];
+        if (options?.storedOnly) return resolve(normalizeCreds(stored || {}));
         if (!stored) return resolve(defaultCredentials());
         const form = normalizeCreds(stored);
         // 旧版空地址表示尚未配置。新版明确记录用户清空地址的选择。
@@ -6703,6 +7448,7 @@ if (typeof module !== 'undefined' && module.exports) {
       updatedAt: Date.now(),
       user,
       userDetail,
+      ...(options?.manual === true ? { manual: true } : {}),
     });
     if (!hasChromeStorage()) return next;
     const key = await storageKey(TOKEN_KEY, options);
@@ -6742,9 +7488,9 @@ if (typeof module !== 'undefined' && module.exports) {
     const account = String(item.account || '').trim();
     const password = typeof item.password === 'string' ? item.password : '';
     const at = typeof item.at === 'number' ? item.at : Date.now();
-    const user = item.user && typeof item.user === 'object' ? item.user : null;
+    const user = item.user && typeof item.user === 'object' ? stripAiToken(item.user) : null;
     const userDetail = item.userDetail && typeof item.userDetail === 'object'
-      ? item.userDetail
+      ? stripAiToken(item.userDetail)
       : null;
     const placement = extractStudentPlacement(userDetail);
     return {
@@ -6883,30 +7629,37 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     await checkRelation(options.context);
+    const silent = options.context?.silent;
+    if (silent && !await isNonProductionAppSite(origin, options.context)) {
+      throw new Error('生产环境禁止自动刷新');
+    }
     const res = await fetch(url, {
       method: 'POST',
-      ...(options.context?.source === 'relations' ? { redirect: 'error' } : {}),
+      ...(silent || options.context?.source === 'relations' ? { redirect: 'error' } : {}),
       credentials: 'include',
       headers,
       body: JSON.stringify(body ?? {}),
     });
 
-    if (!res.ok) {
-      if (options.context?.source === 'relations') throw new Error('学生 APP 请求失败，HTTP ' + res.status);
-      let extra = '';
-      try {
-        extra = await res.text();
-      } catch (_) {}
-      throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + extra.slice(0, 200) : ''}`);
-    }
-
     const text = await res.text();
     await checkRelation(options.context);
-    try {
-      return text ? JSON.parse(text) : {};
-    } catch (_) {
-      return { _raw: text };
+    let response;
+    try { response = text ? JSON.parse(text) : {}; }
+    catch (_) { response = { _raw: text }; }
+
+    const detail = path === '/huayun-ai/app/user/detail';
+    if (silent && !detail) {
+      const failure = ns.tokenRefresh.loginFailure(response, res.status, text);
+      if (failure) throw Object.assign(new Error('学生 APP 登录验证失败'), failure);
     }
+    const authFailed = detail && ns.tokenRefresh?.isAuthFailureResponse(res.status, response, text);
+    if (!res.ok || authFailed) {
+      const message = options.context?.source === 'relations'
+        ? '学生 APP 请求失败，HTTP ' + res.status
+        : 'HTTP ' + res.status + ': ' + res.statusText + (text ? ' | ' + text.slice(0, 200) : '');
+      throw Object.assign(new Error(res.ok ? '用户详情登录已失效（401）' : message), { isAuthFailure: authFailed });
+    }
+    return response;
   }
 
   function extractErrorMessage(response) {
@@ -6968,11 +7721,10 @@ if (typeof module !== 'undefined' && module.exports) {
   function extractUserInfo(response) {
     if (!response || typeof response !== 'object') return null;
     const data = response.data ?? response.result ?? response;
-    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+    return data && typeof data === 'object' && !Array.isArray(data) ? stripAiToken(data) : null;
   }
 
-  function extractUserSummary(response) {
-    const data = response?.data;
+  function extractUserSummary(data) {
     if (!data || typeof data !== 'object') return null;
     return {
       userId: data.userId || '',
@@ -7011,6 +7763,19 @@ if (typeof module !== 'undefined' && module.exports) {
     return { siteUrl: finalSiteUrl, schools, defaultSchoolName: DEFAULT_SCHOOL_NAME };
   }
 
+  async function isNonProductionAppSite(siteUrl, context) {
+    if (context?.source === 'relations' &&
+        !await ns.tokenRefresh?.isNonProductionAdmin(context.scope, context.baseUrl)) return false;
+    return Boolean(await ns.tokenRefresh?.isNonProductionSiteUrl(siteUrl));
+  }
+
+  function isAppAuthFailureError(err) {
+    if (!err) return false;
+    if (err.isAuthFailure === true) return true;
+    const msg = String(err.message || '');
+    return /^HTTP 401\b/.test(msg) || /HTTP 401\b/.test(msg);
+  }
+
   async function fetchUserDetail(siteUrl, token, userInfo, context) {
     const detailId = String(userInfo?.studentId ?? userInfo?.id ?? '').trim();
     if (!detailId) {
@@ -7028,6 +7793,9 @@ if (typeof module !== 'undefined' && module.exports) {
         accept: '*/*',
       },
     );
+    if (!response || typeof response !== 'object' || response._raw != null) {
+      throw new Error('获取用户详情失败：非 JSON 响应');
+    }
     const responseCode = response?.code;
     if (
       response?.success === false ||
@@ -7036,6 +7804,61 @@ if (typeof module !== 'undefined' && module.exports) {
       throw new Error(extractErrorMessage(response) || '获取用户详情失败');
     }
     return response;
+  }
+
+  async function authenticateStudent({ siteUrl, account, password, tenantId, context, relation }) {
+    const captcha = await postJson(siteUrl, '/huayun-ai/app/auth/getCaptcha', {}, { context });
+    if (captcha && captcha.success === false) {
+      throw new Error(extractErrorMessage(captcha) || '获取验证码失败');
+    }
+
+    const ticket = extractTicket(captcha);
+    if (!ticket) {
+      throw new Error('getCaptcha 未返回 ticket');
+    }
+    const moveLength = extractMoveLength(captcha);
+    const captchaValidation = await postJson(
+      siteUrl,
+      `/huayun-ai/app/auth/getCaptcha?moveLength=${encodeURIComponent(moveLength)}&ticket=${encodeURIComponent(ticket)}`,
+      {
+        params: {
+          moveLength,
+          ticket: String(ticket),
+        },
+      },
+      { context },
+    );
+    if (captchaValidation && captchaValidation.success === false) {
+      throw new Error(extractErrorMessage(captchaValidation) || '验证码校验失败');
+    }
+
+    const passwordHash = await encryptPassword(password);
+
+    const loginRes = await postJson(siteUrl, '/huayun-ai/app/auth/studentLogin', {
+      account,
+      password: passwordHash,
+      tenantId,
+      moveLength,
+      ticket: String(ticket),
+    }, { context });
+
+    if (loginRes?.success === false || (relation && loginRes?.code != null && ![0, 200].includes(Number(loginRes.code)))) {
+      const error = new Error(extractErrorMessage(loginRes) || '登录失败');
+      error.authRejected = true;
+      throw error;
+    }
+
+    const token = extractAccessToken(loginRes);
+    if (!token) {
+      throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 token');
+    }
+
+    const userInfo = extractUserInfo(loginRes);
+    if (!userInfo) {
+      throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 userInfo');
+    }
+    const user = extractUserSummary(userInfo);
+    return { captcha, captchaValidation, loginRes, token, userInfo, user };
   }
 
   // APP 一键登录：验证码 → studentLogin → user/detail
@@ -7067,56 +7890,37 @@ if (typeof module !== 'undefined' && module.exports) {
       password: finalPassword,
     }, context);
 
-    const captcha = await postJson(finalSiteUrl, '/huayun-ai/app/auth/getCaptcha', {}, { context });
-    if (captcha && captcha.success === false) {
-      throw new Error(extractErrorMessage(captcha) || '获取验证码失败');
-    }
-
-    const ticket = extractTicket(captcha);
-    if (!ticket) {
-      throw new Error('getCaptcha 未返回 ticket');
-    }
-    const moveLength = extractMoveLength(captcha);
-    const captchaValidation = await postJson(
-      finalSiteUrl,
-      `/huayun-ai/app/auth/getCaptcha?moveLength=${encodeURIComponent(moveLength)}&ticket=${encodeURIComponent(ticket)}`,
-      {
-        params: {
-          moveLength,
-          ticket: String(ticket),
-        },
-      },
-      { context },
-    );
-    if (captchaValidation && captchaValidation.success === false) {
-      throw new Error(extractErrorMessage(captchaValidation) || '验证码校验失败');
-    }
-
-    const passwordHash = await encryptPassword(finalPassword);
-
-    const loginRes = await postJson(finalSiteUrl, '/huayun-ai/app/auth/studentLogin', {
+    let auth = await authenticateStudent({
+      siteUrl: finalSiteUrl,
       account: finalAccount,
-      password: passwordHash,
+      password: finalPassword,
       tenantId: finalTenantId,
-      moveLength,
-      ticket: String(ticket),
-    }, { context });
+      context,
+      relation,
+    });
 
-    if (loginRes?.success === false || (relation && loginRes?.code != null && ![0, 200].includes(Number(loginRes.code)))) {
-      throw new Error(extractErrorMessage(loginRes) || '登录失败');
+    let userDetail;
+    try {
+      userDetail = await fetchUserDetail(finalSiteUrl, auth.token, auth.userInfo, context);
+    } catch (err) {
+      // 仅在非生产环境且 fetchUserDetail 明确遭遇 401/失效时静默重试 1 次；正常 200 零额外请求。
+      if (isAppAuthFailureError(err) && await isNonProductionAppSite(finalSiteUrl, context)) {
+        const retryContext = { ...context, silent: true };
+        auth = await authenticateStudent({
+          siteUrl: finalSiteUrl,
+          account: finalAccount,
+          password: finalPassword,
+          tenantId: finalTenantId,
+          context: retryContext,
+          relation,
+        });
+        userDetail = await fetchUserDetail(finalSiteUrl, auth.token, auth.userInfo, retryContext);
+      } else {
+        throw err;
+      }
     }
 
-    const token = extractAccessToken(loginRes);
-    if (!token) {
-      throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 token');
-    }
-
-    const userInfo = extractUserInfo(loginRes);
-    if (!userInfo) {
-      throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 userInfo');
-    }
-    const user = extractUserSummary(loginRes);
-    const userDetail = await fetchUserDetail(finalSiteUrl, token, userInfo, context);
+    const { token, user, userInfo, loginRes, captcha, captchaValidation } = auth;
     const placement = extractStudentPlacement(userDetail);
     if (relation) {
       const detail = userDetail?.data ?? userDetail?.result ?? userDetail;
@@ -7145,6 +7949,321 @@ if (typeof module !== 'undefined' && module.exports) {
       captcha,
       captchaValidation,
     };
+  }
+
+  function readStorageLocal(keys) {
+    if (!hasChromeStorage()) return Promise.resolve({});
+    return new Promise((resolve, reject) => {
+      try {
+        let settled = false;
+        const finish = (items) => {
+          if (settled) return;
+          settled = true;
+          resolve(items && typeof items === 'object' ? items : {});
+        };
+        const maybePromise = chrome.storage.local.get(keys, (items) => {
+          if (chrome.runtime?.lastError) {
+            if (!settled) {
+              settled = true;
+              reject(new Error(chrome.runtime.lastError.message));
+            }
+            return;
+          }
+          finish(items);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function writeStorageLocal(values) {
+    if (!hasChromeStorage()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      try {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const maybePromise = chrome.storage.local.set(values, () => {
+          if (chrome.runtime?.lastError) {
+            if (!settled) {
+              settled = true;
+              reject(new Error(chrome.runtime.lastError.message));
+            }
+            return;
+          }
+          finish();
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function resolveStoredTenantId(tokenState, historyRecords, siteUrl, account) {
+    const direct = String(
+      tokenState?.user?.tenantId ??
+      tokenState?.userDetail?.data?.tenantId ??
+      tokenState?.userDetail?.result?.tenantId ??
+      tokenState?.userDetail?.tenantId ??
+      '',
+    ).trim();
+    if (direct) return direct;
+    if (Array.isArray(historyRecords)) {
+      const matched = historyRecords.find((item) => (
+        item &&
+        normalizeSiteUrl(item.siteUrl) === siteUrl &&
+        String(item.account || '').trim() === account &&
+        String(item.tenantId || '').trim()
+      ));
+      if (matched) return String(matched.tenantId).trim();
+    }
+    return '';
+  }
+
+  // 仅供非生产环境保活巡检使用：只更新存储态的 appLoginToken / relations:appLoginToken，
+  // 绝不注入页面、绝不打开/跳转标签页、绝不修改 appLoginHistory 或 appLoginCredentials。
+  async function silentRefreshStoredToken(options = {}) {
+    if (!hasChromeStorage()) return { ok: false, reason: 'unavailable' };
+    const relation = options.source === 'relations';
+
+    if (relation) {
+      const common = globalThis.InternalDevToolkit;
+      const env = common?.adminEnvironment;
+      if (!env || !options.scope || options.scope.environment !== 'test') {
+        return { ok: false, reason: 'production' };
+      }
+      let active;
+      try {
+        active = await env.capture({
+          scope: options.scope,
+          sessionId: options.adminSessionId ?? options.sessionId,
+          baseUrl: options.baseUrl,
+        });
+      } catch (err) {
+        return { ok: false, reason: 'context-changed', error: err?.message || String(err) };
+      }
+      if (!await isNonProductionAppSite(active.baseUrl, { source: 'relations', scope: active.scope, baseUrl: active.baseUrl })) {
+        return { ok: false, reason: 'production' };
+      }
+
+      const credKey = env.key('relations:' + CRED_KEY, active.scope);
+      const tokenKey = env.key('relations:' + TOKEN_KEY, active.scope);
+      const historyKey = env.key('relations:' + HISTORY_KEY, active.scope);
+      const items = await readStorageLocal([credKey, tokenKey, historyKey]);
+      const storedCreds = normalizeCreds(items[credKey] || {});
+      const storedToken = normalizeToken(items[tokenKey] || {});
+      const storedHistory = Array.isArray(items[historyKey]) ? items[historyKey] : [];
+
+      if (!storedToken.token) return { ok: false, reason: 'no-token' };
+      if (storedToken.manual === true) return { ok: false, reason: 'manual-token' };
+      if (!storedCreds.siteUrl || !storedCreds.account || !storedCreds.password) {
+        return { ok: false, reason: 'no-credentials' };
+      }
+      if (!await isNonProductionAppSite(storedCreds.siteUrl, { source: 'relations', scope: active.scope, baseUrl: active.baseUrl })) {
+        return { ok: false, reason: 'production' };
+      }
+      if (storedToken.siteUrl && storedToken.siteUrl !== storedCreds.siteUrl) {
+        return { ok: false, reason: 'no-credentials' };
+      }
+      if (storedToken.account && storedToken.account !== storedCreds.account) {
+        return { ok: false, reason: 'no-credentials' };
+      }
+      const tenantId = resolveStoredTenantId(storedToken, storedHistory, storedCreds.siteUrl, storedCreds.account);
+      if (!tenantId) return { ok: false, reason: 'missing-tenant' };
+
+      const snapshot = {
+        siteUrl: storedCreds.siteUrl,
+        account: storedCreds.account,
+        password: storedCreds.password,
+        token: storedToken.token,
+        updatedAt: storedToken.updatedAt,
+      };
+      const reqContext = {
+        source: 'relations', scope: active.scope, adminSessionId: active.sessionId, baseUrl: active.baseUrl, silent: true,
+      };
+
+      try {
+        let auth = await authenticateStudent({
+          siteUrl: storedCreds.siteUrl,
+          account: storedCreds.account,
+          password: storedCreds.password,
+          tenantId,
+          context: reqContext,
+          relation: true,
+        });
+        let userDetail;
+        try {
+          userDetail = await fetchUserDetail(storedCreds.siteUrl, auth.token, auth.userInfo, reqContext);
+        } catch (err) {
+          if (isAppAuthFailureError(err)) {
+            auth = await authenticateStudent({
+              siteUrl: storedCreds.siteUrl,
+              account: storedCreds.account,
+              password: storedCreds.password,
+              tenantId,
+              context: reqContext,
+              relation: true,
+            });
+            userDetail = await fetchUserDetail(storedCreds.siteUrl, auth.token, auth.userInfo, reqContext);
+          } else {
+            throw err;
+          }
+        }
+
+        const commit = async () => {
+          await env.capture({ scope: active.scope, sessionId: active.sessionId, baseUrl: active.baseUrl });
+          const latest = await readStorageLocal([credKey, tokenKey]);
+          const latestCreds = normalizeCreds(latest[credKey] || {});
+          const latestToken = normalizeToken(latest[tokenKey] || {});
+          if (
+            latestCreds.siteUrl !== snapshot.siteUrl ||
+            latestCreds.account !== snapshot.account ||
+            latestCreds.password !== snapshot.password ||
+            latestToken.token !== snapshot.token ||
+            latestToken.updatedAt !== snapshot.updatedAt
+          ) {
+            return { ok: false, reason: 'storage-changed' };
+          }
+          const nextTokenState = normalizeToken({
+            token: auth.token,
+            user: auth.userInfo,
+            userDetail,
+            updatedAt: Date.now(),
+          });
+          await writeStorageLocal({ [tokenKey]: nextTokenState });
+          return {
+            ok: true,
+            token: nextTokenState.token,
+            user: nextTokenState.user,
+            userDetail: nextTokenState.userDetail,
+            siteUrl: storedCreds.siteUrl,
+            account: storedCreds.account,
+          };
+        };
+        return env.exclusive ? env.exclusive(commit) : commit();
+      } catch (err) {
+        return {
+          ok: false,
+          reason: err?.requiresVerification ? 'requires-verification' : err?.authRejected ? 'auth-rejected' : 'refresh-failed',
+          requiresVerification: Boolean(err?.requiresVerification),
+          authRejected: Boolean(err?.authRejected),
+          error: err?.message || String(err),
+        };
+      }
+    }
+
+    // 独立 APP 页静默保活
+    const creds = await getCredentials({ storedOnly: true });
+    const tokenState = await getToken();
+    if (!tokenState.token) return { ok: false, reason: 'no-token' };
+    if (tokenState.manual === true) return { ok: false, reason: 'manual-token' };
+    if (!creds.siteUrl || !creds.account || !creds.password) {
+      return { ok: false, reason: 'no-credentials' };
+    }
+    if (!await isNonProductionAppSite(creds.siteUrl)) {
+      return { ok: false, reason: 'production' };
+    }
+    if (tokenState.siteUrl && tokenState.siteUrl !== creds.siteUrl) {
+      return { ok: false, reason: 'no-credentials' };
+    }
+    if (tokenState.account && tokenState.account !== creds.account) {
+      return { ok: false, reason: 'no-credentials' };
+    }
+    const historyRecords = await getHistory().catch(() => []);
+    const tenantId = resolveStoredTenantId(tokenState, historyRecords, creds.siteUrl, creds.account);
+    if (!tenantId) return { ok: false, reason: 'missing-tenant' };
+
+    const snapshot = {
+      siteUrl: creds.siteUrl,
+      account: creds.account,
+      password: creds.password,
+      token: tokenState.token,
+      updatedAt: tokenState.updatedAt,
+    };
+
+    try {
+      let auth = await authenticateStudent({
+        siteUrl: creds.siteUrl,
+        account: creds.account,
+        password: creds.password,
+        tenantId,
+        context: { silent: true },
+        relation: false,
+      });
+      let userDetail;
+      try {
+        userDetail = await fetchUserDetail(creds.siteUrl, auth.token, auth.userInfo, { silent: true });
+      } catch (err) {
+        if (isAppAuthFailureError(err)) {
+          auth = await authenticateStudent({
+            siteUrl: creds.siteUrl,
+            account: creds.account,
+            password: creds.password,
+            tenantId,
+            context: { silent: true },
+            relation: false,
+          });
+          userDetail = await fetchUserDetail(creds.siteUrl, auth.token, auth.userInfo, { silent: true });
+        } else {
+          throw err;
+        }
+      }
+
+      const latestCreds = await getCredentials({ storedOnly: true });
+      const latestToken = await getToken();
+      if (
+        latestCreds.siteUrl !== snapshot.siteUrl ||
+        latestCreds.account !== snapshot.account ||
+        latestCreds.password !== snapshot.password ||
+        latestToken.token !== snapshot.token ||
+        latestToken.updatedAt !== snapshot.updatedAt ||
+        (latestToken.siteUrl && latestToken.siteUrl !== snapshot.siteUrl) ||
+        (latestToken.account && latestToken.account !== snapshot.account)
+      ) {
+        return { ok: false, reason: 'storage-changed' };
+      }
+
+      const saved = await saveToken(auth.token, auth.userInfo, userDetail, {
+        siteUrl: creds.siteUrl,
+        account: creds.account,
+      });
+      return {
+        ok: true,
+        token: saved.token,
+        user: saved.user,
+        userDetail: saved.userDetail,
+        siteUrl: creds.siteUrl,
+        account: creds.account,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err?.requiresVerification ? 'requires-verification' : err?.authRejected ? 'auth-rejected' : 'refresh-failed',
+        requiresVerification: Boolean(err?.requiresVerification),
+        authRejected: Boolean(err?.authRejected),
+        error: err?.message || String(err),
+      };
+    }
   }
 
   function queryTabs(queryInfo) {
@@ -7287,9 +8406,695 @@ if (typeof module !== 'undefined' && module.exports) {
     deleteHistory,
     listSchools,
     doLogin,
+    silentRefreshStoredToken,
     findSiteTab,
     injectSiteSessionAndNavigateToRoot,
     loginAndInject,
+  };
+})();
+
+
+/* ===== src/background/token-refresh.js ===== */
+/* 内部开发工具箱 — 非生产环境全链路 Token 隐性自动刷新与保活 */
+/* 严格门禁：仅用于非生产环境，生产环境零巡检、零预刷新、零 401 重试；仅维护插件内部 Token，绝不注入网页。 */
+(() => {
+  'use strict';
+
+  const ns = (globalThis.InternalDevToolkitBg = globalThis.InternalDevToolkitBg || {});
+  const commonNs = (globalThis.InternalDevToolkit = globalThis.InternalDevToolkit || {});
+
+  const KEEP_ALIVE_ALARM = 'idt-token-keepalive';
+  const KEEP_ALIVE_PERIOD_MINUTES = 5;
+  const DEFAULT_BUFFER_MS = 5 * 60 * 1000;
+  const DEFAULT_LIFETIME_RATIO = 0.2;
+  const OTHER_REPLAY_COOLDOWN_MS = 5 * 60 * 1000;
+  const CLIENT_SESSION_COALESCE_MS = 10 * 1000;
+  const MAX_BLOCKED_ENTRIES = 100;
+
+  const inFlight = new Map();
+  const blocked = new Map();
+  const recentClientSessions = new Map();
+  let alarmListenerBound = false;
+
+  // 侧栏关闭时也要处理每次外部覆盖，包括移除键和写回整份旧记录。
+  const storageChanges = globalThis.chrome?.storage?.onChanged;
+  if (storageChanges?.addListener && !ns.refreshReceiptListener) {
+    ns.refreshReceiptListener = (changes, area) => {
+      if (area !== 'local') return;
+      for (const [key, change] of Object.entries(changes)) {
+        const store = commonNs.token;
+        if (key === 'otherLoginToken') {
+          store.verifyOtherRefresh(change).catch(() => {});
+        } else if (key.startsWith('adminToken:')) {
+          const storageId = key.slice('adminToken:'.length);
+          const scope = { storageId, environment: storageId.slice(storageId.lastIndexOf(':') + 1) };
+          const value = change.newValue;
+          store.verifySilentRefresh(scope, value?.refreshedForSessionId, value).catch(() => {});
+        }
+      }
+    };
+    storageChanges.addListener(ns.refreshReceiptListener);
+  }
+
+  function cleanBearer(token) {
+    return String(token || '').replace(/^Bearer\s+/i, '').trim();
+  }
+
+  function hasChromeStorage() {
+    return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
+  }
+
+  function readStorage(keys) {
+    if (!hasChromeStorage()) return Promise.resolve({});
+    return new Promise((resolve) => {
+      try {
+        let settled = false;
+        const finish = (items) => {
+          if (settled) return;
+          settled = true;
+          resolve(items && typeof items === 'object' ? items : {});
+        };
+        const maybePromise = chrome.storage.local.get(keys, (items) => {
+          if (chrome.runtime?.lastError) { finish({}); return; }
+          finish(items);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, () => finish({}));
+        }
+      } catch (_) {
+        resolve({});
+      }
+    });
+  }
+
+  async function isNonProductionSiteUrl(url) {
+    return Boolean(await commonNs.adminEnvironment?.isNonProductionSiteUrl?.(url));
+  }
+
+  async function isNonProductionAdmin(scope, baseUrl) {
+    if (scope?.environment !== 'test') return false;
+    const url = baseUrl || (await commonNs.adminEnvironment.capture({ scope })).baseUrl;
+    return isNonProductionSiteUrl(url);
+  }
+
+  function parseJwtClaims(token) {
+    try {
+      const parts = cleanBearer(token).split('.');
+      if (parts.length !== 3) return null;
+      const encoded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '=');
+      const payload = JSON.parse(atob(padded));
+      return payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isTokenExpiringSoon(token, { bufferMs = DEFAULT_BUFFER_MS, now = Date.now() } = {}) {
+    const claims = parseJwtClaims(token);
+    if (!claims || typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) return false;
+    const expMs = claims.exp * 1000;
+    const remainingMs = expMs - now;
+    if (remainingMs <= bufferMs) return true;
+    if (typeof claims.iat === 'number' && Number.isFinite(claims.iat) && claims.exp > claims.iat) {
+      const lifetimeMs = (claims.exp - claims.iat) * 1000;
+      return remainingMs < lifetimeMs * DEFAULT_LIFETIME_RATIO;
+    }
+    return false;
+  }
+
+  function isAuthFailureResponse(status, data, rawText) {
+    return commonNs.adminEnvironment.isAuthFailureResponse(status, data, rawText);
+  }
+
+  function singleFlight(key, task) {
+    const existing = inFlight.get(key);
+    if (existing) return existing;
+    const promise = Promise.resolve()
+      .then(task)
+      .finally(() => {
+        if (inFlight.get(key) === promise) inFlight.delete(key);
+      });
+    inFlight.set(key, promise);
+    return promise;
+  }
+
+  // 只持久化不可逆摘要和固定原因，凭证或后台会话改变后使用新键。
+  async function pauseKey(kind, creds, sessionId = '') {
+    const digest = await commonNs.token.sha256Hex(JSON.stringify([
+      creds.siteUrl, creds.account, creds.password, sessionId,
+    ]));
+    return 'tokenRefreshPause:' + kind + ':' + digest;
+  }
+
+  async function readPause(key) {
+    const store = chrome.storage.session || chrome.storage.local;
+    const entry = blocked.get(key) || (await store.get(key))[key];
+    if (entry?.until && entry.until <= Date.now()) {
+      blocked.delete(key);
+      await store.remove(key);
+      return null;
+    }
+    return entry;
+  }
+
+  async function pause(key, reason, until) {
+    if (blocked.size >= MAX_BLOCKED_ENTRIES) blocked.delete(blocked.keys().next().value);
+    const entry = { reason, ...(until ? { until } : {}) };
+    blocked.set(key, entry);
+    await (chrome.storage.session || chrome.storage.local).set({ [key]: entry });
+  }
+
+  async function pauseOtherReplay(creds) {
+    await pause(await pauseKey('other', creds), 'replay-rejected', Date.now() + OTHER_REPLAY_COOLDOWN_MS);
+  }
+
+  const credential = /账[号戶户]|帐[号户]|賬[號戶]|帳[號戶]|用[户戶]|手机|手機|密[码碼]|凭[证證]|憑證|口令|登[录錄]名|\b(?:user(?:name)?|password|credentials?|account|phone|login name)\b/i;
+  const rejected = /[错錯][误誤]|有[误誤]|不[对對]|不正[确確]|不匹配|[无無]效|失效|[过過]期|不存在|未[注註][册冊]|禁用|[锁鎖]定|[冻凍][结結]|\b(?:invalid|incorrect|wrong|locked|disabled|frozen|expired|unregistered|not (?:found|registered|valid)|does not (?:match|exist))\b/i;
+
+  function loginFailure(data, status, text = '') {
+    if (!data && text) {
+      try { data = JSON.parse(text); } catch (_) {}
+    }
+    const layers = [data, data?.data, data?.result];
+    const messages = layers.flatMap(item => [item?.msg, item?.message, item?.error, item?.errorMessage, item?._raw, item])
+      .concat(!data ? text : '').filter(item => typeof item === 'string' && item);
+    if (layers.some(item => item?.requiresVerification === true) ||
+        messages.some(message => /验证码|驗證碼|短信验证|二次验证|verification code|captcha required|code.*sent/i.test(message) &&
+          !/验证码(?:获取|校验|验证)(?:成功|通过)/.test(message))) {
+      return { ok: false, reason: 'requires-verification', requiresVerification: true };
+    }
+    const denied = code => [401, 403].includes(Number(code));
+    // 账号和拒登原因须出现在同一条提示中，兼容“错误的密码”和“密码错误”。
+    if (denied(status) || layers.some(item => denied(item?.code) || denied(item?.status)) ||
+        messages.some(message => credential.test(message) && rejected.test(message))) {
+      return { ok: false, reason: 'auth-rejected', authRejected: true };
+    }
+    return null;
+  }
+
+  function blockedResult(reason) {
+    return {
+      refreshed: false, blocked: true, reason,
+      requiresVerification: reason === 'requires-verification',
+      authRejected: reason === 'auth-rejected',
+    };
+  }
+
+  async function recordFailure(key, result) {
+    if (!result?.authRejected && !result?.requiresVerification) return;
+    await pause(key, result.requiresVerification ? 'requires-verification' : 'auth-rejected');
+  }
+
+  function clearBlocked() {
+    blocked.clear();
+  }
+
+  function resetState() {
+    inFlight.clear();
+    blocked.clear();
+    recentClientSessions.clear();
+  }
+
+  async function resolveMatchingAdminCredentials(active) {
+    const session = active?.session;
+    const sessionAccount = typeof session?.account === 'string' ? session.account.trim() : '';
+    if (!active?.sessionId || !sessionAccount) return null;
+    if (session?.baseUrl) {
+      try {
+        if (commonNs.adminLoginHistory.normalizeBaseUrl(session.baseUrl) !== active.baseUrl) return null;
+      } catch (_) {
+        return null;
+      }
+    }
+    const env = commonNs.adminEnvironment;
+    const credKey = env.key('adminCredentials', active.scope);
+    const stored = (await readStorage(credKey))[credKey];
+    if (!stored || typeof stored !== 'object') return null;
+    const account = String(stored.account || '').trim();
+    const password = typeof stored.password === 'string' ? stored.password : '';
+    if (!account || !password || account !== sessionAccount) return null;
+    try {
+      if (commonNs.adminLoginHistory.normalizeBaseUrl(stored.baseUrl) !== active.baseUrl) return null;
+    } catch (_) {
+      return null;
+    }
+    return { account, password };
+  }
+
+  async function ensureFreshAdminToken(context, { force = false, failedToken = '' } = {}) {
+    const env = commonNs.adminEnvironment;
+    if (!env || !commonNs.token) {
+      return { refreshed: false, reason: 'unavailable' };
+    }
+    let active;
+    try {
+      active = await env.capture({
+        scope: context?.scope,
+        sessionId: context?.sessionId ?? context?.adminSessionId,
+        baseUrl: context?.baseUrl,
+      });
+    } catch (err) {
+      return { refreshed: false, reason: 'context-changed', error: err?.message || String(err) };
+    }
+    if (!await isNonProductionAdmin(active.scope, active.baseUrl)) {
+      return { refreshed: false, reason: 'production' };
+    }
+
+    const currentState = await commonNs.token.getToken(active.scope);
+    const currentToken = cleanBearer(currentState?.token);
+    if (!currentToken) {
+      return { refreshed: false, reason: 'no-token' };
+    }
+    if (!force && !isTokenExpiringSoon(currentToken)) {
+      return { refreshed: false, reason: 'fresh', token: currentToken, state: currentState };
+    }
+
+    const creds = await resolveMatchingAdminCredentials(active);
+    if (!creds) {
+      return { refreshed: false, reason: 'no-credentials', token: currentToken, state: currentState };
+    }
+
+    const flightKey = `admin:${active.scope.storageId}:${active.sessionId}:${active.baseUrl}`;
+    const cleanFailed = cleanBearer(failedToken);
+
+    return singleFlight(flightKey, async () => {
+      let latestActive;
+      try {
+        latestActive = await env.capture({
+          scope: active.scope,
+          sessionId: active.sessionId,
+          baseUrl: active.baseUrl,
+        });
+      } catch (err) {
+        return { refreshed: false, reason: 'context-changed', error: err?.message || String(err) };
+      }
+      if (!await isNonProductionAdmin(latestActive.scope, latestActive.baseUrl)) {
+        return { refreshed: false, reason: 'production' };
+      }
+
+      const latestState = await commonNs.token.getToken(latestActive.scope);
+      const latestToken = cleanBearer(latestState?.token);
+      if (!latestToken) {
+        return { refreshed: false, reason: 'no-token' };
+      }
+      if (cleanFailed && latestToken !== cleanFailed) {
+        return { refreshed: true, token: latestToken, state: latestState };
+      }
+      if (!force && !isTokenExpiringSoon(latestToken)) {
+        return { refreshed: false, reason: 'fresh', token: latestToken, state: latestState };
+      }
+
+      const latestCreds = await resolveMatchingAdminCredentials(latestActive);
+      if (!latestCreds) {
+        return { refreshed: false, reason: 'no-credentials', token: latestToken, state: latestState };
+      }
+      const key = await pauseKey('admin', { ...latestCreds, siteUrl: latestActive.baseUrl }, latestActive.sessionId);
+      const latestBlocked = await readPause(key);
+      if (latestBlocked) {
+        return {
+          ...blockedResult(latestBlocked.reason),
+          token: latestToken,
+          state: latestState,
+        };
+      }
+
+      if (typeof ns.api?.silentRelogin !== 'function') {
+        return { refreshed: false, reason: 'api-unavailable', token: latestToken, state: latestState };
+      }
+
+      const relogin = await ns.api.silentRelogin({
+        account: latestCreds.account,
+        password: latestCreds.password,
+        baseUrl: latestActive.baseUrl,
+        scope: latestActive.scope,
+        sessionId: latestActive.sessionId,
+      });
+
+      if (!relogin?.ok) {
+        await recordFailure(key, relogin);
+        if (relogin?.requiresVerification) {
+          return {
+            refreshed: false,
+            requiresVerification: true,
+            blocked: true,
+            reason: 'requires-verification',
+            token: latestToken,
+            state: latestState,
+          };
+        }
+        if (relogin?.authRejected) {
+          return {
+            refreshed: false,
+            blocked: true,
+            authRejected: true,
+            reason: 'auth-rejected',
+            error: relogin.error,
+            token: latestToken,
+            state: latestState,
+          };
+        }
+        return {
+          refreshed: false,
+          reason: relogin?.reason || 'login-failed',
+          error: relogin?.error,
+          token: latestToken,
+          state: latestState,
+        };
+      }
+
+      try {
+        await env.capture({
+          scope: latestActive.scope,
+          sessionId: latestActive.sessionId,
+          baseUrl: latestActive.baseUrl,
+        });
+        const saved = await commonNs.token.refreshTokenInPlace(
+          {
+            token: relogin.token,
+            expectedToken: latestState.token,
+            siteToken: relogin.siteToken,
+            userInfo: relogin.userInfo ?? latestState.userInfo ?? null,
+            baseUrl: latestActive.baseUrl,
+            account: latestCreds.account,
+            updatedAt: Date.now(),
+          },
+          latestActive.scope,
+          latestActive.sessionId,
+        );
+        return { refreshed: true, token: saved.token, state: saved };
+      } catch (err) {
+        return {
+          refreshed: false,
+          reason: 'context-changed',
+          error: err?.message || String(err),
+          token: latestToken,
+          state: latestState,
+        };
+      }
+    });
+  }
+
+  async function refreshClientSession(context, sessionUser, failedAiToken, targetOrigin = context?.origin) {
+    const cleanFailed = cleanBearer(failedAiToken);
+    if (!cleanFailed || !await isNonProductionSiteUrl(targetOrigin)) return null;
+    if (!await isNonProductionAdmin(context?.scope, context?.baseUrl)) return null;
+    const tenantId = String(sessionUser?.tenantId || '').trim();
+    const id = String(sessionUser?.id || '').trim();
+    if (!tenantId || !id) return null;
+    if (typeof ns.quickLogin?.resolveUserSession !== 'function') return null;
+
+    const sessionId = context.sessionId ?? context.adminSessionId ?? '';
+    const flightKey = `client:${context.scope.storageId}:${sessionId}:${tenantId}:${id}`;
+
+    return singleFlight(flightKey, async () => {
+      try {
+        await commonNs.adminEnvironment?.capture?.({
+          scope: context.scope,
+          sessionId,
+          baseUrl: context.baseUrl,
+        });
+      } catch (_) {
+        return null;
+      }
+
+      const cached = recentClientSessions.get(flightKey);
+      if (
+        cached &&
+        Date.now() - cached.at < CLIENT_SESSION_COALESCE_MS &&
+        cached.aiToken && await isNonProductionSiteUrl(cached.origin) &&
+        cached.aiToken !== cleanFailed &&
+        !isTokenExpiringSoon(cached.aiToken)
+      ) {
+        return { origin: cached.origin, aiToken: cached.aiToken };
+      }
+
+      try {
+        const resolved = await ns.quickLogin.resolveUserSession({
+          tenantId,
+          id,
+          industry: sessionUser.industry ?? 1,
+          scope: context.scope,
+          adminSessionId: sessionId,
+          cacheRevision: context.cacheRevision,
+        });
+        const newToken = cleanBearer(resolved?.aiToken);
+        const newOrigin = String(resolved?.origin || '').replace(/\/+$/, '');
+        if (!newToken || !await isNonProductionSiteUrl(newOrigin)) return null;
+        recentClientSessions.set(flightKey, { origin: newOrigin, aiToken: newToken, at: Date.now() });
+        return { origin: newOrigin, aiToken: newToken };
+      } catch (_) {
+        return null;
+      }
+    });
+  }
+
+  async function ensureFreshOtherToken({ siteUrl, account, force = false, failedToken = '' } = {}) {
+    const otherLogin = ns.otherLogin;
+    if (!otherLogin?.getCredentials || !otherLogin?.getToken || !otherLogin?.silentRefreshToken) {
+      return { refreshed: false, reason: 'unavailable' };
+    }
+    const creds = await otherLogin.getCredentials({ storedOnly: true });
+    const tokenState = await otherLogin.getToken();
+    const targetSiteUrl = otherLogin.normalizeSiteUrl(siteUrl || tokenState.siteUrl || creds.siteUrl);
+    if (!await isNonProductionSiteUrl(targetSiteUrl)) {
+      return { refreshed: false, reason: 'production' };
+    }
+
+    const currentToken = cleanBearer(tokenState?.token);
+    if (!currentToken) {
+      return { refreshed: false, reason: 'no-token' };
+    }
+    if (tokenState.manual === true) {
+      return { refreshed: false, reason: 'manual-token', token: currentToken, state: tokenState };
+    }
+    if (
+      !creds.account ||
+      !creds.password ||
+      targetSiteUrl !== creds.siteUrl ||
+      !tokenState.siteUrl ||
+      tokenState.siteUrl !== targetSiteUrl ||
+      tokenState.account !== creds.account ||
+      (account != null && String(account).trim() !== creds.account)
+    ) {
+      return { refreshed: false, reason: 'no-credentials', token: currentToken, state: tokenState };
+    }
+
+    if (!force && !isTokenExpiringSoon(currentToken)) {
+      return { refreshed: false, reason: 'fresh', token: currentToken, state: tokenState };
+    }
+
+    const flightKey = `other:${targetSiteUrl}:${creds.account}`;
+    const cleanFailed = cleanBearer(failedToken);
+
+    return singleFlight(flightKey, async () => {
+      const key = await pauseKey('other', creds);
+      const paused = await readPause(key);
+      if (paused) return blockedResult(paused.reason);
+      const latestTokenState = await otherLogin.getToken();
+      const latestToken = cleanBearer(latestTokenState?.token);
+      if (!latestToken) return { refreshed: false, reason: 'no-token' };
+      if (cleanFailed && latestToken !== cleanFailed) {
+        return { refreshed: true, token: latestToken, state: latestTokenState };
+      }
+      if (!force && !isTokenExpiringSoon(latestToken)) {
+        return { refreshed: false, reason: 'fresh', token: latestToken, state: latestTokenState };
+      }
+
+      const result = await otherLogin.silentRefreshToken({ siteUrl: targetSiteUrl, account: creds.account });
+      if (!result?.ok) {
+        await recordFailure(key, result);
+        return {
+          refreshed: false,
+          blocked: Boolean(result?.authRejected || result?.requiresVerification),
+          requiresVerification: Boolean(result?.requiresVerification),
+          authRejected: Boolean(result?.authRejected),
+          reason: result?.reason || 'refresh-failed',
+          error: result?.error,
+          token: latestToken,
+          state: latestTokenState,
+        };
+      }
+      return { refreshed: true, token: result.token, state: result };
+    });
+  }
+
+  async function ensureFreshAppToken(options = {}) {
+    const appLogin = ns.appLogin;
+    if (!appLogin?.silentRefreshStoredToken) {
+      return { refreshed: false, reason: 'unavailable' };
+    }
+    const isRelations = options.source === 'relations';
+    if (isRelations) {
+      if (!await isNonProductionAdmin(options.scope, options.baseUrl)) {
+        return { refreshed: false, reason: 'production' };
+      }
+    }
+
+    const flightKey = isRelations
+      ? `app:relations:${options.scope.storageId}:${options.adminSessionId || options.sessionId || ''}`
+      : 'app:independent';
+
+    return singleFlight(flightKey, async () => {
+      const credKey = isRelations
+        ? commonNs.adminEnvironment.key('relations:appLoginCredentials', options.scope)
+        : 'appLoginCredentials';
+      const creds = (await readStorage(credKey))[credKey];
+      if (!creds?.password || !creds.siteUrl || !creds.account) return { refreshed: false, reason: 'no-credentials' };
+      const key = await pauseKey(isRelations ? 'relations' : 'app', creds);
+      const paused = await readPause(key);
+      if (paused) return blockedResult(paused.reason);
+      const result = await appLogin.silentRefreshStoredToken(options);
+      if (!result?.ok) {
+        await recordFailure(key, result);
+        return {
+          refreshed: false,
+          blocked: Boolean(result?.authRejected || result?.requiresVerification),
+          requiresVerification: Boolean(result?.requiresVerification),
+          authRejected: Boolean(result?.authRejected),
+          reason: result?.reason || 'refresh-failed',
+          error: result?.error,
+        };
+      }
+      return { refreshed: true, token: result.token, state: result };
+    });
+  }
+
+  async function keepAliveSweep() {
+    if (ns.ready) {
+      try { await ns.ready; } catch (_) {}
+    }
+    const summary = { admin: null, other: null, app: null, relationApp: null };
+
+    // 1. Admin Token（仅限 test 非生产环境）
+    try {
+      const scope = commonNs.adminEnvironment?.current?.();
+      if (scope && scope.environment === 'test') {
+        const active = await commonNs.adminEnvironment.capture({ scope }).catch(() => null);
+        if (active && await isNonProductionAdmin(active.scope, active.baseUrl)) {
+          summary.admin = await ensureFreshAdminToken(active, { force: false });
+        }
+      }
+    } catch (err) {
+      summary.admin = { refreshed: false, reason: 'error', error: err?.message || String(err) };
+    }
+
+    // 2. 高校直达 otherLoginToken（仅非生产站点 & 临近过期）
+    try {
+      if (ns.otherLogin?.getToken) {
+        const tokenState = await ns.otherLogin.getToken();
+        const rawToken = cleanBearer(tokenState?.token);
+        if (rawToken && isTokenExpiringSoon(rawToken)) {
+          summary.other = await ensureFreshOtherToken({
+            siteUrl: tokenState.siteUrl,
+            account: tokenState.account,
+            force: false,
+          });
+        }
+      }
+    } catch (err) {
+      summary.other = { refreshed: false, reason: 'error', error: err?.message || String(err) };
+    }
+
+    // 3. 独立 APP appLoginToken（仅非生产站点 & 临近过期）
+    try {
+      if (ns.appLogin?.getToken && ns.appLogin?.silentRefreshStoredToken) {
+        const tokenState = await ns.appLogin.getToken();
+        const rawToken = cleanBearer(tokenState?.token);
+        if (rawToken && isTokenExpiringSoon(rawToken)) {
+          summary.app = await ensureFreshAppToken({ force: false });
+        }
+      }
+    } catch (err) {
+      summary.app = { refreshed: false, reason: 'error', error: err?.message || String(err) };
+    }
+
+    // 4. 关系页 test 环境 APP token（仅 test 非生产环境 & 临近过期）
+    try {
+      const scope = commonNs.adminEnvironment?.current?.();
+      if (scope && scope.environment === 'test' && ns.appLogin?.silentRefreshStoredToken) {
+        const active = await commonNs.adminEnvironment.capture({ scope }).catch(() => null);
+        if (active && await isNonProductionAdmin(active.scope, active.baseUrl)) {
+          const relTokenKey = commonNs.adminEnvironment.key('relations:appLoginToken', active.scope);
+          const stored = (await readStorage(relTokenKey))[relTokenKey];
+          const rawToken = cleanBearer(stored?.token);
+          if (rawToken && isTokenExpiringSoon(rawToken)) {
+            summary.relationApp = await ensureFreshAppToken({
+              source: 'relations',
+              scope: active.scope,
+              adminSessionId: active.sessionId,
+              baseUrl: active.baseUrl,
+              force: false,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      summary.relationApp = { refreshed: false, reason: 'error', error: err?.message || String(err) };
+    }
+
+    return summary;
+  }
+
+  function setupKeepAliveAlarm() {
+    if (typeof chrome === 'undefined' || !chrome.alarms) return false;
+    if (!alarmListenerBound && chrome.alarms.onAlarm?.addListener) {
+      alarmListenerBound = true;
+      chrome.alarms.onAlarm.addListener((alarm) => {
+        if (alarm?.name === KEEP_ALIVE_ALARM) {
+          return keepAliveSweep().catch((err) => {
+            console.warn('[内部开发工具箱] Token 定时保活失败:', err?.message || err);
+          });
+        }
+      });
+    }
+    try {
+      let handled = false;
+      const ensureCreated = (existing) => {
+        if (handled) return;
+        handled = true;
+        if (!existing) {
+          chrome.alarms.create?.(KEEP_ALIVE_ALARM, { periodInMinutes: KEEP_ALIVE_PERIOD_MINUTES });
+        }
+      };
+      if (typeof chrome.alarms.get === 'function') {
+        const maybePromise = chrome.alarms.get(KEEP_ALIVE_ALARM, (alarm) => {
+          if (chrome.runtime?.lastError) {
+            ensureCreated(null);
+            return;
+          }
+          ensureCreated(alarm);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(ensureCreated, () => ensureCreated(null));
+        }
+      } else {
+        chrome.alarms.create?.(KEEP_ALIVE_ALARM, { periodInMinutes: KEEP_ALIVE_PERIOD_MINUTES });
+      }
+    } catch (err) {
+      console.warn('[内部开发工具箱] 注册 Token 保活定时器失败:', err?.message || err);
+    }
+    return true;
+  }
+
+  ns.tokenRefresh = {
+    KEEP_ALIVE_ALARM,
+    KEEP_ALIVE_PERIOD_MINUTES,
+    DEFAULT_BUFFER_MS,
+    isNonProductionAdmin,
+    isNonProductionSiteUrl,
+    isProductionOrigin: async url => !await isNonProductionSiteUrl(url),
+    parseJwtClaims,
+    isTokenExpiringSoon,
+    isAuthFailureResponse, loginFailure, pauseOtherReplay,
+    ensureFreshAdminToken,
+    refreshClientSession,
+    ensureFreshOtherToken,
+    ensureFreshAppToken,
+    keepAliveSweep,
+    setupKeepAliveAlarm,
+    clearBlocked,
+    resetState,
   };
 })();
 
@@ -7522,25 +9327,19 @@ if (typeof module !== 'undefined' && module.exports) {
         return { ok: false, error: 'tabId required' };
       }
 
-      // 向 content script 请求日志
-      const logResult = await new Promise((resolve) => {
-        chrome.tabs.sendMessage(tabId, { type: 'GET_REQUEST_LOG' }, (response) => {
-          if (chrome.runtime?.lastError) {
-            // Tab 未加载 content script（页面在扩展安装/重载前就已打开，或 URL 不匹配）
-            // 显式标记 csReady:false，让 Panel 提示刷新，而非显示为"暂无记录"
-            resolve({ ok: true, requests: [], csReady: false, reason: 'no_content_script' });
-            return;
-          }
-          // response 为空也视为 content script 未就绪
-          if (!response) {
-            resolve({ ok: true, requests: [], csReady: false, reason: 'no_response' });
-            return;
-          }
-          resolve({ ok: true, requests: response.requests || [], csReady: true });
-        });
-      });
-
-      return logResult;
+      const missing = { ok: true, requests: [], csReady: false, reason: 'no_content_script' };
+      const main = () => chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+      const frame = await main();
+      if (!frame?.documentId || frame.documentLifecycle !== 'active') return missing;
+      const log = await chrome.tabs.sendMessage(tabId, { type: 'GET_REQUEST_LOG' },
+        { documentId: frame.documentId }).catch(() => null);
+      const current = await main();
+      if (!log?.ok || current?.documentId !== frame.documentId || current.url !== frame.url ||
+          current.documentLifecycle !== 'active') return missing;
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.url !== frame.url || tab.pendingUrl) return missing;
+      return { ok: true, requests: log.requests || [], csReady: true,
+        documentId: frame.documentId, windowId: tab.windowId };
     } catch (err) {
       return { ok: false, error: err.message };
     }
@@ -8520,6 +10319,10 @@ if (typeof module !== 'undefined' && module.exports) {
       world: 'MAIN',
       files: ['mock-hook.js'],
     });
+    // 查服务的规则仅装入主帧隔离环境。失败时保留原有模拟功能。
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] }, world: 'ISOLATED', files: ['devtools/service-routes.js'],
+    }).catch(() => {});
     // hook 装好后，把当前项目的规则同步给 content script → 页面主上下文
     try {
       const rules = commonNs.mockStorage ? await commonNs.mockStorage.getMockRules() : [];
@@ -8539,6 +10342,7 @@ if (typeof module !== 'undefined' && module.exports) {
     console.log('[内部开发工具箱] Background 初始化完成，当前项目:', commonNs.currentProject.getName());
   })();
   ns.ready.catch((err) => console.error('[内部开发工具箱] Background 初始化失败:', err));
+  ns.tokenRefresh?.setupKeepAliveAlarm?.();
 
   // 以输入时间区分各侧栏的版本。异步保存返回时再检查一次，旧请求不得覆盖后来的编辑。
   const tokenEdits = new Map();
@@ -8564,6 +10368,12 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function tokenError(error) {
     return { ok: false, error: error.message, ...(error.conflict ? { conflict: true } : {}) };
+  }
+
+  function clientApiReply(res) {
+    return res && typeof res === 'object' && res._refreshedSession
+      ? { ok: true, res, _refreshedSession: res._refreshedSession }
+      : { ok: true, res };
   }
 
   function handleMessage(msg, _sender, sendResponse) {
@@ -8610,6 +10420,27 @@ if (typeof module !== 'undefined' && module.exports) {
       ns.adminTokenInjection
         .injectStoredToken(msg.payload)
         .then((result) => sendResponse({ ok: true, ...result }))
+        .catch((err) => sendResponse({ ok: false, error: err.message }));
+      return true;
+    }
+
+    if (msg.type === 'REFRESH_ADMIN_TOKEN_SILENT') {
+      const scope = msg.payload?.scope;
+      const baseUrl = msg.payload?.baseUrl || commonNs.currentProject?.getBaseUrl?.() || '';
+      if (!ns.tokenRefresh || scope?.environment !== 'test') {
+        sendResponse({ ok: true, refreshed: false });
+        return true;
+      }
+      ns.tokenRefresh
+        .ensureFreshAdminToken(
+          { scope, sessionId: msg.payload?.adminSessionId, baseUrl },
+          { force: Boolean(msg.payload?.force), failedToken: msg.payload?.failedToken || '' },
+        )
+        .then((result) => sendResponse({
+          ok: true,
+          refreshed: Boolean(result?.refreshed),
+          ...(result?.refreshed && result?.token ? { token: result.token } : {}),
+        }))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -8680,7 +10511,7 @@ if (typeof module !== 'undefined' && module.exports) {
       }
       Promise.resolve()
         .then(() => ns.tenantApi.fetchOtherAppList(msg.payload))
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -8688,7 +10519,7 @@ if (typeof module !== 'undefined' && module.exports) {
     if (msg.type === 'FETCH_TEACHERS' && ns.tenantApi) {
       ns.tenantApi
         .fetchTeacherPage(msg.payload)
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -8696,7 +10527,7 @@ if (typeof module !== 'undefined' && module.exports) {
     if (msg.type === 'FETCH_STUDENTS' && ns.tenantApi) {
       ns.tenantApi
         .fetchStudentPage(msg.payload)
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -8708,7 +10539,7 @@ if (typeof module !== 'undefined' && module.exports) {
       }
       Promise.resolve()
         .then(() => ns.tenantApi.fetchSemesterPage(msg.payload))
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -8716,7 +10547,7 @@ if (typeof module !== 'undefined' && module.exports) {
     if (msg.type === 'FETCH_TEACHER_DETAIL' && ns.tenantApi) {
       ns.tenantApi
         .fetchTeacherDetail(msg.payload)
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -8724,7 +10555,7 @@ if (typeof module !== 'undefined' && module.exports) {
     if (msg.type === 'FETCH_SCHOOL_DEPT_TREE' && ns.tenantApi) {
       ns.tenantApi
         .fetchSchoolDeptTree(msg.payload)
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -8736,7 +10567,7 @@ if (typeof module !== 'undefined' && module.exports) {
       }
       Promise.resolve()
         .then(() => ns.tenantApi.fetchClassTeachers(msg.payload))
-        .then((res) => sendResponse({ ok: true, res }))
+        .then((res) => sendResponse(clientApiReply(res)))
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
@@ -8817,7 +10648,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
     if (msg.type === 'OTHER_SAVE_TOKEN' && ns.otherLogin) {
       ns.otherLogin
-        .saveToken(msg.payload?.token || '', msg.payload?.user || null, msg.payload)
+        .saveToken(msg.payload?.token || '', msg.payload?.user || null, { ...msg.payload, manual: true })
         .then((state) => sendResponse({ ok: true, ...state }))
         .catch((err) => sendResponse(tokenError(err)));
       return true;
@@ -8869,7 +10700,7 @@ if (typeof module !== 'undefined' && module.exports) {
         APP_GET_CREDENTIALS: (p) => ns.appLogin.getCredentials(p),
         APP_SAVE_CREDENTIALS: (p) => ns.appLogin.saveCredentials(p || {}),
         APP_GET_TOKEN: () => ns.appLogin.getToken(),
-        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null, null, p),
+        APP_SAVE_TOKEN: (p) => ns.appLogin.saveToken(p?.token || '', p?.user || null, null, { ...p, manual: true }),
         APP_CLEAR_TOKEN: (p) => ns.appLogin.clearToken({ checkEdit: p?.checkEdit, checkStored: p?.checkStored }),
         APP_GET_HISTORY: async () => ({ records: await ns.appLogin.getHistory() }),
         APP_DELETE_HISTORY: (p) => ns.appLogin.deleteHistory(p),
@@ -8957,6 +10788,12 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     if (msg.type === 'GET_REQUEST_LOG' && commonNs.mockHandler) {
+      if (_sender.id !== chrome.runtime.id || _sender.url !== chrome.runtime.getURL('devtools/panel.html') ||
+          (_sender.tab && _sender.tab.url !== _sender.url) || (_sender.frameId != null && _sender.frameId !== 0) ||
+          (_sender.origin && _sender.origin !== 'chrome-extension://' + chrome.runtime.id)) {
+        sendResponse({ ok: false, error: '请从开发者工具读取接口日志' });
+        return true;
+      }
       commonNs.mockHandler
         .handleGetRequestLog(msg)
         .then((result) => sendResponse(result))
@@ -9082,7 +10919,7 @@ if (typeof module !== 'undefined' && module.exports) {
     return false;
   }
 
-  const adminActions = new Set(['LOGIN_API', 'VERIFY_LOGIN_API', 'APPLY_ADMIN_LOGIN_HISTORY', 'INJECT_ADMIN_TOKEN']);
+  const adminActions = new Set(['LOGIN_API', 'VERIFY_LOGIN_API', 'APPLY_ADMIN_LOGIN_HISTORY', 'INJECT_ADMIN_TOKEN', 'REFRESH_ADMIN_TOKEN_SILENT']);
   const relationActions = new Set(['SAVE_CLOSING_QUERY', 'QUICK_LOGIN', 'RESOLVE_USER_SESSION', 'OPEN_LOGIN_URL',
     'GET_QUICK_LOGIN_RECENT', 'DELETE_QUICK_LOGIN_RECENT']);
 
@@ -9100,8 +10937,13 @@ if (typeof module !== 'undefined' && module.exports) {
     const relation = relationActions.has(msg.type) || msg.type.startsWith('FETCH_') || payload.source === 'relations';
     if (relation || adminActions.has(msg.type)) {
       const context = await env.assertMessage(msg);
+      if (msg.type === 'REFRESH_ADMIN_TOKEN_SILENT' &&
+          !await ns.tokenRefresh?.isNonProductionAdmin(context.scope, context.baseUrl)) {
+        return reply({ ok: true, refreshed: false });
+      }
       payload.scope = context.scope;
       payload.adminSessionId = context.sessionId;
+      if (payload.source === 'relations') payload.baseUrl = context.baseUrl;
       if (relation) {
         payload.cacheRevision ??= msg.cacheRevision;
         if (typeof payload.cacheRevision !== 'string' ||
@@ -9138,4996 +10980,80 @@ if (typeof module !== 'undefined' && module.exports) {
 })();
 
 ;
-(() => {
-  // src/kubesphere/mate/defaults.ts
-  var ORIGIN = "https://kubesphere.hwzxs.com";
-  function normalizeOpenMode(value) {
-    return value === "popup" || value === "window" ? value : "dock";
+(()=>{var xe="https://kubesphere.hwzxs.com";function Yu(e){return e==="popup"||e==="window"?e:"dock"}function jo(e){let t=n=>({sonar:n?.sonar===!0,semgrep:n?.semgrep===!0});return{deploy:t(e?.deploy),package:t(e?.package)}}var se={enabled:!0,minutes:5,notifyOnExpiry:!0,minMinutes:1,maxMinutes:1440,retryDelaysMs:[3e3,15e3,6e4],recoveryOffsetsMs:[3e3,15e3,3e4],historyMs:1440*6e4},Qu={workspace:"learnking-pre",cluster:"learnking-pre",projectId:"anxun-aijnprv",project:"\u9884\u751F\u4EA7\u73AF\u5883-AI\u6559\u80B2\u7248"},ag={workspace:"learnking-pre",cluster:"learnking-pre",projectId:"zhiquelpw5x",project:"\u9884\u751F\u4EA7-\u77E5\u96C0"},$=Qu.cluster,q="learnking-test",ye="prd-cluster",Uo="learnking-pro",Nr=[Qu,ag];function dt(e,t){return[e.cluster,e.projectId,t].join(":")}var I={timeout:18e3,permissionTimeout:1e4,permissionAttempt:4e3,permissionRetryDelay:350,evidenceTimeout:35e3,logMaxBytes:4*1024*1024,logMaxPages:8,loginEntryWait:8e3,panelPoll:1e4,alarmMinutes:1,pageSize:50,concurrency:4,historyLimit:30,prepareTimeout:45e3,catalogTimeout:9e4,readinessTimeout:10*6e4,reconcileWindow:18e4,latestTtl:6e4,branchHistoryLimit:20,branchStageLimit:3,branchLookupTimeout:4e3,previewTtl:3e5,catalogTtl:15*6e4};var h=class extends Error{constructor(n,r=0){super(n);this.code=r}code};function We(e){return e instanceof h?e.message:"\u672A\u80FD\u786E\u8BA4 KubeSphere \u54CD\u5E94\uFF0C\u8BF7\u67E5\u770B\u539F\u751F\u9875\u9762\u5E76\u5237\u65B0"}async function Oe(e,t){let n=[],r=0;return await Promise.all(Array.from({length:Math.min(e.length,I.concurrency)},async()=>{for(;r<e.length;){let i=r++;n[i]=await t(e[i],i)}})),n}function w(e){return e&&typeof e=="object"&&!Array.isArray(e)?e:{}}function N(e){return typeof e=="string"?e:""}async function z(e){let t=new TextEncoder().encode(JSON.stringify(e)),n=await crypto.subtle.digest("SHA-256",t);return Array.from(new Uint8Array(n),r=>r.toString(16).padStart(2,"0")).join("")}var cg=["resource-status","revision-control","monitors","env","events"];function H(e){return[e.cluster,e.namespace,e.kind,e.name].join(":")}function A(e){return typeof e=="string"&&e.length<=253&&e.split(".").every(t=>/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(t))}function dn(e){if(!A(e))throw new Error("\u96C6\u7FA4\u3001\u9879\u76EE\u6216\u8D44\u6E90\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u68C0\u67E5\u540D\u79F0\u548C\u8DEF\u5F84");return e}function Dr({cluster:e,workspace:t}){if(!A(e)||!A(t))throw new h("\u96C6\u7FA4\u6216\u4F01\u4E1A\u7A7A\u95F4\u6807\u8BC6\u65E0\u6548",400);return"/kapis/clusters/"+e+"/tenant.kubesphere.io/v1alpha2/workspaces/"+t+"/devops"}function Xu(e){return`${xe}/${dn(e.workspace)}/clusters/${dn(e.cluster)}/devops/${dn(e.projectId)}/pipelines/${dn(e.pipeline)}`}function Ei(e,t="pipeline"){return`${Xu(e)}/${t==="activity"?"activity":"pipeline"}`}function $o(e,t){return`${Xu(e)}/run/${dn(t)}`}function ug(e){if(e!=="deployments"&&e!=="statefulsets"&&e!=="daemonsets")throw new Error("\u5DE5\u4F5C\u8D1F\u8F7D\u7C7B\u578B\u65E0\u6548\uFF0C\u8BF7\u9009\u62E9\u90E8\u7F72\u3001\u6709\u72B6\u6001\u526F\u672C\u96C6\u6216\u5B88\u62A4\u8FDB\u7A0B\u96C6");return e}function Lr(e,t="resource-status"){if(!cg.includes(t))throw new Error("\u5DE5\u4F5C\u8D1F\u8F7D\u9875\u9762\u7C7B\u578B\u65E0\u6548");let{cluster:n,namespace:r,kind:i,name:o}=e;return`${xe}/clusters/${dn(n)}/projects/${dn(r)}/${ug(i)}/${dn(o)}/${t}`}function Na(e,t){let n=new Map;for(let r of[...e,...t]){let i=dt(r,r.pipeline),o=n.get(i);if(!o){n.set(i,{...r,id:i});continue}!o.repository&&r.repository&&(o.repository=r.repository),!o.workload&&!o.workloadMode&&(r.workload||r.workloadMode)&&(o.workload=r.workload,o.workloadMode=r.workloadMode)}return[...n.values()]}function Oa(e,t){let n=new Map;for(let r of e){let i=t(r);n.set(i,n.has(i)?null:r)}return n}function Da(e,t){let n=Oa(t,i=>i.cluster+":"+i.name),r=Oa(t,i=>i.cluster+":"+i.name+":"+i.namespace);return e.map(i=>{if(i.workloadMode==="none"||i.workload&&!i.workloadMode)return i;let o=i.cluster+":"+i.pipeline,s=i.namespace?r.get(o+":"+i.namespace):n.get(o);return{...i,workloadMode:"auto",workload:s??void 0}})}function Zu(e){return typeof e=="string"&&/^[\p{L}\p{N} _.()（）-]{1,200}$/u.test(e)&&!!e.trim()}function Ct(e){return`${e.cluster}:${e.projectId}`}var lt="ks.watch.v1",dg=[30,60,120,240,480],Ma={changed:"\u8FD0\u884C\u7248\u672C\u53D8\u5316",short:"\u5B9E\u4F8B\u6301\u7EED\u4E0D\u8DB3",recovered:"\u5B9E\u4F8B\u5DF2\u6062\u590D"},lg={denied:"\u65E0\u6743\u8BFB\u53D6\u8BE5\u9879",timeout:"\u6838\u5BF9\u8D85\u65F6",changed:"\u6765\u6E90\u3001\u8D1F\u8F7D\u6807\u8BC6\u6216\u5BB9\u5668\u5DF2\u53D8\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",evidence:"\u5B9E\u4F8B\u6570\u6216\u8FD0\u884C\u6458\u8981\u7F3A\u5931\u3001\u51B2\u7A81\u6216\u4ECD\u5728\u5207\u6362",unavailable:"\u6682\u65F6\u65E0\u6CD5\u6838\u5B9E"},Ot=e=>typeof e=="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(e),ed=e=>typeof e=="string"&&/^[a-zA-Z0-9_-]{1,128}$/.test(e),Nt=(e,t)=>Object.keys(e).every(n=>t.split(" ").includes(n));function td(e,t){if(!e||!t||!Nt(e,"id pipeline pipelineUid workspace projectId cluster repository repositoryHost")||!Nt(t,"cluster namespace name uid kind container")||!ed(t.uid)||!ed(e.pipelineUid)||![e.workspace,e.projectId,e.pipeline,t.namespace,t.name,t.container].every(A)||t.namespace.length>63||t.namespace.includes(".")||t.kind!=="deployments"||![$,q,ye].includes(t.cluster)||(t.cluster===ye?e.cluster!==ye||e.workspace!==Uo:e.cluster!==$)||e.id!==dt({...e,project:""},e.pipeline)||typeof e.repositoryHost!="string"||typeof e.repository!="string")return!1;let[n,r,...i]=e.repositoryHost.split(":");return A(n)&&!i.length&&(r===void 0||/^[1-9]\d{0,4}$/.test(r)&&Number(r)<=65535)&&e.repository.length<=512&&e.repository.includes("/")&&e.repository.split("/").every(o=>/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(o))}function nd(e){let t=e,n="expectedSubject expectedEpoch action";if(typeof t.expectedSubject!="string"||!/^[a-f0-9]{64}$/.test(t.expectedSubject)||typeof t.expectedEpoch!="string"||!t.expectedEpoch.trim()||t.expectedEpoch.length>128)return!1;switch(t.action){case"list":return Nt(t,n);case"refresh":return Ot(t.id)&&Nt(t,n+" id automatic")&&(!Object.hasOwn(t,"automatic")||t.automatic===!0);case"stop":return Ot(t.id)&&Ot(t.revision)&&Nt(t,n+" id revision");case"start":case"update":return typeof t.desktop!="boolean"||!dg.includes(t.minutes)?!1:t.action==="start"?Nt(t,n+" source target minutes desktop confirmed")&&t.confirmed===!0&&td(t.source,t.target):Nt(t,n+" id revision minutes desktop")&&Ot(t.id)&&Ot(t.revision);default:return!1}}function Ci(e,t){return Object.keys(e).every(n=>e[n]===t[n])}var Qn=e=>Number.isSafeInteger(e)&&e>=0;function La(e,t=!1){return!!e&&Nt(e,"digest at ready available desired"+(t?" event":""))&&typeof e.digest=="string"&&/^sha256:[a-f0-9]{64}$/.test(e.digest)&&Qn(e.at)&&Qn(e.ready)&&Qn(e.available)&&Qn(e.desired)&&e.desired>0&&e.available<=e.ready&&e.ready<=e.desired}function rd(e,t=!1){return!!e&&Nt(e,"id revision source target desktop expires checked first last issue lowSince short events notificationFailed"+(t?" subject seen":""))&&Ot(e.id)&&Ot(e.revision)&&Qn(e.expires)&&Qn(e.checked)&&typeof e.desktop=="boolean"&&td(e.source,e.target)&&Array.isArray(e.events)&&e.events.length<=12&&e.events.every(n=>La(n,!0)&&typeof n.event=="string"&&Object.hasOwn(Ma,n.event))&&(e.issue===void 0||typeof e.issue=="string"&&Object.hasOwn(lg,e.issue))&&(e.short===void 0||e.short===!0)&&(e.lowSince===void 0||Qn(e.lowSince))&&(e.notificationFailed===void 0||typeof e.notificationFailed=="boolean")&&(e.first===void 0&&e.last===void 0&&!!e.issue||!!e.first&&!!e.last&&La(e.first)&&La(e.last))}var Ke={deployments:"Deployment",statefulsets:"StatefulSet",daemonsets:"DaemonSet",cronjobs:"CronJob"},fg=[$,q,ye],_o=e=>typeof e=="string"&&fg.includes(e),id=e=>!!e&&typeof e=="object"&&!Array.isArray(e)&&Object.prototype.toString.call(e)==="[object Object]"&&(!Object.getPrototypeOf(e)||Object.getPrototypeOf(Object.getPrototypeOf(e))===null),Ko=(e,t)=>Object.keys(e).every(n=>t.includes(n)),Mr=e=>typeof e=="string"&&/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(e),Xn=e=>A(e)&&!e.includes(".")&&e.length<=63,ja=e=>typeof e.expectedSubject=="string"&&/^[a-f0-9]{64}$/.test(e.expectedSubject)&&Mr(e.expectedEpoch);function Ua(e){return id(e)&&Ko(e,["cluster","namespace","kind","name","uid"])&&_o(e.cluster)&&Xn(e.namespace)&&typeof e.kind=="string"&&Object.hasOwn(Ke,e.kind)&&A(e.name)&&Mr(e.uid)}function Oi(e){if(!id(e)||!ja(e)||"requestId"in e&&!Mr(e.requestId))return!1;let t=["expectedSubject","expectedEpoch","section","requestId"];return e.section==="cancel"?Ko(e,t)&&Mr(e.requestId):e.section==="directory"?Ko(e,[...t,"cluster","kind"])&&_o(e.cluster)&&typeof e.kind=="string"&&e.kind!=="deployments"&&Object.hasOwn(Ke,e.kind):Ko(e,[...t,"target"])&&Ua(e.target)&&(e.section==="instances"||e.section==="resources"||e.section==="events"||e.section==="network"&&e.target.kind!=="cronjobs"||e.section==="scaling"&&["deployments","statefulsets"].includes(e.target.kind))}function Ni(e,t,n,r=!0){let i=r&&["submit","release.start","release.retry"].includes(e),o=["read","sync","poll","diagnose","history","latest","packageHistory","release.read","release.storage","release.compare"].includes(e)||e.startsWith("observe.");return{step:e,category:t,message:n,possiblyAccepted:i,readRetry:o&&!["invalid","unsupported"].includes(t)}}function jr(e){return!!e&&typeof e=="object"&&!Array.isArray(e)}var Dt=(e,t)=>Object.keys(e).every(n=>!!n&&t.split(" ").includes(n)),Ur=e=>typeof e=="string"&&!!e.trim()&&e.length<=1024&&!/[\x00-\x1f]/.test(e);function Bo(e,t){return jr(e)&&t.split(" ").every(n=>Ur(e[n]))}function pg(e){if(!jr(e))return!1;switch(e.action){case"identity":return Dt(e,"action");case"pipelines":case"deployments":return Dt(e,"action cluster")&&Ur(e.cluster);case"detail":case"images":return Dt(e,"action deployment")&&Bo(e.deployment,"cluster namespace kind name")&&jr(e.deployment)&&Dt(e.deployment,"uid cluster namespace kind name generation ready desired available updated phase shortage reason images invalidTemplate observedAt")&&(e.deployment.generation===void 0||Number.isSafeInteger(e.deployment.generation))&&(e.deployment.uid===void 0||e.deployment.uid===""||Ur(e.deployment.uid));case"latest":case"history":return Dt(e,"action pipeline shared")&&(e.shared===void 0||typeof e.shared=="boolean")&&Bo(e.pipeline,"cluster workspace projectId id pipeline")&&jr(e.pipeline)&&Dt(e.pipeline,"cluster workspace projectId project namespace id pipeline alias repository repositoryHost pipelineUid workload workloadMode favorite lastUsed")&&(e.pipeline.workload===void 0||Bo(e.pipeline.workload,"cluster namespace kind name"));default:return!1}}var Ne="expectedSubject expectedEpoch",$a=Ne+" includeAccount",od={read:$a,sync:$a,poll:$a,login:"",favorite:Ne+" id favorite",latest:"id cluster",history:"id",observe:"request",preview:Ne+" ids target branch checks expectedCommits compareOnly wave",submit:"token",packageHistory:Ne+" id checks page runName expectedRun expectedSignature expectedCommit",resolve:Ne+" batchId id runName expectedStarted expectedRunName",recheck:Ne+" batchId id"},sd={"release.storage":"","release.clearCatalog":Ne+" confirmed revision","release.read":Ne,"release.choose":"","release.inspect":"repoId remote target","release.test":Ne+" binding","release.save":Ne+" binding","release.remove":"id revision","release.settings":Ne+" settingsRevision confirm","release.prepare":Ne+" id","release.start":"token","release.compare":Ne+" id revision","release.retry":Ne+" jobId confirmUnpinned","release.impact":Ne+" id revision trial","release.grants":"","release.revoke":"repoId path confirmed","release.clean":"repoId taskId createdAt confirmed"};function Fo(e,t){return jr(t)?e==="watch"?nd(t):e==="diagnose"?Oi(t):e==="release.read"?!0:e.startsWith("release.")?Object.hasOwn(sd,e)&&Dt(t,sd[e]):!Object.hasOwn(od,e)||!Dt(t,od[e])?!1:e==="observe"?pg(t.request):["read","sync","poll"].includes(e)?t.includeAccount===void 0||typeof t.includeAccount=="boolean":e==="submit"?Ur(t.token):e==="login"?!0:e==="preview"?typeof t.branch=="string"&&(!Object.hasOwn(t,"compareOnly")||t.compareOnly===!0)&&(!Object.hasOwn(t,"wave")||(t.target==="pre"||t.target==="test")&&jr(t.wave)&&Dt(t.wave,"id revision")&&Bo(t.wave,"id revision")):Ur(t.id)?e==="resolve"||e==="recheck"?Ur(t.batchId):!0:!1:!1}function Ka(e){return{limit:e,active:0,waiting:new Set}}var mg={display:Ka(I.concurrency),tracking:Ka(2),authority:Ka(2)};function Se(e,t){if(t?.aborted||!Number.isFinite(e)||Date.now()>=e)throw new h("\u8BFB\u53D6\u5DF2\u53D6\u6D88\u6216\u8D85\u65F6",408)}function _a(e,t,n,r,i){return new Promise((o,s)=>{Se(t,n);let a=mg[e],c,u=!1;function d(){u=!0,a.waiting.delete(m),c!==void 0&&clearTimeout(c),n?.removeEventListener("abort",l)}function l(){d(),s(new h("\u8BFB\u53D6\u5DF2\u53D6\u6D88\u6216\u8D85\u65F6",408))}function p(){a.active<a.limit&&a.waiting.values().next().value?.()}async function f(){d(),a.active++;try{let g=await r();return Se(t,n),g}finally{a.active--,p()}}async function m(){a.waiting.delete(m);try{if(i&&await i(),u)return p();Se(t,n),a.active<a.limit?o(f()):a.waiting.add(m)}catch(g){d(),s(g),p()}}if(a.active<a.limit)return o(f());c=setTimeout(l,Math.max(0,t-Date.now())),n?.addEventListener("abort",l,{once:!0}),a.waiting.add(m)})}function Ze(e){if(typeof e!="string"||/[\s\\?#%]/.test(e))return;let t=/^(https|ssh):\/\/(?:([a-z0-9._-]+)@)?([a-z0-9.-]+)(?::([1-9]\d{0,4}))?\/(.+)$/i.exec(e),n=/^([a-z0-9._-]+)@([a-z0-9.-]+):(.+)$/i.exec(e);if(!t&&!n)return;let r=t?.[1]?.toLowerCase()==="https";if(r&&t?.[2]||/^-/.test(t?.[2]??n?.[1]??""))return;let i=(t?.[3]??n?.[2])?.toLowerCase(),o=Number(t?.[4]),s=(t?.[5]??n?.[3])?.replace(/\.git$/i,"");if(!(!A(i)||o>65535||!s?.includes("/")||!s.split("/").every(a=>/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(a))))return{host:o&&o!==(r?443:22)?i+":"+o:i,path:s}}function zo(e){return Ze(e)?.host??null}function ln(e){return Ze(e)?.path??""}var Zn="\u8BF7\u4F7F\u7528\u4E0D\u542B\u767B\u5F55\u4FE1\u606F\u7684 HTTPS \u6216\u4EC5\u542B\u7528\u6237\u540D\u7684 SSH \u4ED3\u5E93\u5730\u5740\uFF0C\u5E76\u5728\u6D41\u6C34\u7EBF\u4E2D\u5355\u72EC\u914D\u7F6E\u51ED\u636E";function Lt(e){return e?.cluster===$&&A(e.workspace)&&A(e.projectId)&&A(e.pipeline)&&e.id===dt(e,e.pipeline)&&(e.workload===void 0||e.workload?.cluster===$)}function ke(e){if(!Lt(e))throw new h("\u90E8\u7F72\u548C\u6253\u5305\u987B\u4F7F\u7528\u9884\u751F\u4EA7\u96C6\u7FA4\u7684 DevOps \u6D41\u6C34\u7EBF\uFF0C\u8BF7\u6838\u5BF9\u670D\u52A1\u6807\u8BC6\u53CA\u5173\u8054\u8D1F\u8F7D",403)}function Ba(e){if(typeof e!="string")return;let t=/^\/kapis\/clusters\/([a-z0-9.-]+)\/devops\.kubesphere\.io\/v1alpha3\/namespaces\/([a-z0-9.-]+)\/pipelines\/([a-z0-9.-]+)\/pipelineruns$/.exec(e);if(!(!t||t[1]!==$||!A(t[2])||!A(t[3])))return[t[1],t[2],t[3]].join(":")}function Fa(e){return!!Ba(e)}function cd(e){let t=/^\/kapis\/clusters\/([^/]+)\/iam\.kubesphere\.io\/v1alpha2\/devops\/([^/]+)\/members\/([^/]+)\/roles$/.exec(e);if(t)return t[1]===$&&A(t[2])&&A(t[3]);let n=/^\/kapis\/iam\.kubesphere\.io\/v1alpha2\/workspaces\/([^/]+)\/workspacemembers\/([^/]+)\/workspaceroles$/.exec(e);return!!n&&A(n[1])&&A(n[2])}function ud(e){let t=e.matchAll(/\bwindow\.globals\s*=\s*JSON\.parse\(\s*`([^`]+)`\s*\)/g),n=t.next().value?.[1];if(!n||!t.next().done)return"";try{let r=w(JSON.parse(n));return!Object.keys(w(r.ksConfig)).length||"oauthServers"in r?"":N(w(r.user).username)}catch{return""}}function qo(e,t){return Array.isArray(e)&&e.every(n=>typeof n=="string")&&(e.includes("*")||e.includes(t))}function gg(e,t){let{apiGroups:n,verbs:r,resources:i,resourceNames:o}=w(e);return qo(n,"devops.kubesphere.io")&&qo(r,"create")&&(qo(i,"pipelines/pipelineruns")||qo(i,"*/pipelineruns"))&&(o===void 0||Array.isArray(o)&&o.every(s=>typeof s=="string")&&(!o.length||o.includes(t)))}function ad(e,t){return e.some(n=>{let r=w(n).rules;return Array.isArray(r)&&r.some(i=>gg(i,t.pipeline))})}async function dd(e,t,n,r){ke(e);let i=Math.min(n??1/0,Date.now()+I.permissionTimeout);if(Date.now()>=i)return"timeout";if(t===!0)return"pipeline";if(t===!1)return"restricted";let o=async g=>{if(Date.now()>=i)return{status:408};let y=await r(g,Math.min(i,Date.now()+I.permissionAttempt));if(y.issue==="network"||y.issue==="timeout"||[502,503,504].includes(y.status)){if(Date.now()+I.permissionRetryDelay>=i)return y;if(await new Promise(v=>setTimeout(v,I.permissionRetryDelay)),Date.now()<i)return r(g,i)}return y},s=g=>{if(Date.now()>=i||g.status===408||g.issue==="timeout")return"timeout";if(g.status===401||g.authFailure)return"session";if(g.status===403)return"restricted";if(g.status===404||g.status===405)return"unconfirmed";if(g.status!==200)return"unavailable"},a=await o("/oauth/userinfo"),c=s(a);if(c)return c;let u=w(a.data).sub;if(!A(u))return"unconfirmed";let d=await o(`/kapis/clusters/${e.cluster}/iam.kubesphere.io/v1alpha2/devops/${e.projectId}/members/${u}/roles`),l=s(d);if(l)return l;if(!Array.isArray(d.data)||d.data.some(g=>w(w(g).metadata).namespace!==e.projectId))return"unconfirmed";if(ad(d.data,e))return"project";let p=new Set;for(let g=1;;g++){let y=await o(Dr(e)+"?page="+g+"&limit="+I.pageSize),v=s(y);if(v)return v;let{items:b,totalItems:S}=w(y.data);if(!Array.isArray(b)||!b.length||b.length>I.pageSize)return"unconfirmed";for(let R of b){let P=w(w(R).metadata);if(!A(P.name)||p.has(P.name))return"unconfirmed";p.add(P.name)}let k=b.find(R=>w(w(R).metadata).name===e.projectId);if(k){let R=w(w(w(k).metadata).labels)["kubesphere.io/workspace"],P=w(w(k).status).adminNamespace;if(R!==void 0&&R!==e.workspace||P!==void 0&&P!==e.projectId)return"unconfirmed";break}if(p.size>=Number(S)||S==null&&b.length<I.pageSize)return"unconfirmed"}let f=await o(`/kapis/iam.kubesphere.io/v1alpha2/workspaces/${e.workspace}/workspacemembers/${u}/workspaceroles`),m=s(f);return m||(Array.isArray(f.data)&&ad(f.data,e)?"workspace":"unconfirmed")}var hg="kubesphere:session";function Di(e,t,n=I.timeout,r){return new Promise(i=>{if(r?.aborted||n<=0)return i(void 0);let o=chrome.tabs.connect(e,{frameId:0,name:hg}),s=!1,a=()=>d(),c=()=>{chrome.runtime.lastError,d()},u=setTimeout(a,n);function d(l){if(!s){s=!0,clearTimeout(u),r?.removeEventListener("abort",a),o.onDisconnect.removeListener?.(c),o.onMessage.removeListener?.(d),i(l);try{o.disconnect()}catch{}}}o.onDisconnect.addListener(c),o.onMessage.addListener(d),r?.addEventListener("abort",a,{once:!0});try{o.postMessage(t)}catch{d()}})}function ld(e,t){let n=w(t);if((e===400||e===401)&&n.error==="invalid_grant")return"grant";if(e!==401)return;let r=N(n.message);if(/\bjwt:\s*token is expired\b/i.test(r))return"expired";if(/\btoken not found in cache\b/i.test(r))return"revoked"}async function yg(e){let t=e.status;if((t===401||t===400)&&e.headers.get("content-type")?.includes("json")){let n=ld(t,await e.json().catch(()=>null));if(n)return{status:t,authFailure:n}}return{status:t}}function wg(e){return/^\/kapis\/clusters\/([a-z0-9.-]+)\/devops\.kubesphere\.io\/v1alpha2\/devops\/[a-z0-9.-]+\/pipelines\/[a-z0-9.-]+\/runs\/[1-9]\d*\/log\/\?start=\d+$/.exec(e)?.[1]===$}async function vg(e){let t=e.headers;if(e.status!==200||!/^text\/plain\b/i.test(t.get("content-type")??"")||!e.body)return{status:502};if(t.get("x-file-size-limit-out")?.toLowerCase()==="true"||Number(t.get("content-length"))>I.logMaxBytes)return{status:413};let n=e.body.getReader(),r=new TextDecoder,i=0,o="";for(;;){let c=await n.read();if(c.done)break;if(i+=c.value.byteLength,i>I.logMaxBytes)return await n.cancel(),{status:413};o+=r.decode(c.value,{stream:!0})}let s=t.get("x-more-data")?.toLowerCase();if(s&&!["true","false"].includes(s))return{status:502};let a=s==="true"?Number(t.get("x-text-size")):null;return a!==null&&(!Number.isSafeInteger(a)||a<=0)?{status:413}:{status:200,data:{text:o+r.decode(),bytes:i,next:a}}}function qa(e,t=!1,n){return e.body!==void 0?Promise.resolve({status:403}):_r(e,t,"display",n)}async function _r(e,t,n,r,i){let o=Math.min(e.deadline??1/0,Date.now()+I.timeout);try{return await _a(n,o,r,()=>fd({...e,deadline:o},t,r),i)}catch(s){if(!(s instanceof h)||s.code!==408)throw s;return{status:408,issue:"timeout"}}}async function fd({path:e,body:t,deadline:n},r=!1,i){let o=t===void 0&&e==="/oauth/userinfo",s=t===void 0&&wg(e),a=!t&&/^\/kapis\/clusters\/[a-z0-9.-]+\/tenant\.kubesphere\.io\/v1alpha2\/workspaces\/[a-z0-9.-]+\/devops\?page=\d+&limit=\d+$/.test(e);if(!o&&!s&&!a&&!(r&&t===void 0&&cd(e))&&!/^\/kapis\/clusters\/[a-z0-9.-]+\/(devops|resources)\.kubesphere\.io\/v1alpha3\//.test(e)||e.includes("..")||t&&!Fa(e))return{status:400};let c;try{let u=n===void 0?I.timeout:Math.min(I.timeout,n-Date.now());if(u<=0)return{status:408};c=AbortSignal.timeout(u),i&&t===void 0&&(c=AbortSignal.any([c,i]));let d=await fetch(xe+e,{method:t?"POST":"GET",credentials:"include",referrerPolicy:"origin",cache:"no-store",redirect:"manual",headers:s?{Accept:"text/plain"}:{Accept:"application/json","Content-Type":"application/json"},body:t?JSON.stringify(t):void 0,signal:c});if(d.type==="opaqueredirect")return{status:401,issue:"redirect"};if(!d.ok)return await yg(d);if(d.headers.get("content-type")?.includes("text/html")){if(o&&r&&d.status===200){let m=ud(await d.text());if(m)return{status:200,issue:"html",data:{sub:m}}}return{status:401,issue:"html"}}if(o&&!/^application\/(?:[\w.+-]+\+)?json\b/i.test(d.headers.get("content-type")??""))return{status:502,issue:"invalid"};if(s)return await vg(d);let l=await d.text();if(!l.trim()&&t)return{status:d.status};let p=JSON.parse(l),f=w(p);if(f.status==="Failure"||Number(f.code)>=400){let m=Number(f.code)||500;return{status:m,issue:"business",authFailure:ld(m,f)}}return o&&(p!==f||f.sub!=null&&typeof f.sub!="string")?{status:502,issue:"invalid"}:{status:d.status,data:o?{sub:N(f.sub)}:p}}catch(u){return c?.aborted||u instanceof DOMException&&u.name==="TimeoutError"?{status:n===void 0?0:408,issue:"timeout"}:{status:0,issue:u instanceof SyntaxError?"invalid":"network"}}}var Mt={network:"\u7F51\u7EDC\u8FDE\u63A5\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC",timeout:"KubeSphere \u8BF7\u6C42\u8D85\u65F6",invalid:"KubeSphere \u54CD\u5E94\u683C\u5F0F\u5F02\u5E38"};function $r(e){if(e.status>=200&&e.status<300)return e.data;if(e.issue==="network"||e.issue==="timeout"||e.issue==="invalid")throw new h(Mt[e.issue],e.status);let t={401:"\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u767B\u5F55 KubeSphere \u540E\u5237\u65B0",403:"\u5F53\u524D\u8D26\u53F7\u6CA1\u6709\u6B64\u9879\u76EE\u7684\u8BBF\u95EE\u6216\u8FD0\u884C\u6743\u9650",404:"\u672A\u627E\u5230\u5BF9\u5E94\u8D44\u6E90\uFF0C\u8BF7\u68C0\u67E5\u9879\u76EE\u548C\u670D\u52A1\u5173\u8054",400:"KubeSphere \u672A\u63A5\u53D7\u8BF7\u6C42\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u548C\u53C2\u6570",409:"\u8BE5\u8FD0\u884C\u4E0E\u5DF2\u6709\u4EFB\u52A1\u51B2\u7A81\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u8BB0\u5F55",408:Mt.timeout,413:"\u8FD0\u884C\u65E5\u5FD7\u8D85\u51FA\u9650\u5236\u6216\u88AB\u622A\u65AD\uFF0C\u6682\u65F6\u65E0\u6CD5\u6838\u9A8C\u6253\u5305\u7ED3\u679C",422:"\u6D41\u6C34\u7EBF\u53C2\u6570\u672A\u901A\u8FC7\u5E73\u53F0\u6821\u9A8C\uFF0C\u8BF7\u6838\u5BF9\u539F\u751F\u8868\u5355",429:"KubeSphere \u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0",504:Mt.timeout};throw new h(t[e.status]??(Number.isInteger(e.status)&&e.status>=100&&e.status<=599?"KubeSphere \u8FD4\u56DE\u5F02\u5E38\u72B6\u6001 "+e.status:"\u672A\u6536\u5230\u6709\u6548\u7684 KubeSphere \u54CD\u5E94"),e.status)}function bg(e,t){return new Promise(n=>{let r=setTimeout(o,e-Date.now());function i(s){clearTimeout(r),t?.removeEventListener("abort",o),n(s)}function o(){i([])}t?.addEventListener("abort",o,{once:!0});try{chrome.tabs.query({url:xe+"/*"}).then(i,o)}catch{o()}})}function fn(e){return!!e&&"checkOwner"in e}function pd(e){return e&&!fn(e)?"display":"tracking"}function md(e,t){return fn(e)?()=>e.verify(t):e?.verify}async function Sg(e,t,n){try{Se(t,n?.signal);let r=(await bg(t,n?.signal)).filter(u=>u.status==="complete"&&!u.discarded&&!u.frozen&&u.url?.startsWith(xe+"/")),i=(r.find(u=>u.active)??r[0])?.id;if(i==null||t<=Date.now())return;let o=await X();fn(n)&&await n.verify(t);let s=fn(n)?n.account.subject:await Kr(t,n);if(o.accountSubject&&(o.accountSubject!==s||o.catalogOwner!==s)||o.accountPageSubject&&o.accountPageSubject!==s||!s)return;let a=await _a(pd(n),t,n?.signal,()=>Di(i,{action:"ks-scoped-read",spec:{path:e.path,deadline:t},subject:s},t-Date.now(),n?.signal),md(n,t));if(!a||a.subject!==s||!a.reply||a.reply.status<200||a.reply.status>=300)return;if(fn(n))await n.verify(t);else if(await Kr(t,n)!==s)return;let c=await X();if(o.accountEpoch===c.accountEpoch&&o.accountSubject===c.accountSubject&&o.accountPageSubject===c.accountPageSubject&&o.lastSync===c.lastSync&&o.connection===c.connection&&o.catalogOwner===c.catalogOwner)return a.reply}catch{}}var za=new WeakSet;async function _e(e,t,n){if(e.body){if(!Fa(e.path))throw new h("\u53EA\u5141\u8BB8\u5411\u9884\u751F\u4EA7\u96C6\u7FA4\u7684\u6D41\u6C34\u7EBF\u8FD0\u884C\u5165\u53E3\u63D0\u4EA4",403);if(!t||!za.delete(t)||t.serviceId!==Ba(e.path))throw new h("\u7F3A\u5C11\u5F53\u524D\u6D41\u6C34\u7EBF\u7684\u6709\u6548\u8FD0\u884C\u6388\u6743\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",403);let r=e.body.parameters.filter(o=>o.name==="GITURL");if(r.length!==1||!Ze(r[0].value))throw new h(Zn,422);let i=await fd(e);if(i.status===403)throw new h("KubeSphere \u62D2\u7EDD\u672C\u6B21\u6D41\u6C34\u7EBF\u8FD0\u884C\u8BF7\u6C42\uFF0C\u8BF7\u6838\u5BF9\u6743\u9650",403);if(i.status===408)throw new h("\u63D0\u4EA4\u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4",408);return $r(i)}return $r(await Ha(e,!1,!1,n))}async function Ho(e,t,n=!1){return Ha(t===void 0?{path:e}:{path:e,deadline:t},n)}async function gd(){let e=await Ha({path:"/oauth/userinfo"},!1,!0);return{digest:await jt($r(e.authFailure?{status:401}:e)),fromPage:e.issue==="html"}}async function er(e,t){return $r(await _r({path:e,deadline:t},!1,"authority"))}async function jt(e){let t=N(w(e).sub);return t&&t.trim()===t&&!/[\x00-\x1f\x7f]/.test(t)?z(t):""}async function hd(){let e=await _r({path:"/oauth/userinfo"},!0,"authority");return e.issue==="html"?{subject:"",pageSubject:await jt(e.data)}:e.status===404||e.status===405?{subject:"",pageSubject:""}:{subject:await jt($r(e)),pageSubject:""}}async function Kr(e,t){let r=await _r({path:"/oauth/userinfo",deadline:e},!1,t?"display":"authority",t?.signal,t?.verify);return r.status===404||r.status===405||r.issue==="html"?"":jt($r(r))}async function Ha(e,t,n=!1,r){let i=Math.min(e.deadline??1/0,r?.deadline??1/0,Date.now()+I.timeout);fn(r)&&await r.verify(i);let o=await _r({...e,deadline:i},n,pd(r),r?.signal,md(r,i));if(fn(r)&&await r.checkResponse?.(i,o.issue==="timeout"||[408,504].includes(o.status)),e.path==="/oauth/userinfo"||e.body!==void 0||t&&o.issue==="redirect")return o;if([0,401,403].includes(o.status)||o.authFailure){let s=await Sg(e,i,r);return fn(r)&&await r.checkResponse?.(i,!1),Date.now()>=i||r?.signal?.aborted?{status:408,issue:"timeout"}:s??o}return o}function kg(e,t,n,r,i){return dd(e,t,n,async(o,s)=>{let a=await _r({path:o,deadline:s},o!=="/oauth/userinfo","authority");if(o==="/oauth/userinfo"&&r!==void 0&&a.status===200&&await jt(a.data)!==r)throw await i?.(),new h("\u6838\u5BF9\u8FD0\u884C\u89D2\u8272\u65F6\u8D26\u53F7\u53D1\u751F\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",409);return a})}async function Wa(e,t,n,r,i,o){let s=i??await Kr(r);if(!/^[a-f0-9]{64}$/.test(s))throw new h("\u65E0\u6CD5\u786E\u8BA4\u767B\u5F55\u8D26\u53F7\uFF0C\u4EC5\u53EF\u53EA\u8BFB\u67E5\u770B\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u8FD0\u884C",403);let a=await kg(e,n,r,s,o);if(a==="session")throw new h("\u6838\u5BF9\u8FD0\u884C\u6743\u9650\u65F6\u65E0\u6CD5\u786E\u8BA4\u767B\u5F55\u4F1A\u8BDD\uFF0C\u8BF7\u68C0\u67E5 KubeSphere \u767B\u5F55\u72B6\u6001",401);if(a==="restricted")throw new h("\u8FD0\u884C\u6743\u9650\u68C0\u67E5\u88AB\u62D2\u7EDD\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42",403);if(a==="timeout")throw new h("\u540E\u53F0\u6838\u5BF9\u8FD0\u884C\u6743\u9650\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42",408);if(a==="unavailable")throw new h("\u8FD0\u884C\u6743\u9650\u63A5\u53E3\u6682\u4E0D\u53EF\u7528\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42",503);if(a!=="pipeline"&&a!=="project"&&a!=="workspace")throw new h("\u65E0\u6CD5\u786E\u8BA4\u5F53\u524D\u8D26\u53F7\u7684\u8FD0\u884C\u6743\u9650\uFF0C\u4EC5\u53EF\u53EA\u8BFB\u67E5\u770B\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u8FD0\u884C",403);let c=Object.freeze({serviceId:e.id});za.add(c);try{return await t(c)}finally{za.delete(c)}}function Ut(e){return{pre:e==="deploy",test:!1}}function Wo({pre:e,test:t}){return[e&&"\u9884\u751F\u4EA7",t&&"\u72EC\u7ACB\u6D4B\u8BD5"].filter(Boolean).join("\u548C")}function Br(e){return e.targets??Ut(e.mode)}function yd(e){return e.mode==="package"&&e.tasks.every(t=>t.branch==="release"&&!Wo(Br(t)))}function wd(e){if(yd(e))return"\u751F\u4EA7\u6253\u5305";let t=new Set(e.tasks.map(r=>Wo(Br(r)))),[n]=t;return t.size>1?e.mode==="package"?"\u6279\u91CF\u6253\u5305\u4E0E\u53D1\u5E03":"\u6279\u91CF\u6784\u5EFA\u4E0E\u90E8\u7F72":n?e.mode==="package"?"\u6253\u5305\u5E76\u53D1\u5E03\u5230"+n:n+"\u90E8\u7F72":"\u955C\u50CF\u6784\u5EFA"}function Fr(e){return{error:e,deployStages:[],buildStages:[],actions:[],queries:[],supportsArm:!1}}function Ja(e,t){let{workload:n}=e,r=e.namespace||n?.namespace,i=n?.name??e.pipeline;if(!(e.cluster!==$||e.workloadMode==="none"||n&&(n.cluster!==$||n.namespace!==r)||!A(r)||r.includes(".")||r.length>63||!A(i)))return{cluster:t,namespace:r,kind:n?.kind??"deployments",name:i}}function Je(e){if(e.includes("@")&&e.includes("$"))return;let n=/^([a-z0-9.-]+(?::[1-9]\d{0,4})?\/[a-z0-9._/-]+|[a-z0-9._-]+)(?:@sha256:[a-f0-9]{64}|:[\w][\w.-]{0,127})$/.exec(e.replace(/\$(?:BUILD_NUMBER|\{BUILD_NUMBER\})$/,"1"))?.[1];if(!n||n.length>255)return;let r=n.split("/");if(r.length>1){let[i,o]=r.shift().split(":");if(!A(i)||Number(o)>65535)return}if(r.every(i=>/^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(i)))return n}function Rg(e){if(/^(?:deploy|deployments?(?:\.apps)?)$/.test(e))return"deployments";if(/^(?:sts|statefulsets?(?:\.apps)?)$/.test(e))return"statefulsets";if(/^(?:ds|daemonsets?(?:\.apps)?)$/.test(e))return"daemonsets"}function vd(e,t,n){let r=a=>({error:a,actions:[],queries:[]}),i=Ja(t,n);if(!i)return r("\u65E0\u6CD5\u786E\u8BA4\u670D\u52A1\u5173\u8054\u7684\u96C6\u7FA4\u3001\u547D\u540D\u7A7A\u95F4\u6216\u8D1F\u8F7D");let o=[],s=[];for(let{command:a,args:c,namespace:u}of e){if(!["kubectl rollout status","kubectl rollout restart","kubectl set image"].includes(a))return r("Helm\u3001\u6E05\u5355\u6216\u8865\u4E01\u7F3A\u5C11\u7ECF\u8FC7\u5BA1\u6838\u7684\u76EE\u6807\u7ED1\u5B9A\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5BF9");if(!u||u!==i.namespace)return r("\u547D\u540D\u7A7A\u95F4\u7F3A\u5931\u6216\u4E0D\u7B26");let d=c[0].includes("/"),[l,p]=d?c[0].split("/"):c;if(Rg(l)!==i.kind)return r("\u8D1F\u8F7D\u7C7B\u578B\u4E0E\u6240\u9009\u670D\u52A1\u4E0D\u7B26");if(p!==i.name)return r("\u8D1F\u8F7D\u540D\u79F0\u4E0E\u6240\u9009\u670D\u52A1\u4E0D\u7B26");if(a==="kubectl rollout status")s.push({...i,action:"status"});else if(a==="kubectl rollout restart")o.push({...i,action:"restart"});else{let f=c.slice(d?1:2);if(f.length!==1||!f[0].startsWith("app="))return r("\u53EA\u80FD\u66F4\u65B0\u552F\u4E00\u7684\u76EE\u6807\u5BB9\u5668 app");let m=Je(f[0].slice(4)),g=t.repository?.replace(/\.git$/i,"").split("/").at(-1);if(!m||![t.pipeline,g].includes(m.split("/").at(-1)))return r("\u955C\u50CF\u540D\u79F0\u4E0E\u6240\u9009\u670D\u52A1\u4E0D\u7B26\u6216\u7F3A\u5C11\u53EF\u6838\u5B9E\u7684\u6807\u7B7E\u6216\u6458\u8981");o.push({...i,action:"setImage",container:"app"})}}return o.length?o.length>1?r("\u5B58\u5728\u591A\u6761\u5199\u547D\u4EE4\uFF0C\u65E0\u6CD5\u786E\u8BA4\u552F\u4E00\u7684\u53D1\u5E03\u52A8\u4F5C"):{actions:o,queries:s}:r("\u4EC5\u67E5\u8BE2 rollout status\uFF0C\u672A\u6267\u884C\u66F4\u65B0\u955C\u50CF\u6216\u91CD\u542F")}function xg({image:e,namespace:t,deployment:n},r="true"){return`pipeline {
+  agent { label 'idt-isolated' }
+  options {
+    skipDefaultCheckout(true)
+    disableConcurrentBuilds()
   }
-  function normalizePipelineChecks(value) {
-    const checks = (saved) => ({
-      sonar: saved?.sonar === true,
-      semgrep: saved?.semgrep === true
-    });
-    return { deploy: checks(value?.deploy), package: checks(value?.package) };
+  environment {
+    IDT_IMAGE = '${e}'
+    IDT_NAMESPACE = '${t}'
+    IDT_DEPLOYMENT = '${n}'
   }
-  var KEEP_ALIVE = {
-    enabled: true,
-    // 提前进入控制台的续签窗口，避免把唯一一次检查安排在到期边界。
-    minutes: 5,
-    // 首次确认会话失效时发送一次 Chrome 通知，可在偏好设置中关闭。
-    notifyOnExpiry: true,
-    minMinutes: 1,
-    maxMinutes: 1440,
-    // 周期事件迟到超过此毫秒数时，按唤醒补查处理，避免错过后再等待一整个周期。
-    wakeDelayMs: 6e4,
-    // 登录跳转后，每次只读复核与上一次检查完成之间的等待时间（毫秒）。
-    retryDelaysMs: [3e3, 15e3, 6e4],
-    // 缓存中暂时找不到令牌时，相对首次发现时间的只读复核时点（毫秒）。
-    recoveryOffsetsMs: [3e3, 15e3, 3e4],
-    // 保活记录的滚动保留时间，单位为毫秒。
-    historyMs: 24 * 60 * 6e4
-  };
-  var education = {
-    workspace: "learnking-pre",
-    cluster: "learnking-pre",
-    projectId: "anxun-aijnprv",
-    project: "\u9884\u751F\u4EA7\u73AF\u5883-AI\u6559\u80B2\u7248"
-  };
-  var zhique = {
-    workspace: "learnking-pre",
-    cluster: "learnking-pre",
-    projectId: "zhiquelpw5x",
-    project: "\u9884\u751F\u4EA7-\u77E5\u96C0"
-  };
-  var DEFAULT_CLUSTER = education.cluster;
-  var TEST_CLUSTER = "learnking-test";
-  var PRODUCTION_CLUSTER = "prd-cluster";
-  var PRODUCTION_WORKSPACE = "learnking-pro";
-  var DEFAULT_PROJECTS = [education, zhique];
-  function keyOf(project, pipeline) {
-    return [project.cluster, project.projectId, pipeline].join(":");
-  }
-  function initial(project, alias, pipeline, repository, workload) {
-    return {
-      ...project,
-      id: keyOf(project, pipeline),
-      alias,
-      pipeline,
-      repository,
-      ...workload && { workload },
-      favorite: false,
-      lastUsed: 0
-    };
-  }
-  var DEFAULT_SERVICES = [
-    initial(education, "homework", "anxun-ai-homework-java", "ai/homework", {
-      cluster: education.cluster,
-      namespace: "anxun-ai",
-      kind: "deployments",
-      name: "anxun-ai-homework-java"
-    }),
-    initial(education, "evaluation", "ai-evaluation-java", "ai/evaluation"),
-    initial(education, "huayun-fastgpt", "anxun-ai-fastgpt-java", "ai/huayun-fastgpt"),
-    initial(education, "huayun-tool", "anxun-ai-pandoc-java", "ai/huayun-tool"),
-    initial(zhique, "zhique", "zhique-java", "zhique/zhique")
-  ];
-  var POLICY = {
-    timeout: 18e3,
-    // 后台运行核权总预算、首次只读请求上限与单次重试间隔，单位为毫秒。
-    permissionTimeout: 1e4,
-    permissionAttempt: 4e3,
-    permissionRetryDelay: 350,
-    // 按需核验已完成的打包。批次须在本机桥 45 秒超时前返回，日志仅读入内存。
-    evidenceTimeout: 35e3,
-    logMaxBytes: 4 * 1024 * 1024,
-    logMaxPages: 8,
-    // 仅在用户主动登录后等待控制台渲染钉钉入口，超时后保留原生登录页面。
-    loginEntryWait: 8e3,
-    panelPoll: 1e4,
-    // 生产视图仅在面板可见时查询正在更新的部署，单位为毫秒。
-    rolloutPoll: 15e3,
-    // 同一面板核实当前账号后，可先展示最近一次完整目录的时限（毫秒）。每次进入仍重新读取。
-    observerTtl: 6e4,
-    alarmMinutes: 1,
-    pageSize: 50,
-    concurrency: 4,
-    historyLimit: 30,
-    prepareTimeout: 45e3,
-    // 流水线已发布后继续只读核实滚动更新，最多十分钟。
-    readinessTimeout: 10 * 6e4,
-    reconcileWindow: 18e4,
-    latestTtl: 6e4,
-    // 仅可见卡片回看最近运行。限制单卡片额外的阶段请求次数和总等待时间（毫秒）。
-    branchHistoryLimit: 20,
-    branchStageLimit: 3,
-    branchLookupTimeout: 4e3,
-    previewTtl: 3e5,
-    catalogTtl: 15 * 6e4
-  };
-
-  // src/kubesphere/mate/shared.ts
-  var KsError = class extends Error {
-    constructor(message, code = 0) {
-      super(message);
-      this.code = code;
-    }
-    code;
-  };
-  function describeError(e) {
-    if (e instanceof KsError) return e.message;
-    return "\u672A\u80FD\u786E\u8BA4 KubeSphere \u54CD\u5E94\uFF0C\u8BF7\u67E5\u770B\u539F\u751F\u9875\u9762\u5E76\u5237\u65B0";
-  }
-  async function parallel(items2, fn) {
-    const result = [];
-    let next = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(items2.length, POLICY.concurrency) }, async () => {
-        while (next < items2.length) {
-          const i = next++;
-          result[i] = await fn(items2[i], i);
-        }
-      })
-    );
-    return result;
-  }
-  function object(value) {
-    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-  }
-  function string(value) {
-    return typeof value === "string" ? value : "";
-  }
-  async function hash(value) {
-    const bytes = new TextEncoder().encode(JSON.stringify(value));
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    return Array.from(new Uint8Array(digest), (x) => x.toString(16).padStart(2, "0")).join("");
-  }
-
-  // src/kubesphere/mate/consoleTabs.ts
-  async function lastNormalWindow() {
-    const target2 = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => void 0);
-    return target2?.type === "normal" ? target2 : void 0;
-  }
-  async function openConsoleTab(url, active = true) {
-    if (url !== ORIGIN && !url.startsWith(ORIGIN + "/")) {
-      throw new KsError("\u8BF7\u4F7F\u7528\u5DF2\u914D\u7F6E\u7684 KubeSphere \u63A7\u5236\u53F0\u5730\u5740", 400);
-    }
-    const target2 = await lastNormalWindow();
-    if (target2?.id === void 0) {
-      if (!active) throw new KsError("\u8BF7\u5148\u6253\u5F00\u666E\u901A Chrome \u7A97\u53E3\uFF0C\u518D\u6838\u5BF9\u6D41\u6C34\u7EBF\u8FD0\u884C\u6743\u9650", 403);
-      const created = await chrome.windows.create({ type: "normal", focused: true, url });
-      const tab2 = created?.tabs?.[0];
-      if (!tab2) throw new KsError("\u65E0\u6CD5\u83B7\u53D6\u65B0\u6253\u5F00\u7684 KubeSphere \u63A7\u5236\u53F0\u6807\u7B7E\u9875");
-      return tab2;
-    }
-    const tab = await chrome.tabs.create({ windowId: target2.id, url, active });
-    if (active && !target2.focused) {
-      await chrome.windows.update(target2.id, {
-        focused: true,
-        ...target2.state === "minimized" && { state: "normal" }
-      });
-    }
-    return tab;
-  }
-
-  // src/kubesphere/mate/catalog.ts
-  var workloadTabs = ["resource-status", "revision-control", "monitors", "env", "events"];
-  function workloadKey(w) {
-    return [w.cluster, w.namespace, w.kind, w.name].join(":");
-  }
-  function isSegment(value) {
-    return typeof value === "string" && value.length <= 253 && value.split(".").every((part) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(part));
-  }
-  function segment(value) {
-    if (!isSegment(value)) {
-      throw new Error("\u96C6\u7FA4\u3001\u9879\u76EE\u6216\u8D44\u6E90\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u68C0\u67E5\u540D\u79F0\u548C\u8DEF\u5F84");
-    }
-    return value;
-  }
-  function directoryPath({ cluster, workspace }) {
-    if (!isSegment(cluster) || !isSegment(workspace)) throw new KsError("\u96C6\u7FA4\u6216\u4F01\u4E1A\u7A7A\u95F4\u6807\u8BC6\u65E0\u6548", 400);
-    return "/kapis/clusters/" + cluster + "/tenant.kubesphere.io/v1alpha2/workspaces/" + workspace + "/devops";
-  }
-  function pipelineBase(service) {
-    return `${ORIGIN}/${segment(service.workspace)}/clusters/${segment(service.cluster)}/devops/${segment(
-      service.projectId
-    )}/pipelines/${segment(service.pipeline)}`;
-  }
-  function pipelineUrl(service, tab = "pipeline") {
-    return `${pipelineBase(service)}/${tab === "activity" ? "activity" : "pipeline"}`;
-  }
-  function runUrl(service, runName) {
-    return `${pipelineBase(service)}/run/${segment(runName)}`;
-  }
-  function resourceKind(value) {
-    if (value !== "deployments" && value !== "statefulsets" && value !== "daemonsets") {
-      throw new Error("\u5DE5\u4F5C\u8D1F\u8F7D\u7C7B\u578B\u65E0\u6548\uFF0C\u8BF7\u9009\u62E9\u90E8\u7F72\u3001\u6709\u72B6\u6001\u526F\u672C\u96C6\u6216\u5B88\u62A4\u8FDB\u7A0B\u96C6");
-    }
-    return value;
-  }
-  function workloadUrl(workload, tab = "resource-status") {
-    if (!workloadTabs.includes(tab)) {
-      throw new Error("\u5DE5\u4F5C\u8D1F\u8F7D\u9875\u9762\u7C7B\u578B\u65E0\u6548");
-    }
-    const { cluster, namespace: namespace2, kind, name } = workload;
-    return `${ORIGIN}/clusters/${segment(cluster)}/projects/${segment(namespace2)}/${resourceKind(
-      kind
-    )}/${segment(name)}/${tab}`;
-  }
-  function mergeServices(existing, incoming) {
-    const services = /* @__PURE__ */ new Map();
-    for (const row of [...existing, ...incoming]) {
-      const id = keyOf(row, row.pipeline);
-      const saved = services.get(id);
-      if (!saved) {
-        services.set(id, { ...row, id });
-        continue;
-      }
-      if (!saved.repository && row.repository) {
-        saved.repository = row.repository;
-      }
-      if (!saved.workload && !saved.workloadMode && (row.workload || row.workloadMode)) {
-        saved.workload = row.workload;
-        saved.workloadMode = row.workloadMode;
+  stages {
+    stage('\u68C0\u51FA\u5E76\u6838\u5BF9\u63D0\u4EA4') {
+      steps {
+        deleteDir()
+        git branch: params.BRANCH, credentialsId: 'idt-git-read', url: params.GITURL
+        sh '''
+          set +x
+          set -eu
+          actual=$(git rev-parse --verify HEAD)
+          test -n "$actual"
+          if [ -n "$EXPECTED_COMMIT" ]; then
+            test "$actual" = "$EXPECTED_COMMIT"
+          fi
+          echo "IDT-CHECKOUT $BRANCH $actual"
+        '''
       }
     }
-    return [...services.values()];
-  }
-  function normalize(text2) {
-    return text2.normalize("NFKC").toLowerCase().replace(/[\s_./-]+/g, "");
-  }
-  function indexWorkloads(items2) {
-    return items2.map((item) => ({ item, name: normalize(item.name) }));
-  }
-  function matchServiceWorkloads(services, items2) {
-    const index = indexWorkloads(items2);
-    return services.map((service) => {
-      if (service.workloadMode === "none" || service.workload && !service.workloadMode) return service;
-      const matches3 = index.filter(
-        ({ item }) => item.cluster === service.cluster && item.name === service.pipeline && (!service.namespace || item.namespace === service.namespace)
-      );
-      const workload = matches3.length === 1 ? matches3[0].item : void 0;
-      return { ...service, workloadMode: "auto", workload };
-    });
-  }
-  function isLabel(value) {
-    return typeof value === "string" && /^[\p{L}\p{N} _.()（）-]{1,200}$/u.test(value) && !!value.trim();
-  }
-  function projectKey(project) {
-    return `${project.cluster}:${project.projectId}`;
-  }
-
-  // src/kubesphere/mate/writeGuard.ts
-  function isRunnable(service) {
-    return service?.cluster === DEFAULT_CLUSTER && isSegment(service.workspace) && isSegment(service.projectId) && isSegment(service.pipeline) && service.id === keyOf(service, service.pipeline) && (service.workload === void 0 || service.workload?.cluster === DEFAULT_CLUSTER);
-  }
-  function assertRunnable(service) {
-    if (!isRunnable(service)) {
-      throw new KsError("\u90E8\u7F72\u548C\u6253\u5305\u987B\u4F7F\u7528\u9884\u751F\u4EA7\u96C6\u7FA4\u7684 DevOps \u6D41\u6C34\u7EBF\uFF0C\u8BF7\u6838\u5BF9\u670D\u52A1\u6807\u8BC6\u53CA\u5173\u8054\u8D1F\u8F7D", 403);
+    stage('\u4EE3\u7801\u5206\u6790') {
+      when { environment name: 'check-code', value: '${r}' }
+      steps { sh 'sonar-scanner -Dsonar.qualitygate.wait=true' }
     }
-  }
-  function runServiceId(path) {
-    if (typeof path !== "string") return;
-    const target2 = /^\/kapis\/clusters\/([a-z0-9.-]+)\/devops\.kubesphere\.io\/v1alpha3\/namespaces\/([a-z0-9.-]+)\/pipelines\/([a-z0-9.-]+)\/pipelineruns$/.exec(
-      path
-    );
-    if (!target2 || target2[1] !== DEFAULT_CLUSTER || !isSegment(target2[2]) || !isSegment(target2[3])) return;
-    return [target2[1], target2[2], target2[3]].join(":");
-  }
-  function writableRunPath(path, pagePath) {
-    const serviceId = runServiceId(path);
-    if (!serviceId) return false;
-    if (pagePath === void 0) return true;
-    const [, project, pipeline] = serviceId.split(":");
-    const workspace = pagePath.split("/")[1];
-    if (!isSegment(workspace)) return false;
-    const prefix = `/${workspace}/clusters/${DEFAULT_CLUSTER}/devops`;
-    return pagePath === `${prefix}/${project}/pipelines/${pipeline}/pipeline`;
-  }
-
-  // src/kubesphere/mate/runPermission.ts
-  function isRolePath(path) {
-    const m = /^\/kapis\/clusters\/([^/]+)\/iam\.kubesphere\.io\/v1alpha2\/devops\/([^/]+)\/members\/([^/]+)\/roles$/.exec(
-      path
-    );
-    if (m) return m[1] === DEFAULT_CLUSTER && isSegment(m[2]) && isSegment(m[3]);
-    const workspace = /^\/kapis\/iam\.kubesphere\.io\/v1alpha2\/workspaces\/([^/]+)\/workspacemembers\/([^/]+)\/workspaceroles$/.exec(
-      path
-    );
-    return !!workspace && isSegment(workspace[1]) && isSegment(workspace[2]);
-  }
-  function consoleSubject(html) {
-    const matches3 = html.matchAll(/\bwindow\.globals\s*=\s*JSON\.parse\(\s*`([^`]+)`\s*\)/g);
-    const data = matches3.next().value?.[1];
-    if (!data || !matches3.next().done) return "";
-    try {
-      const globals = object(JSON.parse(data));
-      if (!Object.keys(object(globals.ksConfig)).length || "oauthServers" in globals) return "";
-      return string(object(globals.user).username);
-    } catch {
-      return "";
-    }
-  }
-  function matches(values, expected) {
-    return Array.isArray(values) && values.every((v) => typeof v === "string") && (values.includes("*") || values.includes(expected));
-  }
-  function grantsRun(raw, pipeline) {
-    const { apiGroups, verbs, resources: resources2, resourceNames } = object(raw);
-    return matches(apiGroups, "devops.kubesphere.io") && matches(verbs, "create") && (matches(resources2, "pipelines/pipelineruns") || matches(resources2, "*/pipelineruns")) && (resourceNames === void 0 || Array.isArray(resourceNames) && resourceNames.every((name) => typeof name === "string") && (!resourceNames.length || resourceNames.includes(pipeline)));
-  }
-  function allowsCreation(roles, service) {
-    return roles.some((role) => {
-      const rules = object(role).rules;
-      return Array.isArray(rules) && rules.some((rule) => grantsRun(rule, service.pipeline));
-    });
-  }
-  async function probeRunPermission(service, explicit, deadline, get2) {
-    assertRunnable(service);
-    const until = Math.min(deadline ?? Infinity, Date.now() + POLICY.permissionTimeout);
-    if (Date.now() >= until) return "timeout";
-    if (explicit === true) return "pipeline";
-    if (explicit === false) return "restricted";
-    const read2 = async (path) => {
-      if (Date.now() >= until) return { status: 408 };
-      const first = await get2(path, Math.min(until, Date.now() + POLICY.permissionAttempt));
-      if (first.issue === "network" || first.issue === "timeout" || [502, 503, 504].includes(first.status)) {
-        if (Date.now() + POLICY.permissionRetryDelay >= until) return first;
-        await new Promise((resolve2) => setTimeout(resolve2, POLICY.permissionRetryDelay));
-        if (Date.now() < until) return get2(path, until);
-      }
-      return first;
-    };
-    const failure2 = (reply) => {
-      if (Date.now() >= until || reply.status === 408 || reply.issue === "timeout") return "timeout";
-      if (reply.status === 401 || reply.authFailure) return "session";
-      if (reply.status === 403) return "restricted";
-      if (reply.status === 404 || reply.status === 405) return "page";
-      if (reply.status !== 200) return "unavailable";
-    };
-    const identity = await read2("/oauth/userinfo");
-    const identityError = failure2(identity);
-    if (identityError) return identityError;
-    const user = object(identity.data).sub;
-    if (!isSegment(user)) return "unconfirmed";
-    const roles = await read2(
-      `/kapis/clusters/${service.cluster}/iam.kubesphere.io/v1alpha2/devops/${service.projectId}/members/${user}/roles`
-    );
-    const roleError = failure2(roles);
-    if (roleError) return roleError;
-    if (!Array.isArray(roles.data)) return "unconfirmed";
-    if (roles.data.some((role) => object(object(role).metadata).namespace !== service.projectId))
-      return "unconfirmed";
-    if (allowsCreation(roles.data, service)) return "project";
-    const seen = /* @__PURE__ */ new Set();
-    for (let page = 1; ; page++) {
-      const directory = await read2(directoryPath(service) + "?page=" + page + "&limit=" + POLICY.pageSize);
-      const directoryError = failure2(directory);
-      if (directoryError) return directoryError === "page" ? "unconfirmed" : directoryError;
-      const { items: items2, totalItems } = object(directory.data);
-      if (!Array.isArray(items2) || !items2.length || items2.length > POLICY.pageSize) return "unconfirmed";
-      for (const item of items2) {
-        const meta = object(object(item).metadata);
-        if (!isSegment(meta.name) || seen.has(meta.name)) return "unconfirmed";
-        seen.add(meta.name);
-      }
-      const owner = items2.find((item) => object(object(item).metadata).name === service.projectId);
-      if (owner) {
-        const label = object(object(object(owner).metadata).labels)["kubesphere.io/workspace"];
-        const namespace2 = object(object(owner).status).adminNamespace;
-        if (label !== void 0 && label !== service.workspace || namespace2 !== void 0 && namespace2 !== service.projectId)
-          return "unconfirmed";
-        break;
-      }
-      if (seen.size >= Number(totalItems) || totalItems == null && items2.length < POLICY.pageSize)
-        return "unconfirmed";
-    }
-    const parent = await read2(
-      `/kapis/iam.kubesphere.io/v1alpha2/workspaces/${service.workspace}/workspacemembers/${user}/workspaceroles`
-    );
-    const parentError = failure2(parent);
-    if (parentError) return parentError === "page" ? "unconfirmed" : parentError;
-    if (!Array.isArray(parent.data)) return "unconfirmed";
-    return allowsCreation(parent.data, service) ? "workspace" : "unconfirmed";
-  }
-
-  // src/kubesphere/mate/page.ts
-  var SESSION_PORT = "kubesphere:session";
-  function pageRequest(id, message, timeout = POLICY.timeout) {
-    return new Promise((resolve2) => {
-      const port = chrome.tabs.connect(id, { frameId: 0, name: SESSION_PORT });
-      const timer = setTimeout(() => finish2(), timeout);
-      function finish2(reply) {
-        clearTimeout(timer);
-        resolve2(reply);
-        port.disconnect();
-      }
-      port.onDisconnect.addListener(() => {
-        void chrome.runtime.lastError;
-        finish2();
-      });
-      port.onMessage.addListener(finish2);
-      port.postMessage(message);
-    });
-  }
-
-  // src/kubesphere/mate/transport.ts
-  function authFailure(status, data) {
-    const error = object(data);
-    if ((status === 400 || status === 401) && error.error === "invalid_grant") return "grant";
-    if (status !== 401) return;
-    const message = string(error.message);
-    if (/\bjwt:\s*token is expired\b/i.test(message)) return "expired";
-    if (/\btoken not found in cache\b/i.test(message)) return "revoked";
-  }
-  async function rejectedReply(response) {
-    const status = response.status;
-    if ((status === 401 || status === 400) && response.headers.get("content-type")?.includes("json")) {
-      const failure2 = authFailure(status, await response.json().catch(() => null));
-      if (failure2) return { status, authFailure: failure2 };
-    }
-    return { status };
-  }
-  function isLogPath(path) {
-    const match = /^\/kapis\/clusters\/([a-z0-9.-]+)\/devops\.kubesphere\.io\/v1alpha2\/devops\/[a-z0-9.-]+\/pipelines\/[a-z0-9.-]+\/runs\/[1-9]\d*\/log\/\?start=\d+$/.exec(
-      path
-    );
-    return match?.[1] === DEFAULT_CLUSTER;
-  }
-  async function readLogPage(response) {
-    const headers = response.headers;
-    if (response.status !== 200 || !/^text\/plain\b/i.test(headers.get("content-type") ?? "") || !response.body)
-      return { status: 502 };
-    if (headers.get("x-file-size-limit-out")?.toLowerCase() === "true" || Number(headers.get("content-length")) > POLICY.logMaxBytes)
-      return { status: 413 };
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let bytes = 0;
-    let text2 = "";
-    for (; ; ) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      bytes += chunk.value.byteLength;
-      if (bytes > POLICY.logMaxBytes) {
-        await reader.cancel();
-        return { status: 413 };
-      }
-      text2 += decoder.decode(chunk.value, { stream: true });
-    }
-    const more = headers.get("x-more-data")?.toLowerCase();
-    if (more && !["true", "false"].includes(more)) return { status: 502 };
-    const next = more === "true" ? Number(headers.get("x-text-size")) : null;
-    if (next !== null && (!Number.isSafeInteger(next) || next <= 0)) return { status: 413 };
-    return { status: 200, data: { text: text2 + decoder.decode(), bytes, next } };
-  }
-  async function requestJSON({ path, body, deadline }, forPermission = false) {
-    const identity = body === void 0 && path === "/oauth/userinfo";
-    const log = body === void 0 && isLogPath(path);
-    const directory = !body && /^\/kapis\/clusters\/[a-z0-9.-]+\/tenant\.kubesphere\.io\/v1alpha2\/workspaces\/[a-z0-9.-]+\/devops\?page=\d+&limit=\d+$/.test(
-      path
-    );
-    if (!identity && !log && !directory && !(forPermission && body === void 0 && isRolePath(path)) && !/^\/kapis\/clusters\/[a-z0-9.-]+\/(devops|resources)\.kubesphere\.io\/v1alpha3\//.test(path) || path.includes("..") || body && !writableRunPath(path)) {
-      return { status: 400 };
-    }
-    try {
-      const timeout = deadline === void 0 ? POLICY.timeout : Math.min(POLICY.timeout, deadline - Date.now());
-      if (timeout <= 0) return { status: 408 };
-      const response = await fetch(ORIGIN + path, {
-        method: body ? "POST" : "GET",
-        credentials: "include",
-        referrerPolicy: "origin",
-        cache: "no-store",
-        redirect: "manual",
-        headers: log ? { Accept: "text/plain" } : { Accept: "application/json", "Content-Type": "application/json" },
-        body: body ? JSON.stringify(body) : void 0,
-        signal: AbortSignal.timeout(timeout)
-      });
-      if (response.type === "opaqueredirect") return { status: 401, issue: "redirect" };
-      if (!response.ok) return await rejectedReply(response);
-      if (response.headers.get("content-type")?.includes("text/html")) {
-        if (identity && forPermission && response.status === 200) {
-          const sub = consoleSubject(await response.text());
-          if (sub) return { status: 200, data: { sub } };
-        }
-        return { status: 401, issue: "html" };
-      }
-      if (log) return await readLogPage(response);
-      const text2 = await response.text();
-      if (!text2.trim() && body) return { status: response.status };
-      const data = JSON.parse(text2);
-      const error = object(data);
-      if (error.status === "Failure" || Number(error.code) >= 400) {
-        const status = Number(error.code) || 500;
-        return { status, issue: "business", authFailure: authFailure(status, error) };
-      }
-      return { status: response.status, data: identity ? { sub: string(object(data).sub) } : data };
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "TimeoutError")
-        return { status: deadline === void 0 ? 0 : 408, issue: "timeout" };
-      return { status: 0, issue: error instanceof SyntaxError ? "invalid" : "network" };
-    }
-  }
-  function unwrap(reply) {
-    if (reply.status >= 200 && reply.status < 300) return reply.data;
-    const msg = {
-      401: "\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u767B\u5F55 KubeSphere \u540E\u5237\u65B0",
-      403: "\u5F53\u524D\u8D26\u53F7\u6CA1\u6709\u6B64\u9879\u76EE\u7684\u8BBF\u95EE\u6216\u8FD0\u884C\u6743\u9650",
-      404: "\u672A\u627E\u5230\u5BF9\u5E94\u8D44\u6E90\uFF0C\u8BF7\u68C0\u67E5\u9879\u76EE\u548C\u670D\u52A1\u5173\u8054",
-      400: "KubeSphere \u672A\u63A5\u53D7\u8BF7\u6C42\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u548C\u53C2\u6570",
-      409: "\u8BE5\u8FD0\u884C\u4E0E\u5DF2\u6709\u4EFB\u52A1\u51B2\u7A81\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u8BB0\u5F55",
-      408: "\u6253\u5305\u6838\u9A8C\u8D85\u65F6\uFF0C\u8BF7\u6309\u539F\u8BF7\u6C42\u7F16\u53F7\u91CD\u65B0\u67E5\u8BE2",
-      413: "\u8FD0\u884C\u65E5\u5FD7\u8D85\u51FA\u9650\u5236\u6216\u88AB\u622A\u65AD\uFF0C\u6682\u65F6\u65E0\u6CD5\u6838\u9A8C\u6253\u5305\u7ED3\u679C",
-      422: "\u6D41\u6C34\u7EBF\u53C2\u6570\u672A\u901A\u8FC7\u5E73\u53F0\u6821\u9A8C\uFF0C\u8BF7\u6838\u5BF9\u539F\u751F\u8868\u5355",
-      429: "KubeSphere \u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0"
-    };
-    throw new KsError(
-      msg[reply.status] ?? (reply.status ? "KubeSphere \u8FD4\u56DE\u5F02\u5E38\u72B6\u6001 " + reply.status : "\u8BF7\u6C42\u8D85\u65F6\u6216\u54CD\u5E94\u683C\u5F0F\u5F02\u5E38\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u548C\u767B\u5F55\u72B6\u6001"),
-      reply.status
-    );
-  }
-  async function viaPage(spec, tabId) {
-    try {
-      let id = tabId;
-      if (id === void 0) {
-        const pages2 = (await chrome.tabs.query({ url: ORIGIN + "/*" })).filter(
-          (t) => t.status === "complete" && !t.discarded && !t.frozen
-        );
-        id = (pages2.find((t) => t.active) ?? pages2[0])?.id;
-      }
-      if (id == null) return { status: 0 };
-      const timeout = spec.deadline === void 0 ? POLICY.timeout : Math.min(POLICY.timeout, spec.deadline - Date.now());
-      const expired = { status: spec.deadline === void 0 ? 0 : 408 };
-      if (timeout <= 0) return expired;
-      return await pageRequest(id, { action: "ks-request", spec }, timeout) ?? expired;
-    } catch {
-      return { status: 0 };
-    }
-  }
-  var grants = /* @__PURE__ */ new WeakSet();
-  async function call(spec, channel) {
-    if (spec.body) {
-      if (!writableRunPath(spec.path)) throw new KsError("\u53EA\u5141\u8BB8\u5411\u9884\u751F\u4EA7\u96C6\u7FA4\u7684\u6D41\u6C34\u7EBF\u8FD0\u884C\u5165\u53E3\u63D0\u4EA4", 403);
-      if (typeof channel === "number") return unwrap(await viaPage(spec, channel));
-      if (!channel || !grants.delete(channel) || channel.serviceId !== runServiceId(spec.path))
-        throw new KsError("\u7F3A\u5C11\u5F53\u524D\u6D41\u6C34\u7EBF\u7684\u6709\u6548\u8FD0\u884C\u6388\u6743\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 403);
-      const reply = await requestJSON(spec);
-      if (reply.status === 403) throw new KsError("KubeSphere \u62D2\u7EDD\u672C\u6B21\u6D41\u6C34\u7EBF\u8FD0\u884C\u8BF7\u6C42\uFF0C\u8BF7\u6838\u5BF9\u6743\u9650", 403);
-      if (reply.status === 408) throw new KsError("\u63D0\u4EA4\u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4", 408);
-      return unwrap(reply);
-    }
-    return unwrap(await readReply(spec.path, spec.deadline));
-  }
-  async function readReply(path, deadline, deferRedirect = false) {
-    const spec = deadline === void 0 ? { path } : { path, deadline };
-    return readWithFallback(spec, deferRedirect);
-  }
-  async function observerIdentity() {
-    return unwrap(await readWithFallback({ path: "/oauth/userinfo" }, false, true));
-  }
-  async function readForRun(path, deadline) {
-    return unwrap(await requestJSON({ path, deadline }));
-  }
-  async function subjectDigest(data) {
-    const subject = string(object(data).sub);
-    return subject.trim() ? hash(subject) : "";
-  }
-  async function runIdentity(deadline, channel) {
-    const spec = { path: "/oauth/userinfo", deadline };
-    const reply = typeof channel === "number" ? await viaPage(spec, channel) : await requestJSON(spec, true);
-    if (reply.status === 404 || reply.status === 405) return "";
-    return subjectDigest(unwrap(reply));
-  }
-  async function readWithFallback(spec, deferRedirect, acceptSubject = false) {
-    const direct = await requestJSON(spec, acceptSubject);
-    if (deferRedirect && direct.issue === "redirect") return direct;
-    if ([0, 401, 403].includes(direct.status) || direct.authFailure) {
-      const page = await viaPage(spec);
-      if (page.status >= 200 && page.status < 300 || page.authFailure) return page;
-      if (!direct.authFailure && [401, 403].includes(page.status)) return page;
-    }
-    return direct;
-  }
-  function inspectRunPermission(service, explicit, deadline, subject, onChange) {
-    return probeRunPermission(service, explicit, deadline, async (path, until) => {
-      const reply = await requestJSON({ path, deadline: until }, true);
-      if (path === "/oauth/userinfo" && subject !== void 0 && reply.status === 200 && await subjectDigest(reply.data) !== subject) {
-        await onChange?.();
-        throw new KsError("\u6838\u5BF9\u8FD0\u884C\u89D2\u8272\u65F6\u8D26\u53F7\u53D1\u751F\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
-      }
-      return reply;
-    });
-  }
-  async function permission(service, fn, explicit, deadline, subject, onChange) {
-    const result = await inspectRunPermission(service, explicit, deadline, subject, onChange);
-    if (result === "page") return pagePermission(pipelineUrl(service), fn, deadline);
-    if (result === "session")
-      throw new KsError("\u6838\u5BF9\u8FD0\u884C\u6743\u9650\u65F6\u65E0\u6CD5\u786E\u8BA4\u767B\u5F55\u4F1A\u8BDD\uFF0C\u8BF7\u68C0\u67E5 KubeSphere \u767B\u5F55\u72B6\u6001", 401);
-    if (result === "restricted") throw new KsError("\u8FD0\u884C\u6743\u9650\u68C0\u67E5\u88AB\u62D2\u7EDD\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 403);
-    if (result === "timeout") throw new KsError("\u540E\u53F0\u6838\u5BF9\u8FD0\u884C\u6743\u9650\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 408);
-    if (result === "unavailable") throw new KsError("\u8FD0\u884C\u6743\u9650\u63A5\u53E3\u6682\u4E0D\u53EF\u7528\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 503);
-    if (result !== "pipeline" && result !== "project" && result !== "workspace")
-      throw new KsError("\u65E0\u6CD5\u786E\u8BA4\u5F53\u524D\u8D26\u53F7\u5BF9\u8BE5\u6D41\u6C34\u7EBF\u7684\u8FD0\u884C\u6743\u9650\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 403);
-    const channel = Object.freeze({ serviceId: service.id });
-    grants.add(channel);
-    try {
-      return await fn(channel);
-    } finally {
-      grants.delete(channel);
-    }
-  }
-  var permissionUsers = /* @__PURE__ */ new Map();
-  async function pagePermission(url, fn, deadline) {
-    const users = permissionUsers.get(url) ?? 0;
-    permissionUsers.set(url, users + 1);
-    try {
-      const until = Math.min(deadline ?? Infinity, Date.now() + POLICY.timeout);
-      return await checkPermission(url, fn, users > 0, until);
-    } finally {
-      const remaining = (permissionUsers.get(url) ?? 1) - 1;
-      if (remaining) permissionUsers.set(url, remaining);
-      else permissionUsers.delete(url);
-    }
-  }
-  async function checkPermission(url, fn, fresh, deadline) {
-    const existing = fresh ? void 0 : (await chrome.tabs.query({ url, windowType: "normal" })).find(
-      (t) => t.url === url && !t.discarded && !t.frozen
-    );
-    const tab = existing ?? await openConsoleTab(url, false);
-    if (tab.id === void 0) throw new KsError("\u65E0\u6CD5\u6253\u5F00\u6D41\u6C34\u7EBF\u9875\u9762\u6838\u5BF9\u6743\u9650", 403);
-    const id = tab.id;
-    try {
-      while (Date.now() < deadline) {
-        const info = await chrome.tabs.get(id).catch(() => void 0);
-        if (!info) break;
-        if (info.status === "complete" && info.url && info.url !== "about:blank" && !info.pendingUrl) {
-          if (!string(info.url).startsWith(ORIGIN + "/") || info.url?.includes("/login"))
-            throw new KsError("\u8BF7\u5148\u5728 KubeSphere \u767B\u5F55", 401);
-          if (info.url !== url) break;
-          const timeLeft = deadline - Date.now();
-          if (timeLeft <= 0) break;
-          const state = await pageRequest(id, { action: "ks-can-run", url }, timeLeft).catch(() => null);
-          if (state === "allowed" && Date.now() < deadline) return await fn(id);
-          if (state === "denied") throw new KsError("\u539F\u751F\u9875\u9762\u660E\u786E\u62D2\u7EDD\u8FD0\u884C\u6743\u9650\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 403);
-          if (state === "timeout") break;
-          if (state === "login") throw new KsError("\u8BF7\u5148\u5728 KubeSphere \u767B\u5F55", 401);
-          if (!state && existing) return await checkPermission(url, fn, true, deadline);
-        }
-        await new Promise((resolve2) => setTimeout(resolve2, 300));
-      }
-      if (Date.now() >= deadline) throw new KsError("\u539F\u751F\u9875\u9762\u6838\u5BF9\u8FD0\u884C\u6743\u9650\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 408);
-      throw new KsError("\u539F\u751F\u9875\u9762\u672A\u80FD\u786E\u8BA4\u8FD0\u884C\u6743\u9650\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 403);
-    } finally {
-      if (!existing) {
-        const after = await chrome.tabs.get(id).catch(() => void 0);
-        if (after && !after.active && after.url === url) await chrome.tabs.remove(id).catch(() => {
-        });
-      }
-    }
-  }
-
-  // src/kubesphere/mate/targets.ts
-  function defaultTargets(mode) {
-    return { pre: mode === "deploy", test: false };
-  }
-  function isTestOnly(target2) {
-    return target2?.pre === false && target2.test === true;
-  }
-  function targetName({ pre, test }) {
-    return [pre && "\u9884\u751F\u4EA7", test && "\u72EC\u7ACB\u6D4B\u8BD5"].filter(Boolean).join("\u548C");
-  }
-  function taskTargets(task) {
-    return task.targets ?? defaultTargets(task.mode);
-  }
-  function isReleaseBatch(batch) {
-    return batch.mode === "package" && batch.tasks.every((task) => task.branch === "release" && !targetName(taskTargets(task)));
-  }
-  function batchTitle(batch) {
-    if (isReleaseBatch(batch)) return "\u751F\u4EA7\u6253\u5305";
-    const names = new Set(batch.tasks.map((t) => targetName(taskTargets(t))));
-    const [target2] = names;
-    if (names.size > 1) return batch.mode === "package" ? "\u6279\u91CF\u6253\u5305\u4E0E\u53D1\u5E03" : "\u6279\u91CF\u6784\u5EFA\u4E0E\u90E8\u7F72";
-    if (!target2) return "\u955C\u50CF\u6784\u5EFA";
-    return batch.mode === "package" ? "\u6253\u5305\u5E76\u53D1\u5E03\u5230" + target2 : target2 + "\u90E8\u7F72";
-  }
-
-  // src/kubesphere/mate/runstate.ts
-  var phaseText = {
-    submitting: "\u6B63\u5728\u63D0\u4EA4",
-    unknown: "\u63D0\u4EA4\u5F85\u6838\u5B9E",
-    queued: "\u6392\u961F\u4E2D",
-    running: "\u8FD0\u884C\u4E2D",
-    paused: "\u7B49\u5F85\u5BA1\u6838",
-    success: "\u6210\u529F",
-    failed: "\u5931\u8D25",
-    unverified: "\u7ED3\u679C\u5F85\u6838\u9A8C",
-    skipped: "\u5DF2\u8DF3\u8FC7"
-  };
-  function isActive(phase) {
-    return ["submitting", "unknown", "queued", "running", "paused"].includes(phase);
-  }
-  function fields(raw) {
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  }
-  function text(value) {
-    return typeof value === "string" ? value : "";
-  }
-  function annotation(value) {
-    if (typeof value !== "string") {
-      return fields(value);
-    }
-    try {
-      return fields(JSON.parse(value));
-    } catch {
-      return {};
-    }
-  }
-  var failed = /^(?:FAILURE|FAILED|ABORTED|ERROR|CANCELED|CANCELLED|UNSTABLE|TIMED_OUT|TIMEOUT)$/;
-  var cancelled = /^(?:ABORTED|CANCELED|CANCELLED)$/i;
-  var paused = /^(?:PAUSED|PAUSED_PENDING_INPUT|PENDING_INPUT|WAITING_FOR_INPUT|WAITING_FOR_APPROVAL)$/;
-  var running = /^(?:RUNNING|IN_PROGRESS|INPROGRESS)$/;
-  function readPhase(status, state, result) {
-    if ([status, result, state].some((value) => failed.test(value))) {
-      return "failed";
-    }
-    if (state === "SKIPPED" || result === "NOT_BUILT" || status === "SKIPPED") {
-      return "skipped";
-    }
-    if (paused.test(state) || paused.test(status)) {
-      return "paused";
-    }
-    if (running.test(state)) {
-      return "running";
-    }
-    if (state === "FINISHED" && result === "SUCCESS" || status === "SUCCEEDED" || status === "SUCCESS") {
-      return "success";
-    }
-    if (running.test(status)) {
-      return "running";
-    }
-    if (state === "FINISHED") {
-      return "unverified";
-    }
-    return "queued";
-  }
-  function parseRun(raw) {
-    const row = fields(raw);
-    const meta = fields(row.metadata);
-    const runName = text(meta.name);
-    if (!runName || !runName.split(".").every((part) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(part))) {
-      throw new Error("\u8FD0\u884C\u8BB0\u5F55\u7F3A\u5C11\u6709\u6548\u7684\u8FD0\u884C\u8D44\u6E90\u540D\uFF0C\u8BF7\u67E5\u770B\u539F\u751F\u8FD0\u884C\u8BB0\u5F55");
-    }
-    const tags = fields(meta.annotations);
-    const info = annotation(tags["devops.kubesphere.io/jenkins-pipelinerun-status"]);
-    const id = String(tags["devops.kubesphere.io/jenkins-pipelinerun-id"] || info.id || "");
-    const status = fields(row.status);
-    const phase = readPhase(
-      text(status.phase).toUpperCase(),
-      text(info.state).toUpperCase(),
-      text(info.result).toUpperCase()
-    );
-    const created = Date.parse(text(meta.creationTimestamp)) || Date.parse(text(info.enQueueTime)) || Date.parse(text(status.startTime)) || 0;
-    const duration = info.durationInMillis;
-    const spec = fields(row.spec);
-    const values = /* @__PURE__ */ Object.create(null);
-    let invalidParameters = false;
-    if (Array.isArray(spec.parameters)) {
-      for (const rawParam of spec.parameters) {
-        const { name, value } = fields(rawParam);
-        if (typeof name === "string" && name && (typeof value === "string" || typeof value === "boolean" || typeof value === "number")) {
-          if (Object.hasOwn(values, name)) invalidParameters = true;
-          values[name] = String(value);
-        } else {
-          invalidParameters = true;
+    stage('\u7F16\u8BD1\u4E0A\u4F20\u955C\u50CF') {
+      steps {
+        script {
+          env.IDT_PINNED_IMAGE = sh(returnStdout: true, script: '''
+            set +x
+            set -eu
+            tag="SNAPSHOT-$BUILD_NUMBER"
+            ref="$IDT_IMAGE:$tag"
+            docker build -t "$ref" . >&2
+            receipt=$(mktemp)
+            trap 'rm -f "$receipt"' EXIT
+            docker push "$ref" > "$receipt"
+            cat "$receipt" >&2
+            digest=$(awk -v tag="$tag:" '$1 == tag && $2 == "digest:" {print $3}' "$receipt")
+            test "\${#digest}" -eq 71
+            printf '%s\\\\n' "$digest" | grep -Eq '^sha256:[a-f0-9]{64}$'
+            printf '%s@%s' "$IDT_IMAGE" "$digest"
+          ''').trim()
         }
       }
     }
-    return {
-      runName,
-      number: /^\d+$/.test(id) ? id : "",
-      phase,
-      created,
-      ...typeof duration === "number" && Number.isFinite(duration) && duration >= 0 && { duration },
-      values,
-      jenkinsfile: text(fields(fields(spec.pipelineSpec).pipeline).jenkinsfile),
-      ...invalidParameters && { invalidParameters },
-      ...phase === "failed" && [status.phase, info.result, info.state].some((value) => cancelled.test(text(value))) && {
-        cancelled: true
-      }
-    };
-  }
-  function parseStages(raw) {
-    const nodes2 = Array.isArray(raw) ? raw : fields(raw).items;
-    if (!Array.isArray(nodes2)) {
-      throw new Error("\u672A\u53D6\u5F97\u6709\u6548\u7684\u6D41\u6C34\u7EBF\u9636\u6BB5\u5217\u8868\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u8BE6\u60C5");
-    }
-    return nodes2.map((node) => {
-      const item = fields(node);
-      const name = text(item.displayName) || text(item.name);
-      if (!name || name.length > 160 || /[\r\n$@]|:\/\//.test(name)) {
-        throw new Error("\u6D41\u6C34\u7EBF\u9636\u6BB5\u7F3A\u5C11\u540D\u79F0\uFF0C\u65E0\u6CD5\u6838\u5BF9\u53D1\u5E03\u7ED3\u679C");
-      }
-      return { name, state: text(item.state).toUpperCase(), result: text(item.result).toUpperCase() };
-    });
-  }
-  function summary(run2) {
-    const { runName, number, phase, created, duration, stage } = run2;
-    return { runName, number, phase, created, duration, stage };
-  }
-  function skipped(stage) {
-    return stage.state === "SKIPPED" && ["", "NOT_BUILT", "SKIPPED"].includes(stage.result) || stage.result === "NOT_BUILT" && ["", "FINISHED"].includes(stage.state);
-  }
-  function completed(stage) {
-    return stage.state === "FINISHED" && stage.result === "SUCCESS";
-  }
-  function cancelledStages(stages) {
-    const failures = stages.flatMap(({ state, result }) => [state, result]).filter((value) => failed.test(value));
-    return failures.length > 0 && failures.every((value) => cancelled.test(value));
-  }
-  var release = /发布|部署|上线|deploy|rollout|release|install/i;
-  function deploymentResult(task, stages) {
-    const unique = (name, test) => {
-      const found = stages.filter((stage) => stage.name === name);
-      return found.length === 1 && test(found[0]);
-    };
-    if (!task.deployStages.length) return;
-    if (task.deployStages.every((name) => unique(name, completed))) return true;
-    if ([...task.deployStages, ...task.skippedStages ?? []].every((name) => unique(name, skipped)) && stages.every(
-      (stage) => !release.test(stage.name) || task.dependencyStages?.includes(stage.name) || skipped(stage)
-    )) return false;
-  }
-  function judge(task, run2, stages) {
-    if (task.run && task.run.runName !== run2.runName) {
-      throw new Error("\u8FD4\u56DE\u7684\u8FD0\u884C\u8BB0\u5F55\u4E0E\u8DDF\u8E2A\u76EE\u6807\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u672C\u6B21\u8FD0\u884C\u8BE6\u60C5");
-    }
-    const next = { ...task, run: summary(run2), phase: run2.phase, stage: void 0, note: void 0 };
-    const failing = stages.find((s) => failed.test(s.result) || failed.test(s.state));
-    if (run2.phase === "failed") {
-      return { ...next, stage: failing?.name, note: failing ? "\u9636\u6BB5\u6267\u884C\u5931\u8D25" : "\u6D41\u6C34\u7EBF\u5931\u8D25\u6216\u5DF2\u4E2D\u6B62" };
-    }
-    if (isActive(run2.phase)) {
-      const waiting = stages.find((s) => paused.test(s.state));
-      next.stage = waiting?.name || stages.find((s) => running.test(s.state))?.name;
-      if (waiting) {
-        next.phase = "paused";
-      }
-      return next;
-    }
-    if (run2.phase !== "success") {
-      return next;
-    }
-    const target2 = targetName(taskTargets(task));
-    const extra = stages.find(
-      (s) => release.test(s.name) && !task.dependencyStages?.includes(s.name) && (!target2 || !task.deployStages.includes(s.name)) && !skipped(s)
-    );
-    if (extra) {
-      const ran = completed(extra) || failed.test(extra.result) || running.test(extra.state);
-      return {
-        ...next,
-        phase: ran ? "failed" : "unverified",
-        stage: extra.name,
-        note: ran ? "\u51FA\u73B0\u975E\u9884\u671F\u7684\u53D1\u5E03\u64CD\u4F5C\uFF0C\u8BF7\u7ACB\u5373\u6838\u67E5\u8FD0\u884C\u8BE6\u60C5" : "\u65E0\u6CD5\u786E\u8BA4\u975E\u76EE\u6807\u53D1\u5E03\u9636\u6BB5\u5DF2\u8DF3\u8FC7"
-      };
-    }
-    if (failing) {
-      return { ...next, phase: "failed", stage: failing.name, note: "\u9636\u6BB5\u6267\u884C\u5931\u8D25" };
-    }
-    for (const name of task.skippedStages ?? []) {
-      const matching = stages.filter((stage) => stage.name === name);
-      if (matching.length !== 1 || !skipped(matching[0])) {
-        return { ...next, phase: "unverified", stage: name, note: "\u65E0\u6CD5\u786E\u8BA4\u975E\u76EE\u6807\u53D1\u5E03\u9636\u6BB5\u5DF2\u8DF3\u8FC7" };
-      }
-    }
-    const requireBuild = task.mode === "package" || !target2;
-    if (requireBuild && !task.buildStages.length)
-      return { ...next, phase: "unverified", note: "\u672A\u786E\u8BA4\u5BF9\u5E94\u7684\u955C\u50CF\u6784\u5EFA\u9636\u6BB5" };
-    if (target2 && !task.deployStages.length)
-      return { ...next, phase: "unverified", note: "\u672A\u786E\u8BA4\u5BF9\u5E94\u7684" + target2 + "\u53D1\u5E03\u9636\u6BB5" };
-    const expected = [...task.buildStages, ...task.scanStages ?? [], ...target2 ? task.deployStages : []];
-    for (const name of expected) {
-      const action = task.deployStages.includes(name) ? target2 + "\u53D1\u5E03" : task.scanStages?.includes(name) ? "\u4EE3\u7801\u68C0\u67E5" : "\u955C\u50CF\u6784\u5EFA";
-      const matching = stages.filter((s) => s.name === name);
-      const stage = matching[0];
-      if (matching.length !== 1 || !stage) {
-        return { ...next, phase: "unverified", stage: name, note: "\u672A\u80FD\u552F\u4E00\u5B9A\u4F4D" + action + "\u9636\u6BB5" };
-      }
-      if (skipped(stage)) {
-        return { ...next, phase: "skipped", stage: name, note: action + "\u9636\u6BB5\u5DF2\u8DF3\u8FC7" };
-      }
-      if (!completed(stage)) {
-        return { ...next, phase: "unverified", stage: name, note: "\u65E0\u6CD5\u786E\u8BA4" + action + "\u9636\u6BB5\u5DF2\u6210\u529F" };
-      }
-    }
-    return { ...next, note: target2 ? target2 + "\u53D1\u5E03\u6210\u529F" : "\u955C\u50CF\u6784\u5EFA\u6210\u529F" };
-  }
-
-  // src/kubesphere/mate/rollout.ts
-  function deploymentReady(status, desired) {
-    const conditions = Array.isArray(status.conditions) ? status.conditions.map(object) : [];
-    return Number.isSafeInteger(desired) && desired > 0 && status.replicas === desired && status.updatedReplicas === desired && status.readyReplicas === desired && status.availableReplicas === desired && (status.terminatingReplicas ?? 0) === 0 && (status.unavailableReplicas ?? 0) === 0 && !conditions.some(
-      (c) => c.type === "ReplicaFailure" && c.status === "True" || (c.type === "Available" || c.type === "Progressing") && c.status === "False"
-    );
-  }
-
-  // src/kubesphere/mate/api.ts
-  var api = (cluster, group = "devops") => "/kapis/clusters/" + cluster + "/" + group + ".kubesphere.io/v1alpha3/";
-  var pipelines = (p) => api(p.cluster) + "devops/" + p.projectId + "/pipelines";
-  var namespace = (s) => api(s.cluster) + "namespaces/" + s.projectId;
-  var runs = (s) => namespace(s) + "/pipelines/" + s.pipeline + "/pipelineruns";
-  var get = (path) => call({ path });
-  var badData = () => new KsError("\u63A7\u5236\u53F0\u8FD4\u56DE\u7684\u8D44\u6E90\u683C\u5F0F\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u5728\u539F\u9875\u9762\u6838\u5BF9", 502);
-  var maxPages = 500;
-  async function readPage(base2, page, size) {
-    const { items: items2, totalItems } = object(
-      await get(base2 + (base2.includes("?") ? "&" : "?") + "page=" + page + "&limit=" + size)
-    );
-    if (!Array.isArray(items2)) throw badData();
-    return { items: items2, totalItems };
-  }
-  async function pages(base2, map, limit = Infinity) {
-    const result = [];
-    const size = Math.min(POLICY.pageSize, limit);
-    let last = "";
-    for (let page = 1; page <= maxPages; page++) {
-      const reply = await readPage(base2, page, size);
-      const items2 = reply.items;
-      if (!items2.length) {
-        if (Number(reply.totalItems) > result.length) throw badData();
-        return result;
-      }
-      const first = object(object(items2[0]).metadata);
-      const k = string(first.namespace) + "/" + string(first.name);
-      if (k === last) throw new KsError("\u5217\u8868\u5206\u9875\u6CA1\u6709\u66F4\u65B0\uFF0C\u8BF7\u5728\u63A7\u5236\u53F0\u6838\u5BF9\u6570\u636E", 502);
-      last = k;
-      result.push(...items2.map(map));
-      if (result.length >= limit || result.length >= Number(reply.totalItems) || reply.totalItems == null && items2.length < size)
-        return result.slice(0, limit);
-    }
-    throw badData();
-  }
-  async function pingProject(project) {
-    if (!isSegment(project.cluster) || !isSegment(project.projectId)) throw badData();
-    const { status, issue, authFailure: authFailure2, data } = await readReply(pipelines(project) + "?page=1&limit=1");
-    return { status, issue, authFailure: authFailure2, valid: Array.isArray(object(data).items) };
-  }
-  async function discoverProjects(scope) {
-    const { cluster, workspace } = scope;
-    const rows = await pages(directoryPath(scope), (item) => {
-      const meta = object(object(item).metadata);
-      const owner = object(meta.labels)["kubesphere.io/workspace"];
-      if (owner !== void 0 && owner !== workspace) return null;
-      const projectId = meta.name;
-      if (!isSegment(projectId)) return null;
-      const prefix = string(meta.generateName).replace(/-$/, "");
-      const namespace2 = isSegment(prefix) ? prefix : projectId;
-      const alias = object(meta.annotations)["kubesphere.io/alias-name"];
-      const project = isLabel(alias) ? alias.trim() : namespace2;
-      return { cluster, workspace, projectId, namespace: namespace2, project };
-    });
-    const projects = rows.filter((row) => row !== null);
-    return { projects, skipped: rows.length - projects.length };
-  }
-  function repositoryHost(remote) {
-    try {
-      const host = /^(?:https?|ssh|git):\/\//i.test(remote) ? new URL(remote).hostname : /^[^@/:\s]+@([\w.-]+):/.exec(remote)?.[1];
-      const normalized = host?.toLowerCase();
-      return isSegment(normalized) ? normalized : null;
-    } catch {
-      return null;
-    }
-  }
-  function repoPath(url) {
-    const relative = url.trim().replace(/^[a-z]+:\/\/[^/]+\//i, "").replace(/^[^/]+@[^:]+:/, "").replace(/\.git$/i, "");
-    return relative.split("/").every((p) => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(p)) ? relative : "";
-  }
-  function annotation2(raw, key) {
-    try {
-      return object(JSON.parse(string(object(object(object(raw).metadata).annotations)[key])));
-    } catch {
-      return {};
-    }
-  }
-  function definition(raw) {
-    const record = object(raw), meta = object(record.metadata), spec = object(record.spec), pipe = object(spec.pipeline);
-    const stored = annotation2(raw, "pipeline.devops.kubesphere.io/jenkins-metadata").parameters;
-    const list = Array.isArray(pipe.parameters) ? pipe.parameters : [];
-    const params = list.map((v) => {
-      const p = object(v);
-      const name = string(p.name), def = p.default_value;
-      const kind = string(p.type);
-      const fallback = Array.isArray(stored) ? object(stored.find((x) => object(x).name === name)) : {};
-      if (kind === "choice") {
-        const choices = Array.isArray(p.choices) ? p.choices.map(string) : typeof def === "string" ? def.split(/\r?\n/).filter((s) => s !== "") : Array.isArray(fallback.choices) ? fallback.choices.map(string) : [];
-        return { name, kind, choices, value: choices[0] ?? "" };
-      }
-      if (kind === "boolean" && (typeof def === "boolean" || /^(false|true)$/i.test(string(def)))) {
-        return { name, kind, value: String(def).toLowerCase() === "true" };
-      }
-      if ((kind === "string" || kind === "text") && typeof def === "string") return { name, kind, value: def };
-      return { name, kind: kind === "password" ? "password" : "unknown", value: "" };
-    });
-    const git = params.find((p) => p.name === "GITURL");
-    const permissions = [record.canRun, object(record.permissions).run];
-    return {
-      name: string(meta.name),
-      projectId: string(meta.namespace),
-      cluster: string(meta.clusterName),
-      params,
-      file: string(pipe.jenkinsfile),
-      repository: repoPath(string(git?.value)),
-      type: string(spec.type),
-      // 只有明确的布尔授权可用于后台运行。字段缺失时还需查询项目权限，拒绝优先。
-      allowed: permissions.includes(false) ? false : permissions.includes(true) ? true : void 0,
-      invalidPermission: permissions.some((value) => value !== void 0 && typeof value !== "boolean"),
-      uid: string(meta.uid)
-    };
-  }
-  function discover(p) {
-    return pages(pipelines(p), (item) => {
-      const d = definition(item);
-      if (d.projectId !== p.projectId || !d.name || d.cluster && d.cluster !== p.cluster) throw badData();
-      const service = {
-        ...p,
-        id: keyOf(p, d.name),
-        alias: d.repository.split("/").pop() || d.name,
-        repository: d.repository,
-        pipeline: d.name,
-        lastUsed: 0,
-        favorite: false
-      };
-      pipelineUrl(service);
-      return service;
-    });
-  }
-  async function resourcePages(cluster, kind, map, onProgress) {
-    const base2 = api(cluster, "resources") + kind + "?sortBy=createTime";
-    if (kind !== "deployments" || cluster !== TEST_CLUSTER && cluster !== PRODUCTION_CLUSTER)
-      return pages(base2, map);
-    const seen = /* @__PURE__ */ new Set();
-    const incomplete = () => new KsError("\u5DE5\u4F5C\u8D1F\u8F7D\u5206\u9875\u53D1\u751F\u53D8\u5316\u6216\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u65B0\u6838\u5BF9", 502);
-    async function load2(page) {
-      const { items: items2, totalItems } = await readPage(base2, page, POLICY.pageSize);
-      const total2 = typeof totalItems === "string" && /^\d+$/.test(totalItems) ? Number(totalItems) : totalItems;
-      if (total2 != null && (typeof total2 !== "number" || !Number.isSafeInteger(total2) || total2 < items2.length))
-        throw incomplete();
-      const rows2 = items2.map((item) => {
-        const meta = object(object(item).metadata);
-        const key = string(meta.namespace) + "/" + string(meta.name);
-        if (seen.has(key)) throw incomplete();
-        seen.add(key);
-        return map(item);
-      });
-      return { rows: rows2, total: total2 };
-    }
-    const { rows, total } = await load2(1);
-    if (total == null) {
-      if (!rows.length) return rows;
-      let expected;
-      for (let page = 2; page <= maxPages; page++) {
-        onProgress?.({ rows: rows.slice(), total: expected });
-        const next = await load2(page);
-        if (next.total != null) {
-          if (expected != null && expected !== next.total) throw incomplete();
-          expected = next.total;
-        }
-        rows.push(...next.rows);
-        if (!next.rows.length || expected != null && rows.length >= expected) {
-          if (expected != null && expected !== rows.length) throw incomplete();
-          return rows;
-        }
-      }
-      throw incomplete();
-    }
-    if (rows.length === total) return rows;
-    const size = rows.length;
-    if (!size) throw incomplete();
-    const count2 = Math.ceil(total / size);
-    if (count2 > maxPages) throw incomplete();
-    const groups = [rows];
-    let loaded = 1;
-    onProgress?.({ rows: rows.slice(), total });
-    const pending = Array.from({ length: count2 - 1 }, (_, i) => i + 2);
-    let stopped = false;
-    await parallel(pending, async (page) => {
-      if (stopped) return;
-      try {
-        const next = await load2(page);
-        if (stopped) return;
-        const expected = Math.min(size, total - (page - 1) * size);
-        if (next.total != null && next.total !== total || next.rows.length !== expected) throw incomplete();
-        groups[page - 1] = next.rows;
-        loaded++;
-        if (loaded < count2) onProgress?.({ rows: groups.flat(), total });
-      } catch (error) {
-        stopped = true;
-        throw error;
-      }
-    });
-    return groups.flat();
-  }
-  function resources(cluster, kind) {
-    return resourcePages(cluster, kind, (item) => {
-      const meta = object(object(item).metadata);
-      if (meta.clusterName && meta.clusterName !== cluster) throw badData();
-      const w = { cluster, kind, namespace: string(meta.namespace), name: string(meta.name) };
-      workloadUrl(w);
-      return w;
-    });
-  }
-  async function details(s, deadline, submitting = false) {
-    pipelineUrl(s);
-    const path = pipelines(s) + "/" + s.pipeline;
-    const d = definition(submitting ? await readForRun(path, deadline) : await call({ path, deadline }));
-    if (d.name !== s.pipeline || d.projectId !== s.projectId || d.cluster && d.cluster !== s.cluster)
-      throw new KsError("\u6D41\u6C34\u7EBF\u4E0E\u5DF2\u4FDD\u5B58\u7684\u9879\u76EE\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65", 409);
-    if (d.allowed === false) throw new KsError("\u8D26\u53F7\u7F3A\u5C11\u6B64\u6D41\u6C34\u7EBF\u7684\u8FD0\u884C\u6743\u9650", 403);
-    if (d.invalidPermission) throw new KsError("\u6D41\u6C34\u7EBF\u7684\u8FD0\u884C\u6743\u9650\u683C\u5F0F\u5F02\u5E38\uFF0C\u65E0\u6CD5\u786E\u8BA4\u6388\u6743", 403);
-    if (d.type !== "pipeline" || !d.file)
-      throw new KsError("\u4EC5\u652F\u6301\u80FD\u8BFB\u53D6\u5B8C\u6574 Jenkinsfile \u7684\u666E\u901A\u6D41\u6C34\u7EBF\uFF0C\u8BF7\u4F7F\u7528\u539F\u751F\u9875\u9762", 422);
-    if (!d.repository || !s.repository || s.repository.replace(/\.git$/, "") !== d.repository)
-      throw new KsError("\u4ED3\u5E93\u672A\u7ED1\u5B9A\u6216\u4E0E GITURL \u4E0D\u7B26\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u670D\u52A1\u5173\u8054", 409);
-    return d;
-  }
-  function checkRun(raw, s) {
-    const meta = object(object(raw).metadata);
-    const ref2 = object(object(object(raw).spec).pipelineRef);
-    if (ref2.name !== s.pipeline || ref2.namespace && ref2.namespace !== s.projectId || meta.namespace !== s.projectId || meta.clusterName && meta.clusterName !== s.cluster)
-      throw badData();
-    return parseRun(raw);
-  }
-  function history(s, limit = 20) {
-    return pages(runs(s) + "?backward=false", (item) => checkRun(item, s), limit);
-  }
-  async function submissionHistory(s, deadline, options = {}) {
-    const { reconcileSince, packageMatch } = options;
-    const since = reconcileSince ?? Date.now() - 5e3;
-    const rows = [];
-    let candidate;
-    const seen = /* @__PURE__ */ new Set();
-    let total = null;
-    for (let page = 1; page <= maxPages; page++) {
-      const result = await readRunPage(s, page, deadline, reconcileSince === void 0);
-      if (page === 1) total = result.total;
-      if (total !== result.total) throw badData();
-      for (const row of result.records) {
-        if (seen.has(row.runName)) throw badData();
-        seen.add(row.runName);
-        if (row.phase === "success" && (!candidate || row.created > candidate.created) && packageMatch?.(row))
-          candidate = row;
-        if (page === 1 || isActive(row.phase) || row.created >= since) rows.push(row);
-      }
-      if (total === seen.size || total == null && !result.records.length) {
-        if (candidate && !rows.includes(candidate)) rows.push(candidate);
-        return rows;
-      }
-      if (!result.records.length || total !== null && seen.size > total) throw badData();
-    }
-    throw new KsError("\u5728\u9014\u8BB0\u5F55\u8FC7\u591A\uFF0C\u672A\u80FD\u5B8C\u6574\u6838\u5BF9\uFF0C\u8BF7\u5728\u63A7\u5236\u53F0\u786E\u8BA4", 409);
-  }
-  async function readRunPage(s, page, deadline, submitting = false) {
-    const path = runs(s) + "?backward=false&page=" + page + "&limit=" + POLICY.pageSize;
-    const { items: items2, totalItems } = object(
-      submitting ? await readForRun(path, deadline) : await call({ path, deadline })
-    );
-    if (!Array.isArray(items2) || items2.length > POLICY.pageSize) throw badData();
-    const total = typeof totalItems === "string" && /^\d+$/.test(totalItems) ? Number(totalItems) : totalItems;
-    if (total != null && (typeof total !== "number" || !Number.isSafeInteger(total) || total < items2.length))
-      throw badData();
-    const records = items2.map((item) => checkRun(item, s));
-    if (new Set(records.map((r) => r.runName)).size !== records.length)
-      throw new KsError("\u8FD0\u884C\u8BB0\u5F55\u5B58\u5728\u91CD\u590D\u9879\uFF0C\u8BF7\u4ECE\u7B2C\u4E00\u9875\u91CD\u65B0\u67E5\u8BE2", 502);
-    return { records, total: total ?? null };
-  }
-  async function historyPage(s, page, deadline, submitting = false) {
-    assertRunnable(s);
-    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(page * POLICY.pageSize))
-      throw new KsError("\u8BF7\u63D0\u4F9B\u6709\u6548\u7684\u8FD0\u884C\u8BB0\u5F55\u9875\u7801", 400);
-    const start2 = readRunPage(s, 1, deadline, submitting);
-    const [first, current] = await Promise.all([
-      start2,
-      page === 1 ? start2 : readRunPage(s, page, deadline, submitting)
-    ]);
-    const { records, total } = current;
-    const size = first.records.length;
-    const offset = (page - 1) * size;
-    const names = new Set(first.records.map((r) => r.runName));
-    if (total !== first.total || page > 1 && (!size || records.some((r) => names.has(r.runName))) || total != null && (size === 0 && total > 0 || records.length !== Math.min(size, total - offset))) {
-      throw new KsError("\u8FD0\u884C\u8BB0\u5F55\u5206\u9875\u53D1\u751F\u53D8\u5316\u6216\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u4ECE\u7B2C\u4E00\u9875\u91CD\u65B0\u67E5\u8BE2", 502);
-    }
-    const more = total == null ? records.length > 0 : offset + records.length < total;
-    return { records, total, first: first.records, nextPage: more ? page + 1 : null };
-  }
-  async function runInfo(s, name, deadline) {
-    const r = checkRun(await call({ path: namespace(s) + "/pipelineruns/" + name, deadline }), s);
-    if (r.runName !== name) throw badData();
-    return r;
-  }
-  async function nodes(s, name, deadline, submitting = false) {
-    const path = namespace(s) + "/pipelineruns/" + name + "/nodedetails";
-    return parseStages(submitting ? await readForRun(path, deadline) : await call({ path, deadline }));
-  }
-  async function packageLog(s, number, deadline) {
-    assertRunnable(s);
-    if (!/^[1-9]\d*$/.test(number)) throw badData();
-    const base2 = `/kapis/clusters/${s.cluster}/devops.kubesphere.io/v1alpha2/devops/${s.projectId}/pipelines/${s.pipeline}/runs/${number}/log/?start=`;
-    let start2 = 0;
-    let bytes = 0;
-    let log = "";
-    for (let i = 0; i < POLICY.logMaxPages; i++) {
-      const page = object(await call({ path: base2 + start2, deadline }));
-      if (typeof page.text !== "string" || typeof page.bytes !== "number") throw badData();
-      bytes += page.bytes;
-      if (bytes > POLICY.logMaxBytes) break;
-      log += page.text;
-      if (page.next === null) return log;
-      if (typeof page.next !== "number" || !Number.isSafeInteger(page.next) || page.next <= start2 || !page.bytes)
-        break;
-      start2 = page.next;
-    }
-    throw new KsError("\u8FD0\u884C\u65E5\u5FD7\u8FC7\u5927\u6216\u7EED\u8BFB\u4E0D\u5B8C\u6574\uFF0C\u65E0\u6CD5\u6838\u9A8C\u672C\u6B21\u6253\u5305", 413);
-  }
-  async function createRun(s, params, channel) {
-    assertRunnable(s);
-    const body = { parameters: params.map((p) => ({ name: p.name, value: String(p.value) })) };
-    const reply = await call({ path: runs(s), body }, channel);
-    const meta = object(object(reply).metadata);
-    const ref2 = object(object(object(reply).spec).pipelineRef);
-    if (meta.namespace && meta.namespace !== s.projectId || meta.clusterName && meta.clusterName !== s.cluster || ref2.name && ref2.name !== s.pipeline || ref2.namespace && ref2.namespace !== s.projectId)
-      return "";
-    return isSegment(meta.name) ? meta.name : "";
-  }
-
-  // src/kubesphere/mate/observeApi.ts
-  function listObjects(path, limit) {
-    return pages(path, object, limit);
-  }
-
-  // src/kubesphere/mate/deployments.ts
-  var WORKLOAD_CLUSTERS = [PRODUCTION_CLUSTER, DEFAULT_CLUSTER, TEST_CLUSTER];
-  function validateCluster(cluster) {
-    if (!WORKLOAD_CLUSTERS.includes(cluster)) throw new KsError("\u53EA\u652F\u6301\u67E5\u770B\u5DF2\u914D\u7F6E\u96C6\u7FA4\u7684\u90E8\u7F72", 400);
-  }
-  function base(cluster) {
-    validateCluster(cluster);
-    return "/kapis/clusters/" + cluster + "/resources.kubesphere.io/v1alpha3/";
-  }
-  function validNamespace(value) {
-    return isSegment(value) && value.length <= 63 && !value.includes(".");
-  }
-  function namespaced(w) {
-    if (w.kind !== "deployments" || !validNamespace(w.namespace) || !isSegment(w.name))
-      throw new KsError("\u90E8\u7F72\u540D\u79F0\u3001\u7C7B\u578B\u6216\u547D\u540D\u7A7A\u95F4\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u5DE5\u4F5C\u8D1F\u8F7D", 400);
-    return base(w.cluster) + "namespaces/" + w.namespace + "/";
-  }
-  function count(value) {
-    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0;
-  }
-  function items(value) {
-    return Array.isArray(value) ? value.map(object) : [];
-  }
-  function imageOf(record) {
-    const { name, image } = record;
-    if (isSegment(name) && typeof image === "string" && /^[a-z0-9._:/-]+(?:@sha\d+:[a-f0-9]+)?$/i.test(image))
-      return { container: name, image };
-  }
-  function snapshot(raw, cluster) {
-    const meta = object(raw.metadata);
-    const { namespace: namespace2, name } = meta;
-    if (!validNamespace(namespace2) || !isSegment(name) || raw.kind !== void 0 && raw.kind !== "Deployment" || meta.clusterName && meta.clusterName !== cluster)
-      throw new KsError("\u63A7\u5236\u53F0\u8FD4\u56DE\u7684\u90E8\u7F72\u6807\u8BC6\u65E0\u6548\uFF0C\u8BF7\u6838\u5BF9\u96C6\u7FA4\u548C\u547D\u540D\u7A7A\u95F4", 502);
-    const spec = object(raw.spec);
-    const status = object(raw.status);
-    const containers = items(object(object(spec.template).spec).containers);
-    const desired = count(spec.replicas);
-    const result = {
-      cluster,
-      namespace: namespace2,
-      name,
-      kind: "deployments",
-      uid: string(meta.uid),
-      desired,
-      images: containers.flatMap((container) => imageOf(container) ?? []),
-      phase: spec.paused === true ? "paused" : "unknown",
-      shortage: false,
-      observedAt: Date.now()
-    };
-    const generation = count(meta.generation);
-    const observed = count(status.observedGeneration);
-    if (!generation || observed === void 0 || observed > generation || meta.deletionTimestamp) return result;
-    result.generation = generation;
-    if (observed < generation) {
-      if (spec.paused !== true) result.phase = "waiting";
-      return result;
-    }
-    const replicas = count(status.replicas);
-    result.ready = count(status.readyReplicas);
-    result.available = count(status.availableReplicas);
-    result.updated = count(status.updatedReplicas);
-    const { ready, available, updated } = result;
-    const conditions = items(status.conditions);
-    const progress = conditions.find((c) => c.type === "Progressing");
-    const unavailable2 = conditions.find((c) => c.type === "Available" && c.status === "False");
-    const failure2 = conditions.find((c) => c.type === "ReplicaFailure" && c.status === "True");
-    const timeout = progress?.status === "False" && progress.reason === "ProgressDeadlineExceeded";
-    const reason2 = string((timeout ? progress : unavailable2 ?? failure2 ?? progress)?.reason);
-    if (/^[a-z][a-z0-9_-]*$/i.test(reason2)) result.reason = reason2;
-    if (desired === void 0) return result;
-    result.shortage = desired > 0 && (!!unavailable2 || available !== void 0 && available < desired);
-    if (spec.paused === true) return result;
-    const terminating = count(status.terminatingReplicas);
-    if (desired === 0) {
-      if (replicas === 0 && !terminating && !ready && !available && !updated) result.phase = "scaled";
-      else if (replicas || terminating) result.phase = "updating";
-    } else if (timeout) {
-      result.phase = "timeout";
-    } else if (progress?.status !== "False" && !failure2) {
-      if (deploymentReady(status, desired)) result.phase = "running";
-      else if (updated !== void 0 && updated < desired || replicas !== void 0 && replicas > desired || !!terminating || progress?.status === "True" && ["NewReplicaSetCreated", "FoundNewReplicaSet", "ReplicaSetUpdated"].includes(string(progress.reason)))
-        result.phase = "updating";
-    }
-    return result;
-  }
-  async function readDeployments(cluster, onProgress) {
-    validateCluster(cluster);
-    return resourcePages(cluster, "deployments", (row) => snapshot(object(row), cluster), onProgress);
-  }
-  async function readDeployment(w) {
-    const raw = await call({ path: namespaced(w) + "deployments/" + w.name });
-    const result = snapshot(object(raw), w.cluster);
-    if (result.namespace !== w.namespace || result.name !== w.name)
-      throw new KsError("\u8FD4\u56DE\u7684\u90E8\u7F72\u4E0E\u6240\u9009\u5DE5\u4F5C\u8D1F\u8F7D\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65", 409);
-    if ("uid" in w && w.uid && result.uid !== w.uid)
-      throw new KsError("\u5DE5\u4F5C\u8D1F\u8F7D\u6807\u8BC6\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u540E\u6838\u5B9E\u5173\u8054", 409);
-    return result;
-  }
-  function controller(meta, kind) {
-    const owners = items(meta.ownerReferences).filter((ref2) => ref2.controller === true);
-    const owner = owners[0];
-    if (owners.length === 1 && owner?.kind === kind && isSegment(owner.name) && string(owner.uid))
-      return { name: owner.name, uid: string(owner.uid) };
-  }
-  function relatedMetadata(row, d, kind) {
-    const meta = object(row.metadata);
-    if (row.kind !== void 0 && row.kind !== kind || meta.clusterName && meta.clusterName !== d.cluster || meta.namespace !== d.namespace || !isSegment(meta.name) || !string(meta.uid))
-      return;
-    return { meta, name: meta.name, uid: string(meta.uid) };
-  }
-  async function runningImages(d) {
-    const path = namespaced(d);
-    if (!d.uid) return [];
-    const sets = /* @__PURE__ */ new Map();
-    const images = /* @__PURE__ */ new Map();
-    try {
-      for (const row of await listObjects(path + "replicasets?sortBy=createTime")) {
-        const replicaSet = relatedMetadata(row, d, "ReplicaSet");
-        if (!replicaSet) continue;
-        const owner = controller(replicaSet.meta, "Deployment");
-        if (owner?.uid === d.uid && owner.name === d.name) sets.set(replicaSet.uid, replicaSet.name);
-      }
-      if (!sets.size) return [];
-      const seen = /* @__PURE__ */ new Set();
-      for (const row of await listObjects(path + "pods?sortBy=createTime")) {
-        const pod = relatedMetadata(row, d, "Pod");
-        if (!pod || pod.meta.deletionTimestamp || seen.has(pod.uid)) continue;
-        const owner = controller(pod.meta, "ReplicaSet");
-        const status = object(row.status);
-        if (!owner || sets.get(owner.uid) !== owner.name || status.phase !== "Running") continue;
-        seen.add(pod.uid);
-        for (const container of items(status.containerStatuses)) {
-          const running2 = object(container.state).running;
-          const ref2 = imageOf(container);
-          if (!ref2 || !running2 || typeof running2 !== "object" || Array.isArray(running2)) continue;
-          const digest = string(container.imageID).match(/@sha256:[0-9a-f]{64}$/i)?.[0];
-          if (digest && !ref2.image.includes("@")) ref2.image += digest;
-          const key = ref2.container + "/" + ref2.image;
-          const previous = images.get(key);
-          if (previous) previous.count++;
-          else images.set(key, { ...ref2, count: 1 });
-        }
-      }
-      return [...images.values()];
-    } catch (error) {
-      if (error instanceof KsError && (error.code === 403 || error.code === 404)) return [];
-      throw error;
-    }
-  }
-  async function runningVersion(w, { ref: ref2, digest }) {
-    const d = await readDeployment(w);
-    if (!d.uid || !d.generation || !d.desired) return;
-    if (d.phase === "waiting" || d.phase === "updating") return false;
-    if (d.phase !== "running") return;
-    const repository = ref2.slice(0, ref2.lastIndexOf(":"));
-    const pinned = repository + "@" + digest;
-    const matches3 = (image) => image === ref2 || image === pinned || image === ref2 + "@" + digest;
-    const containers = d.images.filter((c) => matches3(c.image));
-    if (containers.length !== 1) return;
-    const name = containers[0].container;
-    const path = namespaced(d);
-    const sets = /* @__PURE__ */ new Map();
-    for (const row of await listObjects(path + "replicasets?sortBy=createTime")) {
-      const set = relatedMetadata(row, d, "ReplicaSet");
-      if (!set) continue;
-      const owner = controller(set.meta, "Deployment");
-      if (owner?.uid === d.uid && owner.name === d.name) sets.set(set.uid, set.name);
-    }
-    if (!sets.size) return;
-    const pods = /* @__PURE__ */ new Set();
-    for (const row of await listObjects(path + "pods?sortBy=createTime")) {
-      const pod = relatedMetadata(row, d, "Pod");
-      if (!pod) continue;
-      const owner = controller(pod.meta, "ReplicaSet");
-      if (!owner || sets.get(owner.uid) !== owner.name) continue;
-      if (pods.has(pod.uid) || pod.meta.deletionTimestamp) return;
-      pods.add(pod.uid);
-      const status = object(row.status);
-      const options = items(status.containerStatuses).filter((c) => c.name === name);
-      const container = options[0];
-      if (!container || options.length !== 1) return;
-      const image = imageOf(container);
-      const actual = string(container.imageID).replace(/^[a-z-]+:\/\//i, "");
-      if (!image || !matches3(image.image) || actual !== pinned && actual !== ref2 + "@" + digest) return;
-      const running2 = object(container.state).running;
-      if (status.phase !== "Running" || container.ready !== true || !running2 || typeof running2 !== "object" || Array.isArray(running2) || items(status.conditions).some((c) => c.type === "Ready" && c.status !== "True"))
-        return false;
-    }
-    if (pods.size !== d.desired) return;
-    const after = await readDeployment(d);
-    return after.generation === d.generation && after.phase === "running" && after.desired === d.desired;
-  }
-
-  // src/kubesphere/mate/gitCommand.ts
-  function* shellCommands(script) {
-    let words = [];
-    let word = "";
-    let quote = "";
-    let started = false;
-    for (let i = 0; i < script.length; i++) {
-      const c = script[i];
-      if (c === "\\" && quote !== "'" && i + 1 < script.length) {
-        const next = script[++i];
-        if (next !== "\n") {
-          word += next;
-          started = true;
-        }
-      } else if (quote) {
-        if (c === quote) quote = "";
-        else word += c;
-      } else if (c === '"' || c === "'" || c === "`") {
-        quote = c;
-        started = true;
-      } else if (c === "#" && !started) {
-        const end = script.indexOf("\n", i);
-        i = end < 0 ? script.length : end - 1;
-      } else if (/[\s;&|]/.test(c)) {
-        if (started) words.push(word);
-        word = "";
-        started = false;
-        if (words.length && /[;\n&|]/.test(c)) {
-          yield words;
-          words = [];
-        }
-      } else {
-        word += c;
-        started = true;
-      }
-    }
-    if (started && !quote) words.push(word);
-    if (words.length) yield words;
-  }
-  var fullCommit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
-  function matchesBranch(ref2, branch) {
-    return ref2 === branch || ref2.replace(/^(?:\*\/|(?:refs\/remotes\/)?origin\/|refs\/heads\/)/, "") === branch;
-  }
-  var valueOptions = /* @__PURE__ */ new Set([
-    "--depth",
-    "--shallow-since",
-    "--shallow-exclude",
-    "--filter",
-    "--origin",
-    "--upload-pack",
-    "--reference",
-    "--reference-if-able",
-    "--separate-git-dir",
-    "--template",
-    "--jobs",
-    "--config",
-    "--bundle-uri",
-    "--server-option",
-    "--ref-format",
-    "--revision",
-    "--branch",
-    "--create",
-    "--force-create",
-    "--orphan",
-    "--conflict",
-    "--pathspec-from-file",
-    "--strategy",
-    "--strategy-option"
-  ]);
-  var shortValueOptions = { clone: "bocju", switch: "cC", checkout: "bB", pull: "jsX" };
-  function operands(name, args) {
-    let ref2;
-    let noCheckout = false;
-    const positional = [];
-    const shortValues = shortValueOptions[name];
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (arg === "--") {
-        if (name !== "checkout") positional.push(...args.slice(i + 1, i + 3));
-        break;
-      }
-      if (arg.startsWith("--")) {
-        const key = arg.split("=", 1)[0];
-        if (key === "--no-checkout" || key === "--bare" || key === "--mirror") noCheckout = true;
-        if (!valueOptions.has(key)) continue;
-        const value = arg.includes("=") ? arg.slice(key.length + 1) : args[++i];
-        if (["--branch", "--create", "--force-create", "--orphan"].includes(key)) ref2 = value;
-      } else if (arg.startsWith("-") && arg !== "-") {
-        for (let n = 1; n < arg.length; n++) {
-          const flag = arg[n];
-          if (flag === "n") noCheckout = true;
-          if (!shortValues.includes(flag)) continue;
-          const value = arg.slice(n + 1) || args[++i];
-          if (name === "switch" || flag === "b" || flag === "B") ref2 = value;
-          break;
-        }
-      } else positional.push(arg);
-    }
-    return { ref: ref2, noCheckout, positional };
-  }
-  function gitCommand(words) {
-    let i = 0;
-    while (/^(?:[A-Za-z_]\w*=|(?:env|command|exec)$)/.test(words[i] ?? "")) i++;
-    if (!/^(?:.*\/)?git$/.test(words[i++] ?? "")) return;
-    let elsewhere = false;
-    while (words[i]?.startsWith("-")) {
-      const flag = words[i++];
-      if (flag === "--help" || flag === "--version") return;
-      if (flag.startsWith("-C") || /^--(?:git-dir|work-tree)(?:=|$)/.test(flag)) {
-        const dir = flag.startsWith("-C") ? flag.slice(2) || words[i++] : flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : words[i++];
-        const local = flag.startsWith("--git-dir") ? /^(?:\.\/)?\.git\/?$/ : /^(?:\.\/?)?$/;
-        if (dir === void 0 || !local.test(dir)) elsewhere = true;
-      } else if (flag === "--bare") elsewhere = true;
-      else if (/^(?:-c|--config-env|--namespace|--super-prefix)$/.test(flag)) i++;
-    }
-    const name = words[i++];
-    if (!name) return;
-    const args = words.slice(i);
-    if (args[0] === "--help" || args[0] === "-h") return;
-    if (name === "rev-parse") {
-      if (elsewhere || !/^HEAD(?:\^\{commit\})?$/.test(args.at(-1) ?? "")) return;
-      const flags = args.slice(0, -1);
-      if (flags.every((f) => /^(?:--verify|--quiet|-q|--end-of-options|--short(?:=\d+)?)$/.test(f)))
-        return { kind: "head", short: flags.some((f) => f.startsWith("--short")) };
-      return;
-    }
-    if (name === "config" && args[0] === "remote.origin.url" && args[1])
-      return elsewhere ? { kind: "change" } : { kind: "origin", remote: args[1] };
-    if (["checkout", "switch", "clone", "pull"].includes(name)) {
-      const { ref: ref2, noCheckout, positional } = operands(name, args);
-      const [first, second] = positional;
-      if (name === "clone")
-        return { kind: "clone", remote: first?.replace(/\/$/, ""), ref: ref2, noCheckout, directory: second, elsewhere };
-      if (name === "pull") return { kind: "pull", remote: first, ref: second, elsewhere };
-      return { kind: "checkout", ref: ref2 ?? first, start: ref2 ? first : void 0, elsewhere };
-    }
-    if (/^(?:reset|merge|rebase|cherry-pick|restore|revert|apply|am|commit|read-tree)$/.test(name))
-      return { kind: "change" };
-  }
-
-  // src/kubesphere/mate/buildCheckout.ts
-  var timestamp = /^\[?(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?(?:Z| ?[+-]\d\d:?\d\d)?\]?\s+/;
-  var jenkinsRemote = /^(?:Cloning repository|Fetching upstream changes from)\s+(\S+)/;
-  var revision = /^Checking out Revision ([0-9a-f]{40}|[0-9a-f]{64}) \(([^)]+)\)/i;
-  var buildStage = /^\[Pipeline\]\s+\{\s+\((?:编译|构建|打包|build\b|compile\b|package\b)/i;
-  var buildCommand = /^(?:\++\s+)?(?:(?:docker(?: image| buildx)?|buildah|podman) (?:bud|build|push)|(?:npm|pnpm|yarn) (?:run )?build|(?:\.\/)?(?:mvnw?|gradlew?)|go build|make|cargo build)\b/;
-  var pushAnnouncement = /^The push refers to repository \[/;
-  var abbreviated = /^[0-9a-f]{7,64}$/i;
-  var directoryName = (path) => path === "/" ? path : path.replace(/^\.\//, "").replace(/\/$/, "") || ".";
-  function consoleLines(log) {
-    return log.split(/[\n\r]/).map(
-      (raw) => raw.replace(/\x1b\[[0-9;]*m/g, "").trim().replace(timestamp, "")
-    );
-  }
-  function buildCheckout(lines, repository, branch, host) {
-    const expected = repository.replace(/\.git$/i, "");
-    const matches3 = (remote) => !!expected && repoPath(remote) === expected && (!host || repositoryHost(remote) === host);
-    let matched = false;
-    let jenkins = false;
-    let selected = false;
-    let pull = false;
-    let inspectHead;
-    let next = "";
-    let commit = null;
-    let frozen;
-    let clone;
-    let conflict = false;
-    let observed = "";
-    function record(sha) {
-      const value = sha.toLowerCase();
-      if (observed && value !== observed) {
-        if (fullCommit.test(value) && fullCommit.test(observed)) conflict = true;
-        else if (!value.startsWith(observed) && !observed.startsWith(value)) conflict = true;
-      }
-      if (value.length > observed.length) observed = value;
-      return value;
-    }
-    function invalidate2() {
-      if (observed || matched && selected) conflict = true;
-      commit = null;
-      clone = void 0;
-      selected = jenkins = pull = false;
-    }
-    for (const line of lines) {
-      if (!line) continue;
-      if (inspectHead) {
-        if (inspectHead === "short") {
-          if (abbreviated.test(line)) record(line);
-        } else if (fullCommit.test(line)) commit = record(line);
-        else if (inspectHead === "full") invalidate2();
-        inspectHead = void 0;
-      }
-      if (buildStage.test(line) || buildCommand.test(line) || pushAnnouncement.test(line)) {
-        if (conflict || !commit || frozen && frozen !== commit) return null;
-        frozen = commit;
-      }
-      if (/^(?:\[Pipeline\]|Loading library |Cloning the remote Git repository)/.test(line)) jenkins = false;
-      const remote = jenkinsRemote.exec(line)?.[1];
-      const origin = /^(?:来自|From)\s+(\S+)/.exec(line)?.[1];
-      if (remote || origin) {
-        matched = matches3(remote ?? origin);
-        if (!matched) invalidate2();
-        jenkins = !!remote && matched;
-        continue;
-      }
-      if (line.startsWith("Checking out Revision ")) {
-        const match = revision.exec(line);
-        if (match && jenkins && matchesBranch(match[2], branch)) {
-          commit = record(match[1]);
-          selected = false;
-        } else invalidate2();
-        continue;
-      }
-      const moved = /^HEAD is now at ([0-9a-f]{7,64})\b/i.exec(line);
-      if (moved && matched && (selected || observed)) record(moved[1]);
-      const switched = /^(?:Switched to (?:a new )?branch|Already on) '([^']+)'/.exec(line);
-      if (switched && !matchesBranch(switched[1], branch)) invalidate2();
-      const trace = /^(?:\++|>)\s+(.+)$/.exec(line);
-      if (trace) {
-        pull = false;
-        next = "";
-        for (const words of shellCommands(trace[1])) {
-          inspectHead = void 0;
-          if (words[0] === "cd") {
-            const directory = directoryName(words[1] ?? "~");
-            if (directory === ".") continue;
-            matched = clone?.directory === directory;
-            selected = matched && !!clone?.selected;
-            clone = void 0;
-            jenkins = false;
-            commit = null;
-            continue;
-          }
-          const git = gitCommand(words);
-          if (!git) continue;
-          if ("elsewhere" in git && git.elsewhere) {
-            invalidate2();
-            matched = false;
-          } else if (git.kind === "origin") {
-            matched = jenkins = matches3(git.remote);
-            if (!matched) invalidate2();
-          } else if (git.kind === "clone") {
-            matched = !!git.remote && matches3(git.remote);
-            if (!matched || !git.remote || git.ref && !matchesBranch(git.ref, branch)) {
-              invalidate2();
-              continue;
-            }
-            commit = null;
-            jenkins = false;
-            const directory = directoryName(git.directory ?? repoPath(git.remote).split("/").at(-1));
-            const checkedOut = !git.noCheckout && !!git.ref;
-            matched = directory === ".";
-            selected = matched && checkedOut;
-            clone = matched ? void 0 : { directory, selected: checkedOut };
-          } else if (git.kind === "checkout") {
-            if (git.ref && fullCommit.test(git.ref) && commit === git.ref.toLowerCase()) continue;
-            if (git.ref && matchesBranch(git.ref, branch) && (!git.start || matchesBranch(git.start, branch))) {
-              selected = true;
-              commit = null;
-            } else invalidate2();
-          } else if (git.kind === "pull" && selected && (!git.remote || git.remote === "origin") && (!git.ref || matchesBranch(git.ref, branch))) {
-            commit = null;
-            pull = true;
-          } else if (git.kind === "head") {
-            if (matched && (selected || commit))
-              inspectHead = git.short ? "short" : line.startsWith(">") ? "jenkins" : "full";
-          } else invalidate2();
-        }
-        continue;
-      }
-      if (!pull) continue;
-      if (line.startsWith("[Pipeline]")) {
-        pull = false;
-        continue;
-      }
-      const range = /^(?:更新|Updating) [a-f0-9]{7,64}\.\.([a-f0-9]{7,64})$/i.exec(line);
-      if (range) next = range[1];
-      else if (next && matched && /^(?:Fast-forward|快进)$/.test(line)) {
-        commit = record(next);
-        pull = false;
-      }
-    }
-    return frozen ?? null;
-  }
-
-  // src/kubesphere/mate/packageLog.ts
-  var imageName = /^(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::\d{1,5})?\/)?[a-z0-9]+(?:(?:[./]|__?|-+)[a-z0-9]+)*$/;
-  var tagPattern = /^\w[\w.-]{0,127}$/;
-  var pushPattern = /^(?:\++\s+)?(?:docker(?: image)?|podman) push(?:\s+|$)/;
-  var digestPattern = /^(\w[\w.-]{0,127}): digest: (sha256:[a-f0-9]{64})(?: size: \d+)?$/;
-  var buildahPattern = /^(?:\++\s+)?buildah (bud|build|push)(?:\s+|$)/;
-  var buildahSteps = [
-    /^Getting image source signatures$/,
-    /^Copying config \S+/,
-    /^Writing manifest to image destination$/,
-    /^Storing signatures$/
-  ];
-  var failure = /^(?:denied:|unauthorized:|error:|failed to |fatal:|time=.* level=(?:error|fatal)\b)/i;
-  var boundary = /^(?:\[Pipeline\]|\++\s|(?:docker|buildah|podman) |Finished: )/;
-  function target(ref2) {
-    const colon = ref2.lastIndexOf(":");
-    const name = ref2.slice(0, colon);
-    const tag = ref2.slice(colon + 1);
-    if (colon > 0 && name.length <= 255 && imageName.test(name) && tagPattern.test(tag)) {
-      return { name, tag, announced: false };
-    }
-  }
-  function buildahOperation(line, push) {
-    if (/[;&|<>]/.test(line)) return;
-    const args = line.replace(buildahPattern, "");
-    const tags = Array.from(args.matchAll(/(?:^|\s)(?:-t\s+|--tag[ =])(\S+)/g));
-    const ref2 = push ? /^(?:--tls-verify=(?:true|false)\s+)?(\S+)(?:\s+docker:\/\/\1)?$/.exec(args)?.[1] : tags.length === 1 && tags[0][1];
-    if (!ref2 || !target(ref2)) return;
-    return { kind: push ? "push" : "build", ref: ref2, progress: push ? 0 : 2 };
-  }
-  function parsePackageLog(log, repository, host, branch = "release") {
-    const lines = typeof log === "string" ? consoleLines(log) : log;
-    const images = /* @__PURE__ */ new Map();
-    const built = /* @__PURE__ */ new Set();
-    let pending;
-    let operation;
-    let incomplete = false;
-    for (const line of lines) {
-      const failed2 = failure.test(line) || /^Finished: (?!SUCCESS$)/.test(line);
-      if (operation) {
-        if (!failed2 && !boundary.test(line)) {
-          if (buildahSteps[operation.progress]?.test(line)) operation.progress++;
-          continue;
-        }
-        const { kind, ref: ref2, progress } = operation;
-        const completed2 = !failed2 && progress === buildahSteps.length;
-        if (kind === "build") {
-          if (completed2) built.add(ref2);
-        } else if (completed2 && built.has(ref2)) {
-          if (!images.has(ref2)) images.set(ref2, { ref: ref2, digest: null, proof: "buildah-manifest" });
-        } else {
-          incomplete = true;
-        }
-        operation = void 0;
-      }
-      if (failed2 && (pending || images.size)) incomplete = true;
-      const command = buildahPattern.exec(line);
-      if (command) {
-        if (pending) incomplete = true;
-        pending = void 0;
-        const push = command[1] === "push";
-        operation = buildahOperation(line, push);
-        if (push && !operation) incomplete = true;
-        if (operation?.kind === "build") built.delete(operation.ref);
-        continue;
-      }
-      if (pushPattern.test(line)) {
-        if (pending) incomplete = true;
-        pending = /[;&|<>]/.test(line) ? void 0 : target(line.split(/\s+/).pop());
-        if (!pending) incomplete = true;
-        continue;
-      }
-      const announced = /^The push refers to repository \[([^\]]+)\]$/.exec(line)?.[1];
-      if (announced) {
-        if (pending && (pending.announced || pending.name !== announced) || announced.length > 255 || !imageName.test(announced)) {
-          incomplete = true;
-          pending = void 0;
-        } else {
-          pending = { name: announced, tag: pending?.tag, announced: true };
-        }
-        continue;
-      }
-      if (!pending) continue;
-      const receipt = digestPattern.exec(line);
-      if (receipt) {
-        const tag = receipt[1];
-        const ref2 = pending.name + ":" + tag;
-        const digest = receipt[2];
-        const previous = images.get(ref2)?.digest;
-        if (pending.tag && pending.tag !== tag || previous && previous !== digest) {
-          incomplete = true;
-        } else {
-          images.set(ref2, { ref: ref2, digest, proof: "digest" });
-        }
-        pending = void 0;
-      } else if (failed2 || boundary.test(line)) {
-        incomplete = true;
-        pending = void 0;
-      }
-    }
-    return {
-      checkedOutCommit: buildCheckout(lines, repository, branch, host),
-      images: [...images.values()],
-      pushComplete: images.size > 0 && !pending && !operation && !incomplete
-    };
-  }
-
-  // src/kubesphere/mate/clusterTarget.ts
-  function clusterEnvironment(body, literals) {
-    const environment = /* @__PURE__ */ new Map();
-    for (const line of body.split(/[;\r\n]/)) {
-      const assignment = /^\s*(\w+)\s*=\s*(.*?)\s*$/.exec(line);
-      if (!assignment) continue;
-      const [, name, expression] = assignment;
-      const literal = /^\x01(\d+)\x01$/.exec(expression) ?? (name === "KUBECONFIG" && /^credentials\s*\(\s*\x01(\d+)\x01\s*\)$/.exec(expression));
-      const value = literal ? literals[Number(literal[1])] : void 0;
-      environment.set(name, environment.has(name) ? void 0 : value);
-    }
-    return environment;
-  }
-  var contextSelector = /(?:--(?:kube-context|context|cluster)(?:=|\s+)|\b(?:use-context|set-cluster|set-context)\s+|\b(?:contextName|clusterName)\s*:\s*|\b(?:KUBE_CONTEXT|HELM_KUBECONTEXT)\s*=\s*)['"]?([^\s'";,)\]]*)/gi;
-  var configSelector = /(?:--kubeconfig(?:=|\s+)|\bKUBECONFIG\s*=\s*)['"]?([^\s'";,)\]]*)/gi;
-  var clusterVariable = /^\$(?:([A-Za-z_]\w*)|\{(?:env\.)?([A-Za-z_]\w*)\}|env\.([A-Za-z_]\w*))$/;
-  var bindings = /\b(withKubeConfig|kubeconfigFile|kubeconfigContent|file)\s*\(([^)]*)\)/gi;
-  function boundContent(destination, args) {
-    const id = /^\s*credentialsId\s*:\s*((?:pre|test)-cluster)\s*,\s*variable\s*:\s*KUBECONFIG_CONFIG\s*$/.exec(
-      args
-    )?.[1];
-    return destination === TEST_CLUSTER && id === "test-cluster" || destination === DEFAULT_CLUSTER && id === "pre-cluster";
-  }
-  function usesTemporaryTestConfig(steps2) {
-    const binding = /\bkubeconfigContent\s*\(([^)]*)\)/.exec(steps2);
-    if (!binding || !boundContent(TEST_CLUSTER, binding[1])) return false;
-    const assignment = /^\s*KUBECONFIG=\$\(mktemp \/tmp\/agent-test-kubeconfig\.XXXXXX\)\s*$/m.exec(steps2);
-    const write = /^\s*printf\s+'%s'\s+"\$KUBECONFIG_CONFIG"\s*>\s*"\$KUBECONFIG"\s*$/m.exec(steps2);
-    if (!assignment || !write || binding.index >= assignment.index || assignment.index >= write.index)
-      return false;
-    if (!/^\s*export KUBECONFIG\s*$/m.test(steps2.slice(assignment.index, write.index))) return false;
-    if (/\b(?:helm|kubectl)\s/.test(steps2.slice(0, write.index))) return false;
-    return (steps2.match(/\bKUBECONFIG\s*=/g)?.length ?? 0) === 1 && !/\bKUBECONFIG_CONFIG\s*=|\bunset\s+KUBECONFIG\b/.test(steps2) && !/\$KUBECONFIG\b/.test(steps2.slice(write.index + write[0].length));
-  }
-  function matchesCluster(destination, steps2, environment) {
-    const values = [...environment].flatMap(
-      ([name, value]) => value && new RegExp(String.raw`\b${name}\b`).test(steps2) ? [value] : []
-    );
-    const commands = [steps2, ...values].join("\n");
-    const clusters = [DEFAULT_CLUSTER, TEST_CLUSTER, PRODUCTION_CLUSTER];
-    if (clusters.some((cluster) => cluster !== destination && commands.toLowerCase().includes(cluster)))
-      return false;
-    if (/\b(?:prod(?:uction)?|prd)[-_](?:kubeconfig|cluster)\b/i.test(commands)) return false;
-    if (/--(?:kube-apiserver|server)(?:=|\s)|\bHELM_KUBEAPISERVER\s*=/.test(commands)) return false;
-    if (environment.has("HELM_KUBEAPISERVER")) return false;
-    const valueOf = (source) => {
-      const variable = clusterVariable.exec(source);
-      if (!variable) return source;
-      const name = variable[1] ?? variable[2] ?? variable[3];
-      if (new RegExp(String.raw`\b${name}\s*=`).test(steps2)) return;
-      return environment.get(name);
-    };
-    const validConfig = (value) => {
-      if (!value || !/^[\w./-]+$/.test(value)) return false;
-      const file = value.split("/").at(-1);
-      const short = destination === TEST_CLUSTER ? "test" : "pre";
-      return file === destination || file === destination + "-kubeconfig" || file === short + "-kubeconfig";
-    };
-    for (const key of ["KUBE_CONTEXT", "HELM_KUBECONTEXT"]) {
-      if (environment.has(key) && environment.get(key) !== destination) return false;
-    }
-    if (environment.has("KUBECONFIG") && !validConfig(environment.get("KUBECONFIG"))) return false;
-    for (const [, source] of commands.matchAll(contextSelector)) {
-      if (valueOf(source) !== destination) return false;
-    }
-    for (const [selector, source] of commands.matchAll(configSelector)) {
-      if (destination === TEST_CLUSTER && selector === "KUBECONFIG=$(mktemp" && usesTemporaryTestConfig(steps2))
-        continue;
-      if (!validConfig(valueOf(source))) return false;
-    }
-    for (const [, kind, args] of steps2.matchAll(bindings)) {
-      if (kind?.toLowerCase() === "file" && !/\bvariable\s*:\s*KUBECONFIG\b/.test(args)) continue;
-      if (kind?.toLowerCase() === "kubeconfigcontent" && boundContent(destination, args)) continue;
-      const id = /\bcredentialsId\s*:\s*([^\s,\]]+)/.exec(args)?.[1];
-      if (!id || !validConfig(valueOf(id))) return false;
-    }
-    return true;
-  }
-
-  // src/kubesphere/mate/frontendStages.ts
-  var dependencies = /^(?:装依赖|安装依赖|依赖安装|install\s+dependencies)$/i;
-  var build = /^(?:前端构建|构建前端|前端打包|打包前端|build frontend|frontend build)$/i;
-  var installCommand = /^(?:(?:pnpm|npm)\s+(?:install|i)|npm\s+ci|yarn\s+install)(?:\s+--(?:frozen-lockfile|no-frozen-lockfile|prefer-offline|offline|immutable|ignore-scripts|no-audit|no-fund|legacy-peer-deps))*$/;
-  var buildCommand2 = /^(?:pnpm|npm|yarn)\s+(?:run\s+)?build(?:[:-](?:pre|test|prod|production))?$/;
-  var setup = [
-    // Jenkins 按任务名隔离工作区。只允许指定的目录变量，拒绝命令替换及其他动态表达式。
-    /^cd\s+(["']?)(?:[\w./-]|\$(?:(?:WORKSPACE|JOB_BASE_NAME)\b|\{(?:WORKSPACE|JOB_BASE_NAME)\}))+\1$/,
-    /^(?:pnpm|npm|yarn)\s+config\s+set\s+registry\s+["']?https?:\/\/[\w./:-]+["']?$/,
-    /^echo\s+["']?(?:\d{1,3}\.){3}\d{1,3}(?:\s+[\w.-]+)+["']?\s*>>\s*\/etc\/hosts$/
-  ];
-  function frontendStage(name) {
-    if (dependencies.test(name.trim())) return "dependencies";
-    if (build.test(name.trim())) return "build";
-  }
-  function verifyFrontendSteps(kind, body, literals) {
-    const commands = [];
-    for (const [, index] of body.matchAll(/\x01(\d+)\x01/g)) {
-      if (/\$\{(?!(?:WORKSPACE|JOB_BASE_NAME)\})/.test(literals[Number(index)])) return false;
-    }
-    const rest = body.replace(/\bcontainer\s*\(\s*\x01\d+\x01\s*\)\s*(?=\{)/g, "").replace(
-      /\bwithCredentials\s*\(\s*\[\s*(?:(?:usernamePassword|string|file|sshUserPrivateKey)\s*\(\s*(?:\w+\s*:\s*\x01\d+\x01\s*,?\s*)+\)\s*,?\s*)+\]\s*\)\s*(?=\{)/g,
-      ""
-    ).replace(/\bsh(?:\s+\x01(\d+)\x01|\s*\(\s*\x01(\d+)\x01\s*\))/g, (_, bare, wrapped) => {
-      commands.push(...literals[Number(bare ?? wrapped)].split(/\r?\n/));
-      return "";
-    });
-    if (!/^[\s{};]*$/.test(rest)) return false;
-    const required = kind === "dependencies" ? installCommand : buildCommand2;
-    let matched = false;
-    for (const line of commands) {
-      const command = line.trim();
-      if (!command || command.startsWith("#")) continue;
-      if (required.test(command)) matched = true;
-      else if (!setup.some((pattern) => pattern.test(command))) return false;
-    }
-    return matched;
-  }
-
-  // src/kubesphere/mate/guards.ts
-  function tokenize(source) {
-    if (!source || source.includes("")) {
-      return;
-    }
-    const literals = [];
-    const literal = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"""(?:\\[\s\S]|(?!""")[^\\])*"""|'(?:\\[\s\S]|[^'\\\r\n])*'|"(?:\\[\s\S]|[^"\\\r\n])*"|\/\*|['"]/g;
-    let malformed = false;
-    const code = source.replace(literal, (part) => {
-      if (part === "/*" || part.length === 1) {
-        malformed = true;
-      }
-      if (part.startsWith("/")) {
-        return " ";
-      }
-      const quote = part.startsWith("'''") || part.startsWith('"""') ? 3 : 1;
-      literals.push(part.slice(quote, -quote));
-      return `${literals.length - 1}`;
-    });
-    if (!malformed) {
-      return { code, literals };
-    }
-  }
-  function argumentsOf(source, start2) {
-    let depth = 0;
-    let end = start2;
-    for (; end < source.length; end++) {
-      const c = source[end];
-      if (c === "(" || c === "[") depth++;
-      if (c === ")" || c === "]") {
-        if (depth === 0) break;
-        depth--;
-        if (depth === 0 && source[start2] === "(") break;
-      }
-      if (depth) continue;
-      if (c === ";" || c === "}") break;
-      if (c === "\n" && !source.slice(start2, end).trimEnd().endsWith(",")) break;
-    }
-    return source.slice(start2, end);
-  }
-  function shellScript(args, literals) {
-    const fields2 = args.replace(/^\(\s*/, "");
-    let depth = 0;
-    let start2 = 0;
-    for (let i = 0; i <= fields2.length; i++) {
-      const c = fields2[i];
-      if (c === "(" || c === "[") depth++;
-      if (c === ")" || c === "]") depth--;
-      if (depth || c !== "," && c !== void 0) continue;
-      const match = /^\s*(?:(script)\s*:\s*)?\x01(\d+)\x01\s*$/.exec(fields2.slice(start2, i));
-      if (match && (match[1] || start2 === 0)) {
-        const raw = literals[Number(match[2])];
-        return raw.replace(
-          /\\([nrt'"\\$])/g,
-          (_, escaped) => escaped === "n" ? "\n" : escaped === "r" ? "\r" : escaped === "t" ? "	" : escaped
-        );
-      }
-      start2 = i + 1;
-    }
-  }
-  function checkoutConflict(source, literals, branch, remote) {
-    const wrongBranch = (value) => branch && !value.includes("$") && !matchesBranch(value, branch);
-    const wrongRef = (value) => value && !fullCommit.test(value) && value !== "HEAD" && /^[\p{L}\p{N}_][\p{L}\p{N}_./+@-]*$/u.test(value) && wrongBranch(value);
-    const wrongRepo = (value) => {
-      if (!remote) return false;
-      const host = repositoryHost(value);
-      const path = repoPath(value);
-      if (value.includes("$") && !host && !path) return false;
-      return host && host !== repositoryHost(remote) || path && path !== repoPath(remote) || !value.includes("$") && (!host || !path);
-    };
-    for (const step of source.matchAll(/\b(git|checkout|sh)\b\s*/g)) {
-      const args = argumentsOf(source, step.index + step[0].length);
-      if (step[1] === "sh") {
-        const script = shellScript(args, literals);
-        if (!script) continue;
-        for (const words of shellCommands(script)) {
-          const git = gitCommand(words);
-          if (git?.kind === "checkout" && (wrongRef(git.ref) || wrongRef(git.start))) return true;
-          if (git?.kind === "clone") {
-            if (git.ref && wrongBranch(git.ref)) return true;
-            if (git.remote && wrongRepo(git.remote)) return true;
-          }
-          if (git?.kind === "pull") {
-            if (wrongRef(git.ref)) return true;
-            if (git.remote && repositoryHost(git.remote) && wrongRepo(git.remote)) return true;
-          }
-        }
-        continue;
-      }
-      const positional = step[1] === "git" && /^\(?\s*\x01(\d+)\x01/.exec(args);
-      if (positional && wrongRepo(literals[Number(positional[1])])) return true;
-      for (const field2 of args.matchAll(/\b(url|branch)\s*:\s*\x01(\d+)\x01(?=\s*(?:[,\])]|$))/g)) {
-        const value = literals[Number(field2[2])];
-        if (field2[1] === "url" ? wrongRepo(value) : wrongBranch(value)) return true;
-      }
-      for (const branches of args.matchAll(/\bbranches\s*:\s*\[([\s\S]*?)\]\s*\]/g))
-        for (const name of branches[1].matchAll(/\bname\s*:\s*\x01(\d+)\x01/g))
-          if (wrongBranch(literals[Number(name[1])])) return true;
-    }
-    return false;
-  }
-  function blocks(source) {
-    const found = [];
-    let depth = 0;
-    let start2 = 0;
-    let body = 0;
-    for (let index = 0; index < source.length; index++) {
-      if (source[index] === "{") {
-        if (depth === 0) {
-          body = index + 1;
-        }
-        depth++;
-      } else if (source[index] === "}") {
-        depth--;
-        if (depth < 0) {
-          return;
-        }
-        if (depth === 0) {
-          found.push({
-            header: source.slice(start2, body - 1).trim(),
-            body: source.slice(body, index)
-          });
-          start2 = index + 1;
+    stage('\u53D1\u5E03\u5230\u6D4B\u8BD5\u73AF\u5883') {
+      when { environment name: 'INSTALLTEST', value: 'true' }
+      steps {
+        withCredentials([file(credentialsId: 'test-kubeconfig', variable: 'KUBECONFIG')]) {
+          sh 'kubectl --context learnking-test --namespace "$IDT_NAMESPACE" set image deployment/"$IDT_DEPLOYMENT" app="$IDT_PINNED_IMAGE"'
         }
       }
     }
-    if (!depth && !source.slice(start2).trim()) {
-      return found;
-    }
-  }
-  function directives(source) {
-    const parts = blocks(source);
-    if (!parts) return;
-    let agents = 0;
-    for (const part of parts) {
-      const prefix = /^agent\s+(?:any|none)(?:\s*;\s*|\s+)([a-zA-Z]+)$/.exec(part.header);
-      if (prefix) {
-        agents++;
-        part.header = prefix[1];
-      }
-      if (part.header === "agent") agents++;
-    }
-    return agents <= 1 ? parts : void 0;
-  }
-  var releaseName = /发布|部署|上线|deploy|rollout|release|install/i;
-  var releaseCall = /\b(?:helm|kubectl|kustomize|argocd|ansible-playbook|deploy|ssh(?!:\/\/)|scp|rsync|kubeconfig)\b|\bbuild\s+job\s*:|\b(?:load|httpRequest|evaluate)\b|\.sh\b/i;
-  var releaseParam = /\b(?:INSTALL|DEPLOY)[A-Z_]+/;
-  var buildName = /(?:构建|编译|上传|推送|打包).*(?:镜像|image)|(?:镜像|image).*(?:构建|编译|上传|推送|打包|build|push)|(?:build|push|docker|buildah).*image/i;
-  var knownStep = /拉代码|拉取代码|检出|代码分析|代码扫描|扫描报告|安全扫描|编译|单元测试|checkout|sonarqube|semgrep|^build$|^test$/i;
-  function scanKey(name) {
-    if (/semgrep/i.test(name)) return "semgrep-check";
-    if (/sonarqube|代码分析|代码扫描|扫描报告/i.test(name)) return "check-code";
-    if (/安全扫描/.test(name)) return "semgrep-check";
-  }
-  function matchesTarget(key, name, steps2, environment) {
-    const destination = key === "INSTALLTEST" ? TEST_CLUSTER : DEFAULT_CLUSTER;
-    if (releaseParam.test(steps2) || !matchesCluster(destination, steps2, environment)) return false;
-    if (key === "INSTALLPRE") {
-      return /预生产|预产|\bpre\b/i.test(name) && !/测试|正式|生产|prod(?:uction)?\b|prd\b|test\b/i.test(name.replace(/预生产/g, "")) && !/\btest[-_](?:kubeconfig|cluster)\b|\b(?:DOMAINTEST|CMDTEST)\b/i.test(steps2);
-    }
-    const testSteps = steps2.replace(/\bdeployment\.cmd(?=\s*=)/g, "");
-    return key === "INSTALLTEST" && /测试|\btest\b/i.test(name) && !/预产|正式|生产|prod(?:uction)?\b|prd\b|\bpre\b/i.test(name) && !/\bpre[-_](?:kubeconfig|cluster)\b|\b(?:DOMAIN|CMD)\b/i.test(testSteps);
-  }
-  function inspectStages(source, flags, mode, verifiedAbsent, armDisabled = false, targets2 = defaultTargets(mode), branch, requiredScans = /* @__PURE__ */ new Map(), remote) {
-    const reject = (error) => ({ error, deployStages: [], buildStages: [] });
-    const unknown = reject("\u65E0\u6CD5\u6838\u5B9E Jenkinsfile \u7684\u53D1\u5E03\u8DEF\u5F84\uFF0C\u8BF7\u4ECE\u539F\u751F\u6D41\u6C34\u7EBF\u6838\u5BF9\u5E76\u8FD0\u884C");
-    const tokens = tokenize(source);
-    if (!tokens) {
-      return unknown;
-    }
-    const { code, literals } = tokens;
-    const restore = (body) => body.replace(/\x01(\d+)\x01/g, (_, n) => literals[Number(n)]);
-    const skippedTest = !targets2.test && !flags.has("INSTALLTEST") && verifiedAbsent.includes("INSTALLTEST") && restore(code).match(/\bINSTALLTEST\b/g)?.length === 1;
-    const missingPre = !flags.has("INSTALLPRE");
-    const preReferences = restore(code).match(/\bINSTALLPRE\b/g)?.length ?? 0;
-    let fixedPre;
-    const top = blocks(code);
-    if (top?.length !== 1 || top[0]?.header !== "pipeline") {
-      return unknown;
-    }
-    const sections = directives(top[0].body);
-    if (!sections || sections.filter((b) => b.header === "stages").length !== 1) {
-      return unknown;
-    }
-    const bindings2 = sections.filter((section) => section.header === "environment");
-    if (bindings2.length > 1) return unknown;
-    const environment = clusterEnvironment(bindings2[0]?.body ?? "", literals);
-    for (const section of sections) {
-      if (!["stages", "agent", "parameters", "options", "tools", "environment", "triggers"].includes(
-        section.header
-      )) {
-        return unknown;
-      }
-      if (section.header === "environment" && /\b(?:BRANCH|GITURL)\s*=/.test(section.body))
-        return reject("\u6D41\u6C34\u7EBF\u73AF\u5883\u53D8\u91CF\u8986\u76D6\u6784\u5EFA\u5206\u652F\u6216\u4ED3\u5E93\uFF0C\u65E0\u6CD5\u786E\u8BA4\u6784\u5EFA\u7248\u672C");
-      if (section.header === "environment" && releaseParam.test(restore(section.body))) {
-        const assignment = /(?:^|[\n;])[ \t]*INSTALLPRE\s*=\s*\x01(\d+)\x01[ \t]*(?=[;\r\n]|$)/.exec(
-          section.body
-        );
-        const literal = assignment && literals[Number(assignment[1])];
-        if (missingPre && fixedPre === void 0 && assignment && (literal === "true" || literal === "false") && !releaseParam.test(restore(section.body.replace(assignment[0], "")))) {
-          fixedPre = literal === "true";
-          continue;
-        }
-        return reject("\u6D41\u6C34\u7EBF\u73AF\u5883\u53D8\u91CF\u53EF\u80FD\u8986\u76D6\u53D1\u5E03\u5F00\u5173\uFF0C\u65E0\u6CD5\u9A8C\u8BC1\u53D1\u5E03\u76EE\u6807");
-      }
-    }
-    const stages = blocks(sections.find((b) => b.header === "stages").body);
-    if (!stages?.length) {
-      return unknown;
-    }
-    const deployStages = [];
-    const confirmed = /* @__PURE__ */ new Set();
-    const buildStages = [];
-    const scanStages = [];
-    const scans = /* @__PURE__ */ new Set();
-    const dependencyStages = [];
-    const skippedStages = [];
-    const names = /* @__PURE__ */ new Set();
-    let prePolicy;
-    for (const stage of stages) {
-      const header = /^stage\s*\(\s*\x01(\d+)\x01\s*\)$/.exec(stage.header);
-      const name = header && literals[Number(header[1])];
-      if (!name || name.length > 160 || /[\r\n$@]|:\/\//.test(name) || names.has(name)) {
-        return unknown;
-      }
-      names.add(name);
-      const parts = directives(stage.body);
-      if (!parts || parts.some((p) => !["steps", "when", "agent", "options", "tools"].includes(p.header)) || parts.filter((p) => p.header === "steps").length !== 1 || parts.filter((p) => p.header === "when").length > 1) {
-        return reject("\u65E0\u6CD5\u8BC6\u522B\u9636\u6BB5\u300C" + name + "\u300D\u7684\u6267\u884C\u6307\u4EE4\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u6838\u5BF9");
-      }
-      const when = parts.find((p) => p.header === "when")?.body ?? "";
-      const rawSteps = parts.find((p) => p.header === "steps").body;
-      if (checkoutConflict(rawSteps, literals, branch, remote))
-        return reject("\u6D41\u6C34\u7EBF\u660E\u786E\u68C0\u51FA\u7684\u4ED3\u5E93\u6216\u5206\u652F\u4E0E\u672C\u6B21\u9009\u62E9\u4E0D\u7B26\uFF0C\u8BF7\u6838\u5BF9\u68C0\u51FA\u6B65\u9AA4");
-      const steps2 = restore(rawSteps);
-      const frontend = frontendStage(name);
-      if (frontend) {
-        if (when.trim() || releaseCall.test(steps2) || releaseParam.test(steps2) || !verifyFrontendSteps(frontend, rawSteps, literals))
-          return reject(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${name}\u300D\u7684\u524D\u7AEF\u6784\u5EFA\u547D\u4EE4\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
-        if (frontend === "dependencies") dependencyStages.push(name);
-        continue;
-      }
-      const publishes = releaseName.test(name) || releaseCall.test(steps2) || releaseCall.test(restore(when)) || releaseParam.test(steps2) || releaseParam.test(restore(when));
-      const condition = /^\s*environment\s+name\s*:\s*\x01(\d+)\x01\s*,\s*value\s*:\s*\x01(\d+)\x01\s*;?\s*$/.exec(when);
-      const key = condition && literals[Number(condition[1])];
-      const trigger = condition && literals[Number(condition[2])];
-      if (!publishes) {
-        const scan = scanKey(name);
-        if (scan && requiredScans.has(scan)) {
-          if (parts.some((part) => part.header === "when") && (key !== scan || trigger !== requiredScans.get(scan)))
-            return reject(`\u65E0\u6CD5\u786E\u8BA4\u9636\u6BB5\u300C${name}\u300D\u4F1A\u6309\u672C\u6B21\u68C0\u67E5\u8BBE\u7F6E\u6267\u884C\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u6761\u4EF6`);
-          scanStages.push(name);
-          if (!/报告|report/i.test(name)) scans.add(scan);
-        } else if (buildName.test(name)) {
-          const skipArm = armDisabled && /arm/i.test(name) && key === "DOCKERARM" && trigger === "true";
-          if (!skipArm) buildStages.push(name);
-        } else if (!knownStep.test(name)) {
-          return reject(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${name}\u300D\u7684\u7528\u9014\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
-        }
-        continue;
-      }
-      if (missingPre && /发布|部署|deploy|rollout/i.test(name) && matchesTarget("INSTALLPRE", name, steps2, environment)) {
-        const unconditional = !parts.some((p) => p.header === "when");
-        const preGate = key === "INSTALLPRE" && trigger === "true";
-        const branchGate = key === "BRANCH" && branch && trigger && /^[\w./-]+$/.test(trigger) && !/\bBRANCH\s*=|\bBRANCH\s*:/.test(restore(code));
-        const expectedReferences = (preGate ? 1 : 0) + (fixedPre === void 0 ? 0 : 1);
-        if (prePolicy || preReferences !== expectedReferences || !(unconditional || preGate || branchGate)) {
-          return reject(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${name}\u300D\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u6761\u4EF6\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
-        }
-        const enabled2 = unconditional ? true : branchGate ? branch === trigger : fixedPre;
-        prePolicy = enabled2 === void 0 ? "conditional" : enabled2 ? "fixed" : "skipped";
-        if (targets2.pre) {
-          if (enabled2 === false)
-            return {
-              ...reject("\u5F53\u524D\u914D\u7F6E\u4F1A\u8DF3\u8FC7\u9884\u751F\u4EA7\u53D1\u5E03\uFF0C\u8BF7\u6838\u5BF9\u5206\u652F\u6216\u9009\u62E9\u5176\u4ED6\u6D41\u6C34\u7EBF"),
-              blockReason: "pre-unavailable"
-            };
-          deployStages.push(name);
-          confirmed.add("INSTALLPRE");
-        } else {
-          if (enabled2 === true) return reject("\u5F53\u524D\u6D41\u6C34\u7EBF\u4F1A\u81EA\u52A8\u53D1\u5E03\u5230\u9884\u751F\u4EA7\uFF0C\u65E0\u6CD5\u6309\u672C\u6B21\u8981\u6C42\u5173\u95ED\u53D1\u5E03");
-          if (enabled2 === void 0)
-            return reject("\u7F3A\u5C11 INSTALLPRE\uFF0C\u65E0\u6CD5\u786E\u8BA4\u672C\u6B21\u8FD0\u884C\u4F1A\u8DF3\u8FC7\u9884\u751F\u4EA7\u53D1\u5E03\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u6761\u4EF6");
-          skippedStages.push(name);
-        }
-        continue;
-      }
-      if (skippedTest && key === "INSTALLTEST" && trigger === "true" && name === "\u53D1\u5E03\u5230\u6D4B\u8BD5\u73AF\u5883") {
-        if (!matchesTarget(key, name, steps2, environment))
-          return reject("\u7F3A\u5C11 INSTALLTEST\uFF0C\u4E14\u6D4B\u8BD5\u53D1\u5E03\u9636\u6BB5\u6307\u5411\u7684\u96C6\u7FA4\u65E0\u6CD5\u6838\u5B9E\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u6838\u5BF9");
-        skippedStages.push(name);
-        continue;
-      }
-      if (!key || !flags.has(key) || !trigger || !/^true$/i.test(trigger)) {
-        return reject(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${name}\u300D\u7684\u53D1\u5E03\u6761\u4EF6\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
-      }
-      const selected = key === "INSTALLPRE" && targets2.pre || key === "INSTALLTEST" && targets2.test;
-      if (selected || flags.get(key) === trigger) {
-        if (!selected || flags.get(key) !== trigger || !matchesTarget(key, name, steps2, environment)) {
-          return reject(`\u9636\u6BB5\u300C${name}\u300D\u7684\u53D1\u5E03\u76EE\u6807\u4E0E\u672C\u6B21\u64CD\u4F5C\u4E0D\u7B26`);
-        }
-        confirmed.add(key);
-        deployStages.push(name);
-      } else {
-        skippedStages.push(name);
-      }
-    }
-    if (targets2.pre && !confirmed.has("INSTALLPRE")) {
-      return { ...reject("\u672A\u786E\u8BA4\u53EF\u6267\u884C\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u53D1\u5E03\u6761\u4EF6"), blockReason: "pre-unavailable" };
-    }
-    if (targets2.test && !confirmed.has("INSTALLTEST")) {
-      return reject("\u672A\u786E\u8BA4\u53EF\u6267\u884C\u7684\u72EC\u7ACB\u6D4B\u8BD5\u53D1\u5E03\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u53D1\u5E03\u6761\u4EF6");
-    }
-    if ((mode === "package" || !deployStages.length) && !buildStages.length) {
-      return reject("\u672A\u786E\u8BA4\u955C\u50CF\u6784\u5EFA\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u914D\u7F6E");
-    }
-    for (const key of requiredScans.keys()) {
-      if (!scans.has(key)) {
-        const name = key === "check-code" ? "SonarQube \u4EE3\u7801\u5206\u6790" : "Semgrep \u5B89\u5168\u626B\u63CF";
-        return reject(`\u5DF2\u5F00\u542F ${name}\uFF0C\u4F46\u672A\u786E\u8BA4\u5BF9\u5E94\u7684\u626B\u63CF\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u914D\u7F6E`);
-      }
-    }
-    return { deployStages, buildStages, skippedStages, dependencyStages, scanStages, prePolicy };
-  }
-
-  // src/kubesphere/mate/template.ts
-  var standardParams = /* @__PURE__ */ new Set([
-    "BRANCH",
-    "GITURL",
-    "DOMAIN",
-    "DOMAINTEST",
-    "Replicas",
-    "PORT",
-    "URLPATH",
-    "CMD",
-    "CMDTEST",
-    "DOCKERFILE",
-    "DOCKERFILEARM",
-    "DOCKERARM",
-    "check-code",
-    "semgrep-check"
-  ]);
-  var deploymentSwitch = /^(?:INSTALL|DEPLOY)_?[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/;
-  var disabledSwitch = /^(?:false|fale)$/i;
-  var enabled = /^true$/i;
-  function branchError(branch) {
-    if (!branch) {
-      return "\u8BF7\u8F93\u5165 Git \u5206\u652F";
-    }
-    if (!/^[\p{L}\p{N}_][\p{L}\p{N}_./-]*$/u.test(branch) || /^(?:(?:FETCH_|ORIG_|MERGE_|REBASE_|CHERRY_PICK_)?HEAD$|refs\/)/.test(branch) || branch.includes("..") || branch.endsWith(".") || branch.split("/").some((section) => !section || section.startsWith(".") || section.endsWith(".lock"))) {
-      return "\u5206\u652F\u540D\u65E0\u6548\uFF0C\u5FEB\u6377\u8FD0\u884C\u4EC5\u652F\u6301\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u4E0B\u5212\u7EBF\u3001\u77ED\u6A2A\u7EBF\u3001\u70B9\u548C\u659C\u6760\u7EC4\u6210\u7684\u5E38\u89C4\u5206\u652F\u540D";
-    }
-  }
-  function switchValue(param, on) {
-    if (param.kind === "boolean") {
-      return on;
-    }
-    const matches3 = on ? enabled : disabledSwitch;
-    if (param.kind === "choice") {
-      const choices = param.choices ?? [];
-      const canonical2 = String(on);
-      if (choices.includes(canonical2)) {
-        return canonical2;
-      }
-      return choices.find((value) => matches3.test(value));
-    }
-    if (param.kind === "string" && typeof param.value === "string") {
-      if (matches3.test(param.value)) {
-        return param.value;
-      }
-      if (enabled.test(param.value) || disabledSwitch.test(param.value)) {
-        return String(on);
-      }
-    }
-  }
-  var optionNames = {
-    pre: "INSTALLPRE",
-    test: "INSTALLTEST",
-    arm: "DOCKERARM",
-    sonar: "check-code",
-    semgrep: "semgrep-check"
-  };
-  var optionKeys = Object.keys(optionNames);
-  function runControls(params, options, checks) {
-    return optionKeys.flatMap((key) => {
-      const name = optionNames[key];
-      const param = params.find((p) => p.name === name);
-      if (!param || !validDefault(param)) return [];
-      const choices = [true, false].filter((on) => switchValue(param, on) !== void 0);
-      if (key === "pre" && options.pre && !choices.includes(true)) return [];
-      const raw = String(checks[name] ?? param.value);
-      const value = options[key] ?? (enabled.test(raw) ? true : disabledSwitch.test(raw) ? false : void 0);
-      return [{ key, choices, value }];
-    });
-  }
-  function validDefault(param) {
-    switch (param.kind) {
-      case "boolean":
-        return typeof param.value === "boolean";
-      case "choice":
-        return typeof param.value === "string" && !!param.choices?.includes(param.value);
-      case "string":
-      case "text":
-        return typeof param.value === "string";
-      default:
-        return false;
-    }
-  }
-  function requestedChecks(params, intent) {
-    const checks = {};
-    for (const [name, on] of [
-      ["check-code", intent.sonar],
-      ["semgrep-check", intent.semgrep]
-    ]) {
-      const param = params.find((p) => p.name === name);
-      if (!param && (!on || intent.fromPreferences)) continue;
-      const value = param && switchValue(param, on);
-      if (intent.fromPreferences) {
-        checks[name] = value ?? null;
-        continue;
-      }
-      if (value === void 0) return { error: `\u65E0\u6CD5\u6309\u8981\u6C42${on ? "\u5F00\u542F" : "\u5173\u95ED"}\u68C0\u67E5\u53C2\u6570 ${name}` };
-      checks[name] = value;
-    }
-    return { checks };
-  }
-  function makeTemplate(definitions, jenkinsfile, mode, branch, verifiedAbsent = [], checks = {}, options) {
-    const params = [];
-    const reject = (error) => ({ params: [], error, deployStages: [], buildStages: [] });
-    if (mode !== "package" && mode !== "deploy") {
-      return reject("\u8BF7\u9009\u62E9\u90E8\u7F72\u5230\u9884\u751F\u4EA7\u6216\u751F\u4EA7\u6253\u5305");
-    }
-    const selected = mode === "package" && !options ? "release" : branch;
-    const targets2 = options ?? defaultTargets(mode);
-    if (options) {
-      if (typeof options.pre !== "boolean" || typeof options.test !== "boolean" || Object.entries(options).some(([k, v]) => !Object.hasOwn(optionNames, k) || typeof v !== "boolean")) {
-        return reject("\u672C\u6B21\u8FD0\u884C\u7684\u5F00\u5173\u914D\u7F6E\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9");
-      }
-      for (const key of optionKeys) {
-        if (key === "pre" || options[key] === void 0 || key === "test" && !options.test) continue;
-        if ((key === "sonar" || key === "semgrep") && options[key] === false) continue;
-        if (!definitions.some((p) => p.name === optionNames[key])) {
-          return reject(`\u6D41\u6C34\u7EBF\u672A\u63D0\u4F9B ${optionNames[key]} \u53C2\u6570\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u8FD0\u884C\u914D\u7F6E`);
+    stage('\u53D1\u5E03\u5230\u9884\u751F\u4EA7\u73AF\u5883') {
+      when { environment name: 'INSTALLPRE', value: 'true' }
+      steps {
+        withCredentials([file(credentialsId: 'pre-kubeconfig', variable: 'KUBECONFIG')]) {
+          sh 'kubectl --context learnking-pre --namespace "$IDT_NAMESPACE" set image deployment/"$IDT_DEPLOYMENT" app="$IDT_PINNED_IMAGE"'
         }
       }
     }
-    const reason2 = branchError(selected);
-    if (reason2) {
-      return reject(reason2);
-    }
-    const names = /* @__PURE__ */ new Set();
-    const switches = /* @__PURE__ */ new Map();
-    const requiredScans = /* @__PURE__ */ new Map();
-    for (const definition2 of definitions) {
-      const param = { ...definition2 };
-      const { name, kind } = param;
-      if (!/^[\w-]{1,80}$/.test(name)) return reject("\u6D41\u6C34\u7EBF\u542B\u672A\u652F\u6301\u7684\u53C2\u6570\u540D\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5BF9");
-      if (names.has(name)) {
-        return reject(`\u6D41\u6C34\u7EBF\u53C2\u6570 ${name} \u91CD\u590D\uFF0C\u65E0\u6CD5\u786E\u8BA4\u751F\u6548\u503C`);
-      }
-      names.add(name);
-      if (kind === "password" || /password|token|secret|credential|api.?key/i.test(name)) {
-        return reject("\u6D41\u6C34\u7EBF\u542B\u654F\u611F\u53C2\u6570\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C");
-      }
-      if (!standardParams.has(name) && !deploymentSwitch.test(name)) {
-        return reject(`\u5C1A\u672A\u6838\u5B9E\u53C2\u6570 ${name} \u7684\u7528\u9014\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);
-      }
-      if (!validDefault(param)) {
-        return reject(`\u53C2\u6570 ${name} \u7684\u7C7B\u578B\u3001\u9ED8\u8BA4\u503C\u6216\u9009\u9879\u4E0E\u5B9A\u4E49\u4E0D\u7B26`);
-      }
-      if (name === "BRANCH") {
-        if (kind !== "string" && (kind !== "choice" || !param.choices?.includes(selected))) {
-          return reject(`\u6D41\u6C34\u7EBF\u4E0D\u652F\u6301\u6240\u9009\u5206\u652F ${selected}`);
-        }
-        param.value = selected;
-      }
-      const optionKey = optionKeys.find((key) => optionNames[key] === name);
-      const override = optionKey && !deploymentSwitch.test(name) ? options?.[optionKey] : void 0;
-      if (override !== void 0) {
-        const value = switchValue(param, override);
-        if (value === void 0) {
-          return reject(`\u53C2\u6570 ${name} \u4E0D\u652F\u6301${override ? "\u5F00\u542F" : "\u5173\u95ED"}\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9`);
-        }
-        param.value = value;
-      } else if (name === "check-code" || name === "semgrep-check") {
-        const selectedCheck = checks[name];
-        const off = switchValue(param, false);
-        if (kind === "string" && typeof off === "string") {
-          const on = switchValue(param, true);
-          if (typeof on === "string") param.choices = [on, off];
-        }
-        if (selectedCheck === void 0) {
-          param.value = off ?? param.value;
-        } else if (selectedCheck !== null) {
-          const valid = kind === "boolean" && typeof selectedCheck === "boolean" || (kind === "choice" || kind === "string") && typeof selectedCheck === "string" && param.choices?.includes(selectedCheck);
-          if (!valid) return reject(`\u68C0\u67E5\u53C2\u6570 ${name} \u7684\u9009\u9879\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u5237\u65B0\u53C2\u6570`);
-          param.value = selectedCheck;
-        }
-      }
-      if ((name === "check-code" || name === "semgrep-check") && enabled.test(String(param.value))) {
-        requiredScans.set(name, String(param.value));
-      }
-      if (deploymentSwitch.test(name)) {
-        const on = name === "INSTALLPRE" && targets2.pre || name === "INSTALLTEST" && targets2.test;
-        const value = switchValue(param, on);
-        if (value === void 0) {
-          if (name === "INSTALLPRE" && on)
-            return {
-              ...reject("\u5F53\u524D\u6D41\u6C34\u7EBF\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u5F00\u5173\uFF08INSTALLPRE\uFF09\u6CA1\u6709\u53EF\u7528\u7684\u5F00\u542F\u9009\u9879"),
-              blockReason: "pre-unavailable"
-            };
-          return reject(`\u53C2\u6570 ${name} \u7F3A\u5C11\u53EF\u786E\u8BA4\u7684${on ? "\u5F00\u542F" : "\u5173\u95ED"}\u9009\u9879`);
-        }
-        param.value = value;
-        switches.set(name, String(value));
-      }
-      params.push(param);
-    }
-    if (!names.has("BRANCH")) {
-      return reject("\u6D41\u6C34\u7EBF\u672A\u63D0\u4F9B BRANCH \u53C2\u6570\uFF0C\u65E0\u6CD5\u6307\u5B9A\u6784\u5EFA\u5206\u652F");
-    }
-    const arm = params.find((p) => p.name === "DOCKERARM");
-    const armDisabled = arm !== void 0 && disabledSwitch.test(String(arm.value));
-    const result = inspectStages(
-      jenkinsfile,
-      switches,
-      mode,
-      verifiedAbsent,
-      armDisabled,
-      targets2,
-      selected,
-      requiredScans,
-      String(params.find((p) => p.name === "GITURL")?.value ?? "").trim()
-    );
-    return { params: result.error ? [] : params, ...result };
   }
-
-  // src/kubesphere/mate/login.ts
-  function isLoginPage(url) {
-    if (!url?.startsWith(ORIGIN + "/")) return false;
-    const { pathname, hash: hash2 } = new URL(url);
-    return /^\/login\/?$/i.test(pathname) || /^#\/login(?:[/?]|$)/i.test(hash2);
-  }
-  async function activeLoginTab() {
-    const target2 = await lastNormalWindow();
-    if (target2?.id === void 0 || target2.state === "minimized") return;
-    const tabs = await chrome.tabs.query({ active: true, windowId: target2.id, url: ORIGIN + "/*" });
-    return tabs.find((tab) => isLoginPage(tab.url));
-  }
-  var opening;
-  function startDingTalk() {
-    opening ??= openEntry().finally(() => {
-      opening = void 0;
-    });
-    return opening;
-  }
-  function hasReceiver(id) {
-    return pageRequest(id, { action: "ks-login-ready" }, 1e3).catch(() => false);
-  }
-  async function openEntry() {
-    const existing = await activeLoginTab();
-    let id = existing?.id;
-    if (existing && id !== void 0 && await hasReceiver(id)) {
-      await chrome.windows.update(existing.windowId, { focused: true });
-    } else {
-      id = (await openConsoleTab(ORIGIN + "/")).id;
-    }
-    if (id === void 0) throw new KsError("\u65E0\u6CD5\u6253\u5F00 KubeSphere \u767B\u5F55\u9875\uFF0C\u8BF7\u4ECE\u63A7\u5236\u53F0\u767B\u5F55");
-    const deadline = Date.now() + POLICY.loginEntryWait;
-    while (Date.now() < deadline) {
-      const tab = await chrome.tabs.get(id).catch(() => void 0);
-      if (!tab || !tab.active) return "closed";
-      if (tab.status === "complete" && !tab.pendingUrl && tab.url?.startsWith(ORIGIN + "/") && await hasReceiver(id)) {
-        if (!isLoginPage(tab.url) && new URL(tab.url).pathname !== "/") return "console";
-        const result = await pageRequest(id, { action: "ks-dingtalk" }, 2e3).catch(
-          () => void 0
-        );
-        if (result !== "waiting") return result ?? "manual";
-      }
-      await new Promise((resolve2) => setTimeout(resolve2, 250));
-    }
-    return "manual";
-  }
-
-  // src/kubesphere/mate/sessionHealth.ts
-  var verifying = /* @__PURE__ */ new Map();
-  function pruneSessionHistory(state) {
-    const now = Date.now();
-    const recent = (at) => Number.isSafeInteger(at) && at > now - KEEP_ALIVE.historyMs && at <= now;
-    const last = state.keepAliveResult;
-    if (last && !recent(last.at)) delete state.keepAliveResult;
-    const retry = state.keepAliveRetry;
-    if (retry && (!state.keepAlive.enabled || !recent(retry.startedAt) || !Number.isSafeInteger(retry.nextAt) || retry.nextAt < retry.startedAt || retry.nextAt > now + Math.max(...KEEP_ALIVE.retryDelaysMs) || !Array.isArray(retry.responses) || !retry.responses.length || retry.responses.length > KEEP_ALIVE.retryDelaysMs.length || !retry.responses.every((item) => typeof item === "string") || !["timer", "startup", "wake"].includes(retry.source))) {
-      delete state.keepAliveRetry;
-    }
-    if (!Array.isArray(state.keepAliveHistory)) {
-      state.keepAliveHistory = last && recent(last.at) ? [{ source: "legacy", at: last.at, status: last.status }] : [];
-    } else {
-      state.keepAliveHistory = state.keepAliveHistory.filter((record) => recent(record?.at));
-    }
-    if (state.connection === "recovering") {
-      const pending = pendingRecovery(state);
-      if (!state.keepAlive.enabled || !pending?.nextAt || !KEEP_ALIVE.recoveryOffsetsMs.some((offset) => pending.at + offset === pending.nextAt)) {
-        expireSession(state, "\u4F1A\u8BDD\u590D\u6838\u5DF2\u4E2D\u65AD\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5\u6216\u767B\u5F55 KubeSphere");
-      }
-    }
-  }
-  function pendingRecovery(state) {
-    if (state.connection === "recovering")
-      return state.keepAliveHistory?.find((row) => row.status === "recovering");
-  }
-  function finishRecovery(state, record, status, reason2) {
-    delete record.nextAt;
-    record.status = status;
-    record.reason = reason2;
-    record.durationMs = Math.max(0, Date.now() - record.at);
-    if (status === "recovered") record.recoveredAt = state.lastSync;
-    if (state.keepAliveResult?.status === "recovering" && state.keepAliveResult.at === record.at) {
-      state.keepAliveResult = { at: Date.now(), status };
-    }
-  }
-  function expireSession(state, reason2, confirmed = true) {
-    const pending = pendingRecovery(state);
-    if (pending) finishRecovery(state, pending, confirmed ? "login" : "uncertain", reason2);
-    state.connection = confirmed ? "login" : "error";
-    state.warning = confirmed ? "\u8BF7\u767B\u5F55 KubeSphere\uFF0C\u767B\u5F55\u540E\u5C06\u81EA\u52A8\u540C\u6B65\u670D\u52A1\u3002" : reason2;
-  }
-  function linkSessionRecovery(state) {
-    const pending = pendingRecovery(state);
-    if (pending) {
-      finishRecovery(state, pending, "recovered", "\u6B64\u524D\u670D\u52A1\u7AEF\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u73B0\u5DF2\u91CD\u65B0\u540C\u6B65\u670D\u52A1");
-    } else if (state.connection === "login" || state.connection === "error") {
-      const status = state.connection === "login" ? "login" : "uncertain";
-      const login = state.keepAliveHistory?.find((row) => row.status === status);
-      if (login && !login.recoveredAt && login.at <= state.lastSync) login.recoveredAt = state.lastSync;
-      if (state.keepAliveResult?.status === status)
-        state.keepAliveResult = { at: state.lastSync, status: "recovered" };
-    }
-  }
-  function recordSession(state, event, stale = false) {
-    if (!stale) {
-      if (pendingRecovery(state)) return;
-      if (event.status === "recovering") {
-        if (state.keepAlive.enabled && state.connection !== "login") {
-          delete state.keepAliveRetry;
-          state.connection = "recovering";
-          state.warning = "\u6B63\u5728\u590D\u6838 KubeSphere \u4F1A\u8BDD\uFF0C\u6682\u65F6\u65E0\u6CD5\u63D0\u4EA4\u90E8\u7F72\u6216\u6253\u5305\u3002\u5DF2\u63D0\u4EA4\u7684\u4EFB\u52A1\u4F1A\u4FDD\u7559\u3002";
-          event.nextAt = event.at + KEEP_ALIVE.recoveryOffsetsMs[0];
-          event.responses ??= [event.response ?? "\u672A\u627E\u5230\u4F1A\u8BDD\u4EE4\u724C"];
-          event.retryCount ??= 0;
-          event.reason = "\u670D\u52A1\u7AEF\u6682\u65F6\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u6B63\u5728\u7B49\u5F85\u63A7\u5236\u53F0\u6062\u590D";
-        } else {
-          event.status = "login";
-        }
-      }
-      if (event.status === "login") expireSession(state, event.reason ?? "\u767B\u5F55\u5DF2\u5931\u6548");
-    }
-    if (!state.keepAlive.enabled) return;
-    const history2 = state.keepAliveHistory ??= [];
-    if (event.source === "timer" || event.source === "startup" || event.source === "wake") {
-      if (!stale) state.keepAliveResult = { at: event.at, status: event.status };
-    } else if (event.status !== "recovering" && history2.some(
-      (entry) => !entry.recoveredAt && event.at - entry.at < 6e4 && entry.source === event.source && entry.status === event.status && entry.response === event.response && entry.reason === event.reason
-    )) {
-      return;
-    }
-    history2.unshift(
-      stale ? { ...event, status: "superseded", reason: "\u4F1A\u8BDD\u5DF2\u66F4\u65B0\uFF0C\u672C\u6B21\u7ED3\u679C\u672A\u7528\u4E8E\u5224\u65AD\u767B\u5F55\u72B6\u6001" } : event
-    );
-  }
-  function responseLabel(reply) {
-    switch (reply.issue) {
-      case "redirect":
-        return "\u91CD\u5B9A\u5411";
-      case "html":
-        return "\u8FD4\u56DE\u7F51\u9875";
-      case "invalid":
-        return "\u683C\u5F0F\u5F02\u5E38";
-      case "network":
-        return "\u7F51\u7EDC\u5F02\u5E38";
-      case "timeout":
-        return "\u8D85\u65F6";
-    }
-    if (!Number.isInteger(reply.status) || reply.status < 100 || reply.status > 599) return "\u65E0\u6709\u6548\u72B6\u6001\u7801";
-    return (reply.issue === "business" ? "\u63A5\u53E3 " : "HTTP ") + reply.status;
-  }
-  function isPage(reply) {
-    return reply.issue === "redirect" || reply.issue === "html";
-  }
-  function failureReason(failure2) {
-    switch (failure2) {
-      case "expired":
-        return "JWT \u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere";
-      case "revoked":
-        return "\u670D\u52A1\u7AEF\u5DF2\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere";
-      case "grant":
-        return "\u670D\u52A1\u7AEF\u62D2\u7EDD\u7EED\u7B7E\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere";
-    }
-  }
-  async function queryIdentity(project, directoryValid = false) {
-    const reply = await readReply("/oauth/userinfo");
-    const response = responseLabel(reply);
-    const success = reply.status >= 200 && reply.status < 300;
-    const valid = success && !!string(object(reply.data).sub).trim();
-    const conflict = directoryValid && reply.status === 401 && !reply.authFailure;
-    if (project && (isPage(reply) || reply.status === 404 || success && !valid || conflict)) {
-      const probe = await pingProject(project);
-      const expired2 = !!probe.authFailure || probe.status === 401 && !isPage(probe);
-      const reason3 = probe.authFailure ? failureReason(probe.authFailure) : probe.valid ? "\u5DF2\u901A\u8FC7\u9879\u76EE\u63A5\u53E3\u786E\u8BA4\u767B\u5F55\u72B6\u6001" : expired2 ? "\u9879\u76EE\u63A5\u53E3\u786E\u8BA4\u9700\u8981\u767B\u5F55" : "\u9879\u76EE\u63A5\u53E3\u672A\u80FD\u786E\u8BA4\u767B\u5F55\u72B6\u6001";
-      return {
-        valid: probe.valid,
-        expired: expired2,
-        failure: probe.authFailure,
-        denied: probe.status === 403,
-        response: response + " \u2192 \u9879\u76EE " + responseLabel(probe),
-        reason: reason3,
-        page: isPage(probe) || isPage(reply)
-      };
-    }
-    const expired = !!reply.authFailure || reply.status === 401 && !isPage(reply);
-    let reason2 = "\u8EAB\u4EFD\u63A5\u53E3\u672A\u80FD\u786E\u8BA4\u767B\u5F55\u72B6\u6001";
-    if (valid) reason2 = "\u8EAB\u4EFD\u590D\u6838\u901A\u8FC7";
-    else if (reply.authFailure) reason2 = failureReason(reply.authFailure);
-    else if (expired) reason2 = "\u8EAB\u4EFD\u63A5\u53E3\u786E\u8BA4\u9700\u8981\u767B\u5F55";
-    else if (success) reason2 = "\u8EAB\u4EFD\u54CD\u5E94\u7F3A\u5C11\u6709\u6548\u7528\u6237\u6807\u8BC6";
-    return {
-      valid,
-      expired,
-      failure: reply.authFailure,
-      denied: reply.status === 403,
-      response,
-      reason: reason2,
-      page: isPage(reply)
-    };
-  }
-  function verifyIdentity(project, directoryValid = false) {
-    const key = project ? project.cluster + "/" + project.projectId + "/" + directoryValid : "";
-    const active = verifying.get(key);
-    if (active) return active;
-    const check2 = queryIdentity(project, directoryValid).finally(() => verifying.delete(key));
-    verifying.set(key, check2);
-    return check2;
-  }
-  async function verifySignal(source, project) {
-    const identity = await verifyIdentity(project);
-    const loginPage = source === "console";
-    const denied = loginPage && identity.denied;
-    return {
-      at: Date.now(),
-      source,
-      status: denied ? "login" : identityStatus(identity),
-      response: identity.response,
-      reason: denied ? "\u63A7\u5236\u53F0\u663E\u793A\u767B\u5F55\u9875\uFF0C\u8EAB\u4EFD\u63A5\u53E3\u62D2\u7EDD\u8BBF\u95EE" : (loginPage ? "\u68C0\u6D4B\u5230\u767B\u5F55\u9875\uFF0C" : "\u8BF7\u6C42\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C") + identity.reason
-    };
-  }
-  function identityStatus(identity) {
-    if (identity.valid) return "ok";
-    if (identity.failure === "revoked") return "recovering";
-    return identity.expired ? "login" : "error";
-  }
-
-  // src/kubesphere/mate/store.ts
-  var initial2 = {
-    projects: DEFAULT_PROJECTS,
-    pinnedProjects: [],
-    automaticProjects: [],
-    services: [],
-    workloads: [],
-    batches: [],
-    theme: "system",
-    keepAlive: {
-      enabled: false,
-      minutes: KEEP_ALIVE.minutes,
-      notifyOnExpiry: KEEP_ALIVE.notifyOnExpiry
-    },
-    lastSync: 0,
-    connection: "pending",
-    warning: "",
-    openMode: "dock",
-    pipelineChecks: normalizePipelineChecks()
-  };
-  function validKeepAlive(value) {
-    return typeof value?.enabled === "boolean" && Number.isInteger(value.minutes) && value.minutes >= KEEP_ALIVE.minMinutes && value.minutes <= KEEP_ALIVE.maxMinutes && (value.notifyOnExpiry === void 0 || typeof value.notifyOnExpiry === "boolean");
-  }
-  async function read() {
-    const data = await chrome.storage.local.get("mate");
-    const state = data.mate ?? structuredClone(initial2);
-    state.openMode = normalizeOpenMode(state.openMode);
-    state.pipelineChecks = normalizePipelineChecks(state.pipelineChecks);
-    if (!Array.isArray(state.pinnedProjects)) {
-      state.pinnedProjects = [];
-      state.lastSync = 0;
-    }
-    state.automaticProjects ??= [];
-    state.projects = state.projects.filter((p) => p.cluster === DEFAULT_CLUSTER);
-    state.services = state.services.filter(isRunnable);
-    state.workloads = state.workloads.filter((w) => w.cluster === DEFAULT_CLUSTER);
-    state.pinnedProjects = state.pinnedProjects.filter((key) => key.startsWith(DEFAULT_CLUSTER + ":"));
-    state.automaticProjects = state.automaticProjects.filter((key) => key.startsWith(DEFAULT_CLUSTER + ":"));
-    const saved = state.keepAlive;
-    if (!validKeepAlive(saved)) {
-      state.keepAlive = { ...initial2.keepAlive, enabled: saved === void 0 ? KEEP_ALIVE.enabled : false };
-    }
-    state.keepAlive.notifyOnExpiry ??= KEEP_ALIVE.notifyOnExpiry;
-    pruneSessionHistory(state);
-    if (state.services.some((svc) => !svc.workload && !svc.workloadMode)) {
-      state.services = matchServiceWorkloads(state.services, state.workloads);
-    }
-    return state;
-  }
-  var tail = Promise.resolve();
-  function expireAccount(state) {
-    state.accountEpoch = crypto.randomUUID();
-    delete state.accountSubject;
-    delete state.accountPageSubject;
-  }
-  function rememberAccount(state, digest) {
-    if (state.accountSubject !== void 0 && state.accountSubject !== digest) expireAccount(state);
-    state.accountSubject = digest;
-    state.accountEpoch ??= crypto.randomUUID();
-  }
-  function expireRunAccount(epoch) {
-    return change((state) => {
-      if (state.accountEpoch === epoch) expireAccount(state);
-    });
-  }
-  async function observeAccount(subject, pageEpoch) {
-    const before = await read();
-    const known = (s) => s.accountSubject || s.accountPageSubject;
-    const previous = known(before);
-    if (previous === subject || !previous && (!pageEpoch || !subject)) return;
-    await change((s) => {
-      if (s.accountEpoch !== (pageEpoch ?? before.accountEpoch)) return;
-      if (known(s) && known(s) !== subject) expireAccount(s);
-      else if (pageEpoch && !s.accountSubject && subject) s.accountPageSubject = subject;
-    });
-  }
-  async function runAccount(deadline, page) {
-    const before = page ? { accountEpoch: page.epoch, accountSubject: void 0 } : await read();
-    let subject;
-    try {
-      subject = await runIdentity(deadline, page?.id);
-    } catch (e) {
-      if (e instanceof KsError && e.code === 401) await expireRunAccount(before.accountEpoch);
-      throw e;
-    }
-    if (page) {
-      await observeAccount(subject, page.epoch);
-      return { subject, epoch: page.epoch };
-    }
-    let epoch = before.accountEpoch;
-    if (!epoch || before.accountSubject !== subject) {
-      await change((state) => {
-        if (state.accountEpoch !== before.accountEpoch && state.accountSubject !== subject)
-          throw new KsError("\u6838\u5BF9\u671F\u95F4\u767B\u5F55\u8D26\u53F7\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
-        rememberAccount(state, subject);
-        epoch = state.accountEpoch;
-      });
-    }
-    if (!epoch) throw new KsError("\u65E0\u6CD5\u6838\u5BF9\u767B\u5F55\u4F1A\u8BDD\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
-    return { subject, epoch };
-  }
-  function change(fn) {
-    const save2 = tail.then(async () => {
-      const state = await read();
-      const before = state.connection;
-      fn(state);
-      if (before !== state.connection && ["login", "denied", "recovering"].includes(state.connection))
-        expireAccount(state);
-      const live = (b) => b.noticePending || b.tasks.some((t) => isActive(t.phase) || t.readinessUntil || t.noticePending);
-      const completed2 = state.batches.filter((b) => !live(b)).sort((a, b) => (b.finished ?? b.started) - (a.finished ?? a.started));
-      const retained = new Set(completed2.slice(0, POLICY.historyLimit));
-      state.batches = state.batches.filter((b) => live(b) || retained.has(b));
-      await chrome.storage.local.set({ mate: state });
-    });
-    tail = save2.catch(() => {
-    });
-    return save2;
-  }
-  var tasksOf = (s) => s.batches.flatMap((b) => b.tasks);
-  async function checkLoginSignal(source) {
-    const before = await read();
-    if (before.connection === "recovering" && source !== "sync") return "recovering";
-    const event = await verifySignal(source, before.projects[0]);
-    await change((state) => {
-      if (state.connection !== before.connection || state.lastSync !== before.lastSync) return;
-      recordSession(state, event);
-      if (event.status === "error" && source === "sync" && state.connection !== "login" && !pendingRecovery(state)) {
-        if (state.connection === "pending") state.connection = "error";
-        state.warning = "\u65E0\u6CD5\u6838\u5B9E\u76EE\u5F55\u8BBF\u95EE\u72B6\u6001\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0\u3002";
-      }
-    });
-    return event.status;
-  }
-  var activeSync = null;
-  function sync() {
-    if (!activeSync)
-      activeSync = syncAll().finally(() => {
-        activeSync = null;
-      });
-    return activeSync;
-  }
-  async function syncAfterLogin() {
-    if (activeSync) await activeSync;
-    return sync();
-  }
-  var scopeKey = (p) => p.cluster + ":" + p.workspace;
-  async function syncDirectory(warnings) {
-    const known = (await read()).projects;
-    const scopes = [...new Map(known.map((p) => [scopeKey(p), p])).values()];
-    const complete = /* @__PURE__ */ new Set();
-    const entries = await parallel(scopes, async (scope) => {
-      try {
-        const { projects, skipped: skipped2 } = await discoverProjects(scope);
-        if (skipped2) warnings.push(scope.workspace + " \u6709 " + skipped2 + " \u4E2A\u547D\u540D\u7A7A\u95F4\u7684\u6807\u8BC6\u6216\u5F52\u5C5E\u5F02\u5E38");
-        else complete.add(scopeKey(scope));
-        return projects;
-      } catch (e) {
-        if (e instanceof KsError && e.code === 401) throw e;
-        warnings.push(scope.workspace + " \u547D\u540D\u7A7A\u95F4\u76EE\u5F55\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u4F7F\u7528\u672C\u5730\u5217\u8868\u3002" + describeError(e));
-        return [];
-      }
-    });
-    const found = new Map(entries.flat().map((p) => [projectKey(p), p]));
-    await change((s) => {
-      const automatic = new Set(s.automaticProjects);
-      const projects = /* @__PURE__ */ new Map();
-      for (const saved of s.projects) {
-        const key = projectKey(saved);
-        const remote = found.get(key);
-        if (automatic.has(key) && complete.has(scopeKey(saved)) && !remote) {
-          automatic.delete(key);
-          continue;
-        }
-        projects.set(
-          key,
-          remote ? { ...remote, project: automatic.has(key) ? remote.project : saved.project } : saved
-        );
-      }
-      for (const [key, p] of found) {
-        if (projects.has(key)) continue;
-        projects.set(key, p);
-        automatic.add(key);
-      }
-      s.projects = [...projects.values()];
-      s.automaticProjects = [...automatic];
-      const removed = s.services.filter((svc) => !projects.has(projectKey(svc)));
-      if (removed.length) s.inactiveServices = mergeServices(removed, s.inactiveServices ?? []);
-      s.services = s.services.filter((svc) => projects.has(projectKey(svc))).map((svc) => ({ ...svc, ...projects.get(projectKey(svc)) }));
-    });
-    return (await read()).projects;
-  }
-  async function syncAll() {
-    const before = await read();
-    const warnings = [];
-    let projects;
-    try {
-      projects = await syncDirectory(warnings);
-    } catch (e) {
-      if (!(e instanceof KsError && e.code === 401)) throw e;
-      if (await checkLoginSignal("sync") !== "ok") return;
-      warnings.push("\u547D\u540D\u7A7A\u95F4\u76EE\u5F55\u8BBF\u95EE\u53D7\u9650\uFF0C\u5DF2\u4F7F\u7528\u672C\u5730\u5217\u8868\u3002");
-      projects = (await read()).projects;
-    }
-    const clusters = [...new Set(projects.map((p) => p.cluster))];
-    let denied = 0, login = false, success = 0;
-    const results = await parallel(projects, async (p) => {
-      try {
-        const rows = await discover(p);
-        success++;
-        return rows;
-      } catch (e) {
-        const unauthorized = e instanceof KsError && e.code === 401;
-        if (unauthorized) login = true;
-        if (e instanceof KsError && e.code === 403) denied++;
-        warnings.push(
-          p.project + " \xB7 " + (unauthorized ? "\u9879\u76EE\u8BA4\u8BC1\u5931\u8D25" : describeError(e)) + "\uFF0C\u6682\u4E0D\u4F7F\u7528\u8BE5\u9879\u76EE\u7F13\u5B58"
-        );
-        return [];
-      }
-    });
-    const groups = clusters.flatMap(
-      (cluster) => ["deployments", "statefulsets", "daemonsets"].map((kind) => ({ cluster, kind }))
-    );
-    const assets = success ? await parallel(groups, async ({ cluster, kind }) => {
-      try {
-        return await resources(cluster, kind);
-      } catch (e) {
-        const unauthorized = e instanceof KsError && e.code === 401;
-        if (unauthorized) login = true;
-        if (kind === "deployments")
-          warnings.push(cluster + " \u5DE5\u4F5C\u8D1F\u8F7D \xB7 " + (unauthorized ? "\u8BA4\u8BC1\u5931\u8D25" : describeError(e)));
-        return void 0;
-      }
-    }) : [];
-    const restricted = projects.length > 0 && denied === projects.length;
-    const signal = login ? "sync" : restricted && await activeLoginTab() ? "console" : null;
-    const event = signal && await verifySignal(signal, projects[0]);
-    const subject = success ? await runIdentity().catch(() => void 0) : void 0;
-    await change((s) => {
-      if (pendingRecovery(s)?.at !== pendingRecovery(before)?.at || s.lastSync !== before.lastSync) return;
-      if (s.connection === "login" && before.connection !== "login") return;
-      if (event) {
-        recordSession(s, event);
-        if (event.status === "login" || event.status === "recovering") return;
-      }
-      if (pendingRecovery(s) && (!success || event && event.status !== "ok")) return;
-      if (success) {
-        s.lastSync = Date.now();
-        linkSessionRecovery(s);
-        if (before.accountEpoch === s.accountEpoch) {
-          if (subject !== void 0) rememberAccount(s, subject);
-          else if (s.accountSubject !== void 0) expireAccount(s);
-        }
-      }
-      s.connection = success ? "online" : restricted ? "denied" : "error";
-      s.warning = restricted ? "\u65E0\u6CD5\u8BBF\u95EE\u5DF2\u914D\u7F6E\u7684\u9879\u76EE\u3002\u8BF7\u5148\u767B\u5F55\uFF0C\u82E5\u5DF2\u767B\u5F55\u8BF7\u6838\u5BF9\u9879\u76EE\u6743\u9650\u3002" : [...new Set(warnings)].join("\u3002");
-      const current = new Map(s.projects.map((p) => [projectKey(p), p]));
-      const queried = new Set(projects.map(projectKey));
-      const rows = results.flat().filter((row) => current.has(projectKey(row)));
-      const discovered = new Map(rows.map((row) => [row.id, row]));
-      const active = new Set(rows.map((row) => row.id));
-      const saved = mergeServices(s.services, s.inactiveServices ?? []);
-      const inactive = (svc) => !active.has(svc.id) && (queried.has(projectKey(svc)) || !current.has(projectKey(svc)));
-      s.inactiveServices = saved.filter(inactive);
-      s.services = mergeServices(
-        saved.filter((svc) => !inactive(svc)),
-        rows
-      ).map((svc) => {
-        const fresh = discovered.get(svc.id);
-        return { ...svc, ...current.get(projectKey(svc)), ...fresh && { repository: fresh.repository } };
-      });
-      if (success) {
-        s.workloads = groups.flatMap(
-          ({ cluster, kind }, i) => assets[i] ?? s.workloads.filter((item) => item.cluster === cluster && item.kind === kind)
-        );
-        s.services = matchServiceWorkloads(s.services, s.workloads);
-      }
-    });
-  }
-
-  // src/kubesphere/mate/planner.ts
-  var canonical = (values) => Object.entries(values).sort(([a], [b]) => a.localeCompare(b));
-  var fingerprint = (values, file, configuration) => hash(configuration ? [canonical(values), file, configuration] : [canonical(values), file]);
-  var materialize = (params) => Object.fromEntries(params.map((p) => [p.name, String(p.value)]));
-  async function resolveTemplate(draft, d, intent, records, deadline, submitting = false) {
-    const { service: s, mode } = draft;
-    assertRunnable(s);
-    const branch = mode === "package" && !draft.options ? "release" : draft.branch.trim();
-    const params = d.params;
-    const selected = intent && requestedChecks(params, intent);
-    if (selected?.error) throw new KsError(selected.error, 422);
-    const checks = { ...selected?.checks ?? draft.checks };
-    const targets2 = draft.options ?? defaultTargets(mode);
-    const missingTest = !targets2.test && d.file.includes("INSTALLTEST") && !params.some((p) => p.name === "INSTALLTEST");
-    const resolve2 = (verified2) => makeTemplate(params, d.file, mode, branch, verified2, checks, draft.options);
-    let template = resolve2([]);
-    const probe = template.error && missingTest ? resolve2(["INSTALLTEST"]) : void 0;
-    if (probe && !probe.error) {
-      const until = deadline ?? Date.now() + POLICY.evidenceTimeout;
-      const recent = records ?? (await historyPage(s, 1, until, submitting)).records;
-      const switches = (values2) => JSON.stringify(canonical(values2).filter(([key]) => /^(?:INSTALL|DEPLOY)/i.test(key)));
-      const expected = switches(materialize(probe.params));
-      const matching = recent.filter(
-        (r) => !isActive(r.phase) && r.jenkinsfile === d.file && r.values.BRANCH === branch && switches(r.values) === expected
-      ).sort((a, b) => b.created - a.created);
-      const latest2 = matching[0];
-      const ambiguous = matching.length > 1 && (matching.some((r) => !r.created) || latest2?.created === matching[1]?.created);
-      template.error = "\u7F3A\u5C11 INSTALLTEST\uFF0C\u65E0\u6CD5\u4ECE\u6700\u8FD1\u4E00\u6B21\u540C\u914D\u7F6E\u8FD0\u884C\u786E\u8BA4\u6D4B\u8BD5\u53D1\u5E03\u5DF2\u8DF3\u8FC7\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u6838\u5BF9";
-      if (latest2?.phase === "success" && !latest2.invalidParameters && !ambiguous) {
-        const stages = await nodes(s, latest2.runName, until, submitting);
-        const test = stages.filter((n) => n.name === "\u53D1\u5E03\u5230\u6D4B\u8BD5\u73AF\u5883");
-        if (test.length === 1 && skipped(test[0])) template = { ...probe, reliesOnTestHistory: true };
-      }
-    }
-    for (const p of template.params) {
-      if (p.name === "check-code" && draft.options?.sonar !== void 0 || p.name === "semgrep-check" && draft.options?.semgrep !== void 0)
-        checks[p.name] = p.value;
-    }
-    const values = materialize(template.params);
-    const w = s.workload;
-    const configuration = await hash([
-      s.id,
-      s.workspace,
-      s.namespace,
-      w?.kind,
-      w?.namespace,
-      w?.name,
-      d.uid,
-      params
-    ]);
-    const signature = await fingerprint(values, d.file, configuration);
-    return { branch, checks, template, values, configuration, signature };
-  }
-  async function plan(draft, intent) {
-    const { service: s } = draft;
-    assertRunnable(s);
-    const deadline = Date.now() + POLICY.prepareTimeout;
-    const account = await runAccount(deadline);
-    const [d, history2] = await Promise.all([
-      details(s, deadline, true),
-      draft.mode === "package" ? void 0 : submissionHistory(s, deadline)
-    ]);
-    const { branch, checks, template, values, configuration, signature } = await resolveTemplate(
-      draft,
-      d,
-      intent,
-      history2,
-      deadline,
-      true
-    );
-    const params = d.params;
-    const expected = JSON.stringify(canonical(values));
-    const matches3 = (r) => !r.invalidParameters && r.jenkinsfile === d.file && JSON.stringify(canonical(r.values)) === expected;
-    const records = history2 ?? await submissionHistory(s, deadline, { packageMatch: matches3 });
-    const active = records.filter((r) => isActive(r.phase));
-    const duplicate = active.length === 1 && matches3(active[0]) ? active[0] : void 0;
-    const conflict = active.length && !duplicate ? "\u6B64\u6D41\u6C34\u7EBF\u6709\u5176\u4ED6\u5728\u9014\u8FD0\u884C\u6216\u53C2\u6570\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u8BB0\u5F55" : void 0;
-    const branchField = params.find((p) => p.name === "BRANCH");
-    const branches = branchField?.choices ?? [];
-    const preview = {
-      ...draft,
-      checks,
-      branch,
-      branches,
-      controls: draft.options ? runControls(template.error ? params : template.params, draft.options, checks) : void 0,
-      params: template.params.map((p) => {
-        if (p.name === "GITURL") return { name: p.name, kind: p.kind, value: s.repository };
-        if (/^(CMD|DOCKERFILE)/.test(p.name))
-          return { name: p.name, kind: p.kind, value: "\u6CBF\u7528\u6D41\u6C34\u7EBF\u914D\u7F6E\uFF08\u5185\u5BB9\u9690\u85CF\uFF09" };
-        return p;
-      }),
-      error: template.error ?? (template.prePolicy === "conditional" ? "\u65E0\u6CD5\u786E\u8BA4\u9884\u751F\u4EA7\u5F00\u5173\u662F\u5426\u5F00\u542F\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5B9E\u53D1\u5E03\u76EE\u6807" : conflict),
-      configuration,
-      prePolicy: template.prePolicy,
-      blockReason: template.blockReason,
-      deployStages: template.deployStages,
-      buildStages: template.buildStages,
-      skippedStages: template.skippedStages,
-      dependencyStages: template.dependencyStages,
-      scanStages: template.scanStages,
-      signature,
-      last: records[0] ? summary(records[0]) : void 0,
-      duplicate: duplicate ? summary(duplicate) : void 0
-    };
-    const git = params.filter((p) => p.name === "GITURL");
-    const host = git.length === 1 ? repositoryHost(String(git[0].value).trim()) : null;
-    const authorize = (confirmed, send, until = deadline) => {
-      const granted = async (channel) => {
-        const page = typeof channel === "number";
-        const check2 = async () => {
-          const { subject: current } = await runAccount(
-            until,
-            page ? { id: channel, epoch: account.epoch } : void 0
-          );
-          const key = await hash([current, account.epoch, page ? "page" : "direct"]);
-          const state = await read();
-          if (state.connection !== "online" || state.accountEpoch !== account.epoch || current !== account.subject && (!page || account.subject))
-            throw new KsError("\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
-          if (confirmed && confirmed !== key || preview.accountKey && preview.accountKey !== key)
-            throw new KsError("\u767B\u5F55\u8D26\u53F7\u3001\u4F1A\u8BDD\u6216\u8FD0\u884C\u6388\u6743\u6E20\u9053\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
-          preview.accountKey = key;
-        };
-        await check2();
-        if (send) await send(channel, check2);
-      };
-      return permission(
-        s,
-        granted,
-        d.allowed,
-        Math.min(deadline, until),
-        account.subject,
-        () => expireRunAccount(account.epoch)
-      );
-    };
-    return {
-      preview,
-      template,
-      previous: records.map((r) => r.runName),
-      candidate: draft.mode === "package" ? records.filter((r) => r.phase === "success" && matches3(r)).sort((a, b) => b.created - a.created)[0]?.runName : void 0,
-      host,
-      authorize
-    };
-  }
-  function inSubmissionWindow(task, run2) {
-    return !task.previous.includes(run2.runName) && run2.created >= task.started - 5e3 && run2.created <= task.started + POLICY.reconcileWindow;
-  }
-  async function locate(task, records) {
-    const candidates = records.filter((r) => inSubmissionWindow(task, r));
-    if (candidates.some((r) => r.invalidParameters || !r.jenkinsfile || !Object.keys(r.values).length))
-      return void 0;
-    const matches3 = await Promise.all(
-      candidates.map(
-        async (r) => await fingerprint(r.values, r.jenkinsfile, task.configuration) === task.signature ? r : void 0
-      )
-    );
-    const found = matches3.filter((r) => !!r);
-    return found.length === 1 ? found[0] : void 0;
-  }
-
-  // src/kubesphere/mate/packageEvidence.ts
-  function finished(lines) {
-    return lines.findLast((line) => line.length > 0) === "Finished: SUCCESS";
-  }
-  function serviceImage(ref2, pipeline, repository, number) {
-    const [name, tag] = ref2.slice(ref2.lastIndexOf("/") + 1).split(":");
-    return (name === pipeline || name === repository.split("/").pop()) && (!/^SNAPSHOT-\d+$/i.test(tag) || tag === "SNAPSHOT-" + number);
-  }
-  async function deploymentEvidence(task, run2, deadline) {
-    const { service } = task;
-    const remote = run2.values.GITURL?.trim() ?? "";
-    const host = repositoryHost(remote);
-    const repository = service.repository.replace(/\.git$/i, "");
-    if (!host || !repository || repoPath(remote) !== repository || !/^[1-9]\d*$/.test(run2.number) || run2.invalidParameters || run2.values.BRANCH !== task.branch || run2.phase !== "success" || !run2.jenkinsfile || await fingerprint(run2.values, run2.jenkinsfile, task.configuration) !== task.signature)
-      return;
-    const lines = consoleLines(await packageLog(service, run2.number, deadline));
-    if (!finished(lines)) return;
-    const result = parsePackageLog(lines, repository, host, task.branch);
-    const sha = result.checkedOutCommit;
-    const commit = sha?.length === 40 || sha?.length === 64 ? sha : void 0;
-    const matching = result.images.filter(
-      ({ ref: ref2 }) => serviceImage(ref2, service.pipeline, repository, run2.number)
-    );
-    const receipt = result.pushComplete && matching.length === 1 ? matching[0] : void 0;
-    const image = receipt?.digest ? { ref: receipt.ref, digest: receipt.digest } : void 0;
-    return { commit, image };
-  }
-  function unavailable(reason2) {
-    return {
-      status: "unavailable",
-      checkedOutCommit: null,
-      commitKind: null,
-      images: [],
-      pushComplete: false,
-      buildStages: [],
-      scanStages: [],
-      skippedStages: [],
-      missingEvidence: [reason2]
-    };
-  }
-  async function verifyPackage(task, deadline, detail) {
-    const { service, run: run2, skippedStages, buildStages } = task;
-    if (task.phase !== "success") return unavailable("\u6253\u5305\u5C1A\u672A\u6210\u529F\u5B8C\u6210");
-    if (task.mode !== "package" || task.branch !== "release" || !isRunnable(service) || !run2 || !isSegment(run2.runName) || !/^[1-9]\d*$/.test(run2.number) || !skippedStages || !buildStages.length || task.deployStages.length)
-      return unavailable("\u7F3A\u5C11\u6709\u6548\u7684\u6253\u5305\u7F16\u53F7\u3001\u5206\u652F\u6216\u9636\u6BB5\u4FE1\u606F");
-    const repository = service.repository.replace(/\.git$/i, "");
-    try {
-      const current = detail ?? await runInfo(service, run2.runName, deadline);
-      if (current.phase !== "success" || current.runName !== run2.runName || current.invalidParameters || current.number !== run2.number || !repository || repoPath(current.values.GITURL ?? "") !== repository || current.values.BRANCH !== task.branch || !current.jenkinsfile || await fingerprint(current.values, current.jenkinsfile, task.configuration) !== task.signature)
-        return unavailable("\u5B9E\u9645\u8FD0\u884C\u7F16\u53F7\u3001\u72B6\u6001\u3001\u4ED3\u5E93\u6216\u8FD0\u884C\u914D\u7F6E\u4E0E\u6253\u5305\u8BB0\u5F55\u4E0D\u4E00\u81F4");
-      const requestedScan = ["check-code", "semgrep-check"].some(
-        (name) => /^true$/i.test(current.values[name] ?? "")
-      );
-      if (requestedScan && !task.scanStages?.length) return unavailable("\u7F3A\u5C11\u672C\u6B21\u6253\u5305\u8981\u6C42\u7684\u626B\u63CF\u9636\u6BB5\u8BB0\u5F55");
-      const host = repositoryHost(current.values.GITURL.trim());
-      if (!host) return unavailable("\u65E0\u6CD5\u786E\u8BA4\u672C\u6B21\u8FD0\u884C\u7684\u4E1A\u52A1\u4ED3\u5E93\u4E3B\u673A");
-      const stages = await nodes(service, run2.runName, deadline);
-      const checked = judge(task, current, stages);
-      if (checked.phase !== "success") return unavailable(checked.note || "\u65E0\u6CD5\u6838\u5BF9\u955C\u50CF\u6784\u5EFA\u548C\u5404\u73AF\u5883\u53D1\u5E03\u9636\u6BB5");
-      const lines = consoleLines(await packageLog(service, run2.number, deadline));
-      if (!finished(lines)) return unavailable("\u672A\u53D6\u5F97\u5B8C\u6574\u7684\u6210\u529F\u8FD0\u884C\u65E5\u5FD7");
-      const parsed = parsePackageLog(lines, repository, host);
-      const commit = parsed.checkedOutCommit;
-      const full = commit?.length === 40 || commit?.length === 64;
-      if (parsed.images.length > 16) return unavailable("\u955C\u50CF\u56DE\u6267\u8FC7\u591A\uFF0C\u65E0\u6CD5\u6838\u5B9E\u672C\u6B21\u6253\u5305\u8303\u56F4");
-      const images = parsed.images.filter(
-        ({ ref: ref2 }) => serviceImage(ref2, service.pipeline, repository, run2.number)
-      );
-      const pushComplete = parsed.pushComplete && images.length > 0 && images.length === parsed.images.length;
-      const missingEvidence = [];
-      if (!commit) missingEvidence.push("\u672A\u80FD\u552F\u4E00\u786E\u8BA4\u4E1A\u52A1\u4ED3\u5E93\u6784\u5EFA\u524D\u7684\u68C0\u51FA\u63D0\u4EA4\u53F7");
-      if (!pushComplete) missingEvidence.push("\u955C\u50CF\u63A8\u9001\u56DE\u6267\u4E0D\u5B8C\u6574\u6216\u4E0E\u672C\u6B21\u670D\u52A1\u4E0D\u7B26");
-      return {
-        status: missingEvidence.length ? "partial" : full ? "complete" : "needs-git",
-        checkedOutCommit: commit,
-        commitKind: commit ? full ? "full" : "abbreviated" : null,
-        images,
-        pushComplete,
-        buildStages,
-        scanStages: task.scanStages ?? [],
-        skippedStages,
-        missingEvidence
-      };
-    } catch (error) {
-      if (error instanceof KsError && error.code === 401) return unavailable("\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u767B\u5F55\u540E\u67E5\u8BE2\u539F\u8BF7\u6C42");
-      if (error instanceof KsError && error.code === 403) return unavailable("\u65E0\u6743\u8BFB\u53D6\u672C\u6B21\u8FD0\u884C\u6216\u65E5\u5FD7");
-      if (error instanceof KsError && [408, 413].includes(error.code)) return unavailable(error.message);
-      return unavailable("\u672C\u6B21\u8FD0\u884C\u8BE6\u60C5\u3001\u9636\u6BB5\u6216\u65E5\u5FD7\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u6309\u539F\u8BF7\u6C42\u7F16\u53F7\u91CD\u65B0\u67E5\u8BE2");
-    }
-  }
-
-  // src/kubesphere/mate/testWorkload.ts
-  function targets(service) {
-    if (!isRunnable(service) || service.workloadMode === "none") return [];
-    const linked = service.workload;
-    if (linked && service.workloadMode !== "auto") return [{ ...linked, cluster: TEST_CLUSTER }];
-    const namespace2 = service.namespace?.replace(/-$/, "") || linked?.namespace;
-    if (!namespace2) return [];
-    const exact = {
-      cluster: TEST_CLUSTER,
-      namespace: namespace2,
-      kind: linked?.kind ?? "deployments",
-      name: service.pipeline
-    };
-    if (linked?.namespace === namespace2 && linked.name !== exact.name)
-      return [exact, { ...linked, cluster: TEST_CLUSTER }];
-    return [exact];
-  }
-  function resolveTestWorkloads(items2, services) {
-    const index = /* @__PURE__ */ new Map();
-    for (const item of items2) {
-      if (item.cluster !== TEST_CLUSTER) continue;
-      const key = workloadKey(item);
-      index.set(key, index.has(key) ? null : item);
-    }
-    const ranks = /* @__PURE__ */ new Map();
-    const bindings2 = /* @__PURE__ */ new Map();
-    for (const service of services) {
-      for (const [rank, target2] of targets(service).entries()) {
-        const item = index.get(workloadKey(target2));
-        if (item === void 0) continue;
-        if (!item) break;
-        const prior = ranks.get(item);
-        if (prior === void 0 || rank < prior) {
-          ranks.set(item, rank);
-          bindings2.set(item, service);
-        } else if (prior === rank) bindings2.delete(item);
-        break;
-      }
-    }
-    return bindings2;
-  }
-  async function testWorkload(service, services) {
-    const [target2] = targets(service);
-    if (!target2) return void 0;
-    const list = await resources(TEST_CLUSTER, target2.kind);
-    const catalog = services.filter((s) => s.id !== service.id);
-    catalog.push(service);
-    for (const [workload, linked] of resolveTestWorkloads(list, catalog))
-      if (linked === service) return workload;
-  }
-
-  // src/kubesphere/mate/mateRequests.ts
-  function sameService(a, b) {
-    return b && a.id === b.id && a.workspace === b.workspace && a.namespace === b.namespace && a.repository === b.repository && a.alias === b.alias && a.pipeline === b.pipeline && a.workload?.cluster === b.workload?.cluster && a.workload?.namespace === b.workload?.namespace && a.workload?.kind === b.workload?.kind && a.workload?.name === b.workload?.name && a.cluster === b.cluster && a.projectId === b.projectId;
-  }
-  function checkTarget(state, service) {
-    assertRunnable(service);
-    const matches3 = state.services.filter((s) => s.id === service.id);
-    if (matches3.length !== 1 || !sameService(service, matches3[0]))
-      throw new KsError("\u670D\u52A1\u5173\u8054\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8", 409);
-    const active = state.batches.find(
-      (b) => b.tasks.some((t) => t.service.id === service.id && (isActive(t.phase) || t.readinessUntil))
-    );
-    if (active) throw new KsError(service.alias + " \u5DF2\u5728\u8FD0\u884C\u4E2D\u5FC3\u8DDF\u8E2A\uFF0C\u8BF7\u6838\u5BF9\u5DF2\u6709\u6279\u6B21 " + active.id, 409);
-  }
-
-  // src/kubesphere/mate/notices.ts
-  var FOLLOW = "ks-follow";
-  var NOTICE_PREFIX = "ks-run-";
-  var following = (t) => isActive(t.phase) || !!t.readinessUntil;
-  function finish(batch, task) {
-    if (following(task)) return;
-    task.finished = Date.now();
-    if (batch.tasks.length > 1 && task.phase !== "success") task.noticePending = true;
-    if (!batch.tasks.some(following)) {
-      batch.finished = task.finished;
-      batch.noticePending = true;
-    }
-  }
-  async function publish(batch, task) {
-    const single = task ?? (batch.tasks.length === 1 ? batch.tasks[0] : void 0);
-    const ok = batch.tasks.filter((t) => t.phase === "success").length;
-    const title = batchTitle(batch) + (single ? " \xB7 " + phaseText[single.phase] : "\u8DDF\u8E2A\u7ED3\u675F");
-    const message = single ? single.service.alias + " \xB7 " + (single.note || phaseText[single.phase]) : "\u5171 " + batch.tasks.length + " \u9879\uFF0C\u6210\u529F " + ok + " \u9879\uFF0C\u9700\u5173\u6CE8 " + (batch.tasks.length - ok) + " \u9879\u3002";
-    const id = NOTICE_PREFIX + batch.id + (task ? "-" + batch.tasks.indexOf(task) : "");
-    await chrome.notifications.create(id, {
-      type: "basic",
-      iconUrl: chrome.runtime.getURL("icons/icon128.png"),
-      title,
-      message
-    });
-    await change((state) => {
-      const saved = state.batches.find((b) => b.id === batch.id);
-      const target2 = task ? saved?.tasks.find((t) => t.service.id === task.service.id) : saved;
-      if (target2) delete target2.noticePending;
-    });
-  }
-  var tail2 = Promise.resolve();
-  function badge() {
-    const next = tail2.then(async () => {
-      const state = await read();
-      const n = tasksOf(state).filter(following).length;
-      let pending = false;
-      for (const b of state.batches) {
-        for (const t of b.tasks)
-          if (t.noticePending)
-            await publish(b, t).catch(() => {
-              pending = true;
-            });
-        if (b.noticePending)
-          await publish(b).catch(() => {
-            pending = true;
-          });
-      }
-      if (n || pending) {
-        if (!await chrome.alarms.get(FOLLOW))
-          await chrome.alarms.create(FOLLOW, { periodInMinutes: POLICY.alarmMinutes });
-      } else await chrome.alarms.clear(FOLLOW);
-      await Promise.allSettled([
-        chrome.action.setBadgeText({ text: n ? String(n) : state.connection === "login" ? "!" : "" }),
-        chrome.action.setBadgeBackgroundColor({ color: "#D64613" })
-      ]);
-    });
-    tail2 = next.catch(() => {
-    });
-    return next;
-  }
-
-  // src/kubesphere/mate/jobs.ts
-  var busy = /* @__PURE__ */ new Set();
-  var checking = /* @__PURE__ */ new Set();
-  var verifiedForReadiness = /* @__PURE__ */ new Set();
-  var operationKey = (item) => item.service.id;
-  function assertSessionForSubmit(state) {
-    if (state.connection === "recovering")
-      throw new KsError("\u6B63\u5728\u590D\u6838 KubeSphere \u4F1A\u8BDD\uFF0C\u8BF7\u6062\u590D\u5728\u7EBF\u540E\u91CD\u65B0\u786E\u8BA4\u90E8\u7F72\u6216\u6253\u5305", 409);
-    if (state.connection === "login") throw new KsError("\u8BF7\u767B\u5F55 KubeSphere \u540E\u91CD\u65B0\u68C0\u67E5\u90E8\u7F72\u6216\u6253\u5305\u8BF7\u6C42", 401);
-    if (state.connection === "denied") throw new KsError("\u5F53\u524D\u8D26\u53F7\u65E0\u9879\u76EE\u8BBF\u95EE\u6743\u9650\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55\u6216\u5237\u65B0", 403);
-    if (state.connection !== "online") throw new KsError("\u5F53\u524D\u8FDE\u63A5\u5F02\u5E38\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5\u540E\u786E\u8BA4\u90E8\u7F72\u6216\u6253\u5305", 409);
-  }
-  async function update(batchId, task, beforeSend = false) {
-    await change((s) => {
-      if (beforeSend) {
-        assertSessionForSubmit(s);
-        const current = s.services.find((item) => item.id === task.service.id);
-        if (!sameService(task.service, current)) throw new KsError("\u670D\u52A1\u5DF2\u4E0B\u7EBF\u6216\u5173\u8054\u5DF2\u66F4\u65B0\uFF0C\u672A\u53D1\u9001\u8BF7\u6C42", 409);
-      }
-      const b = s.batches.find((x) => x.id === batchId);
-      const i = b?.tasks.findIndex((t) => t.service.id === task.service.id) ?? -1;
-      const old = b?.tasks[i];
-      if (!b || !old || !following(old) || beforeSend && old.phase !== "submitting") {
-        if (beforeSend) throw new KsError("\u90E8\u7F72\u6216\u6253\u5305\u4EFB\u52A1\u5DF2\u5931\u6548\uFF0C\u672A\u53D1\u9001\u8BF7\u6C42", 409);
-        return;
-      }
-      if (old.run && old.run.runName !== task.run?.runName) {
-        if (task.run || old.phase !== "queued" || !task.previous.includes(old.run.runName)) return;
-      }
-      b.tasks[i] = task;
-      finish(b, task);
-    });
-  }
-  function unverified(task, note) {
-    return { ...task, phase: "unverified", note, readinessUntil: void 0 };
-  }
-  async function refreshReadiness(task, services) {
-    const target2 = taskTargets(task);
-    const test = isTestOnly(target2);
-    const next = { ...task, stage: "\u6838\u5BF9\u65B0\u7248\u672C\u5B9E\u4F8B" };
-    if (test && !next.testWorkload)
-      next.testWorkload = await testWorkload(task.service, services).catch(() => void 0);
-    const workload = target2.pre ? task.service.workload : next.testWorkload;
-    if (!workload || workload.kind !== "deployments" || task.service.namespace && workload.namespace !== task.service.namespace)
-      return unverified(next, "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u672A\u627E\u5230\u53EF\u552F\u4E00\u6838\u5B9E\u7684\u76EE\u6807\u90E8\u7F72\uFF0C\u8BF7\u6838\u5BF9\u547D\u540D\u7A7A\u95F4");
-    if (!next.image || !next.checkedOutCommit || !next.deployed || next.expectedCommit && next.checkedOutCommit !== next.expectedCommit)
-      return unverified(next, "\u7F3A\u5C11\u672C\u6B21\u6784\u5EFA\u7684\u63D0\u4EA4\u6216\u63A8\u9001\u955C\u50CF\u6458\u8981\uFF0C\u65E0\u6CD5\u6838\u5B9E\u8FD0\u884C\u7248\u672C");
-    next.ready = await runningVersion(workload, next.image).catch(() => void 0);
-    if (next.ready === true)
-      return {
-        ...next,
-        phase: "success",
-        readinessUntil: void 0,
-        note: "\u5DF2\u6838\u5B9E\u6784\u5EFA\u7248\u672C\u3001\u53D1\u5E03\u9636\u6BB5\u548C\u5168\u90E8\u5C31\u7EEA\u5B9E\u4F8B\u7684\u955C\u50CF\u6458\u8981"
-      };
-    if (next.ready === void 0)
-      return unverified(next, "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u5F53\u524D\u5B9E\u4F8B\u5F52\u5C5E\u3001\u955C\u50CF\u7248\u672C\u6216\u5C31\u7EEA\u8BC1\u636E\u4E0D\u8DB3\uFF0C\u8BF7\u6838\u5BF9\u662F\u5426\u4ECD\u8FD0\u884C\u65E7\u7248\u672C");
-    const until = task.readinessUntil ?? Date.now() + POLICY.readinessTimeout;
-    if (Date.now() >= until) return unverified(next, "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u65B0\u7248\u672C\u5B9E\u4F8B\u672A\u5728\u9884\u671F\u65F6\u95F4\u5185\u5168\u90E8\u5C31\u7EEA");
-    return { ...next, phase: "running", readinessUntil: until, note: "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u7B49\u5F85\u65B0\u7248\u672C\u5B9E\u4F8B\u5168\u90E8\u5C31\u7EEA" };
-  }
-  async function track(task, services) {
-    const readinessUntil = task.readinessUntil;
-    if (readinessUntil) {
-      task = { ...task, readinessUntil: void 0, checkedOutCommit: void 0, image: void 0, ready: void 0 };
-    }
-    const s = task.service;
-    const selected = task.run ?? await locate(
-      task,
-      await submissionHistory(s, Date.now() + POLICY.evidenceTimeout, { reconcileSince: task.started - 5e3 })
-    );
-    if (!selected) return { ...task, phase: "unknown", note: "\u672A\u80FD\u552F\u4E00\u5339\u914D\u672C\u6B21\u8FD0\u884C\uFF0C\u6B63\u5728\u56DE\u67E5\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002" };
-    let run2;
-    try {
-      run2 = await runInfo(s, selected.runName);
-    } catch (error) {
-      if (!task.run || !(error instanceof KsError) || error.code !== 404) throw error;
-      const missingCount = (task.missingCount ?? 0) + 1;
-      if (missingCount < 3)
-        return { ...task, missingCount, note: "\u672A\u627E\u5230\u539F\u8FD0\u884C\uFF0C\u7A0D\u540E\u7EE7\u7EED\u67E5\u8BE2\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4" };
-      return {
-        ...task,
-        missingCount,
-        phase: "unknown",
-        note: "\u8FDE\u7EED\u672A\u627E\u5230\u539F\u8FD0\u884C\uFF0C\u4ECD\u5728\u67E5\u8BE2\u539F\u8BB0\u5F55\u3002\u8BF7\u5230\u63A7\u5236\u53F0\u6838\u5B9E\u540E\u624B\u52A8\u7ED3\u675F\u8DDF\u8E2A\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002"
-      };
-    }
-    if (!task.reused && !inSubmissionWindow(task, run2)) {
-      if (task.phase === "queued" && !selected.number && run2.created)
-        return {
-          ...task,
-          previous: [...task.previous, run2.runName],
-          run: void 0,
-          phase: "unknown",
-          note: "\u56DE\u6267\u65F6\u95F4\u4E0D\u7B26\uFF0C\u672A\u80FD\u552F\u4E00\u5339\u914D\u672C\u6B21\u8FD0\u884C\uFF0C\u6B63\u5728\u56DE\u67E5\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002"
-        };
-      return unverified(task, "\u65E0\u6CD5\u6838\u5B9E\u539F\u8FD0\u884C\u7684\u521B\u5EFA\u65F6\u95F4\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u8BE6\u60C5");
-    }
-    const matches3 = !run2.invalidParameters && !!run2.jenkinsfile && await fingerprint(run2.values, run2.jenkinsfile, task.configuration) === task.signature;
-    if (selected.number && selected.number !== run2.number || (run2.phase === "success" || task.expectedCommit && run2.phase === "failed") && !matches3)
-      return unverified(
-        { ...task, run: summary(run2) },
-        "\u5B9E\u9645\u8FD0\u884C\u7F16\u53F7\u3001\u5B9A\u4E49\u6216\u53C2\u6570\u4E0E\u786E\u8BA4\u65F6\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u8BE6\u60C5"
-      );
-    const stages = await nodes(s, run2.runName).catch(() => []);
-    const next = judge(task, run2, stages);
-    delete next.missingCount;
-    if (next.mode === "deploy" && matches3) {
-      const deployed = deploymentResult(task, stages);
-      if (task.deployed === true || deployed === true) next.deployed = true;
-      else if (deployed === false) next.deployed = false;
-      else delete next.deployed;
-      if (run2.phase === "failed") {
-        if (next.deployed === true) next.note = "\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F\uFF0C\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u5B9E\u9645\u7248\u672C\u548C\u5B9E\u4F8B";
-        else if (deployed === false) next.retrySafe = true;
-        else return unverified(next, "\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u65E0\u6CD5\u786E\u8BA4\u53D1\u5E03\u9636\u6BB5\u662F\u5426\u5DF2\u751F\u6548\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C");
-      }
-    }
-    if (run2.phase !== "success") return next;
-    const deadline = Date.now() + POLICY.evidenceTimeout;
-    if (next.mode === "package") {
-      if (next.phase !== "success") return next;
-      const evidence3 = await verifyPackage(next, deadline, run2);
-      if (evidence3.status !== "complete")
-        return unverified(next, evidence3.missingEvidence.join("\uFF0C") || "\u65E0\u6CD5\u6838\u5B9E\u5B8C\u6574\u7684\u6253\u5305\u63D0\u4EA4\u53F7");
-      next.checkedOutCommit = evidence3.checkedOutCommit;
-      return next;
-    }
-    const evidence2 = await deploymentEvidence(next, run2, deadline).catch(() => void 0);
-    next.checkedOutCommit = evidence2?.commit;
-    next.image = evidence2?.image;
-    if (next.phase !== "success") return next;
-    if (!next.checkedOutCommit || !next.buildStages.length)
-      return unverified(next, "\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u7F3A\u5C11\u5B9E\u9645\u6784\u5EFA\u7684\u5B8C\u6574\u68C0\u51FA\u63D0\u4EA4\u6216\u6784\u5EFA\u9636\u6BB5\u8BC1\u636E");
-    if (task.expectedCommit && next.checkedOutCommit !== task.expectedCommit)
-      return unverified(next, "\u5B9E\u9645\u68C0\u51FA\u63D0\u4EA4\u4E0E\u6307\u5B9A\u7248\u672C\u4E0D\u4E00\u81F4\uFF0C\u76EE\u6807\u5206\u652F\u53EF\u80FD\u5DF2\u88AB\u5176\u4ED6\u4EBA\u66F4\u65B0");
-    return refreshReadiness({ ...next, readinessUntil }, services);
-  }
-  async function check(batch, t, services) {
-    const key = batch + "|" + t.service.id;
-    if (t.phase === "submitting" || busy.has(operationKey(t)) || checking.has(key)) return;
-    checking.add(key);
-    try {
-      const next = t.readinessUntil && verifiedForReadiness.has(key) ? await refreshReadiness(t, services) : await track(t, services);
-      await update(batch, next);
-      if (next.readinessUntil) verifiedForReadiness.add(key);
-      else verifiedForReadiness.delete(key);
-    } catch (e) {
-      if (e instanceof KsError && e.code === 401) await checkLoginSignal("task").catch(() => {
-      });
-      await update(batch, { ...t, missingCount: void 0, note: describeError(e) + "\uFF0C\u7A0D\u540E\u7EE7\u7EED\u67E5\u8BE2" });
-    } finally {
-      checking.delete(key);
-    }
-  }
-  var polling = /* @__PURE__ */ new Map();
-  function pollMode(mode) {
-    const current = polling.get(mode);
-    if (current) return current;
-    const started = pollOnce(mode).finally(() => polling.delete(mode));
-    polling.set(mode, started);
-    return started;
-  }
-  async function poll() {
-    await Promise.all([pollMode("deploy"), pollMode("package")]);
-    await badge();
-  }
-  async function pollOnce(mode) {
-    const state = await read();
-    if (state.connection === "recovering" || state.connection === "login") return;
-    const live = state.batches.filter((b) => b.mode === mode).flatMap((b) => b.tasks.filter(following).map((t) => ({ batch: b.id, t })));
-    await parallel(live, async ({ batch, t }) => check(batch, t, state.services));
-  }
-  async function submitOne(batch, task, input, deadline) {
-    const checkDeadline = () => {
-      if (deadline && Date.now() >= deadline) throw new KsError("\u6279\u6B21\u51C6\u5907\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42", 408);
-    };
-    const s = task.service;
-    let sent = false;
-    try {
-      checkDeadline();
-      const fresh = await plan({
-        service: s,
-        branch: task.branch,
-        checks: input.checks,
-        mode: task.mode,
-        options: input.options
-      });
-      const { preview, template, previous } = fresh;
-      if (!input.accountKey) throw new KsError("\u7F3A\u5C11\u786E\u8BA4\u65F6\u7684\u767B\u5F55\u4F1A\u8BDD\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8", 409);
-      if (preview.error || preview.signature !== task.signature || preview.configuration !== input.configuration) {
-        throw new KsError(preview.error || "\u8FD0\u884C\u53C2\u6570\u6216\u6D41\u6C34\u7EBF\u5B9A\u4E49\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", 409);
-      }
-      task = {
-        ...task,
-        previous,
-        skippedStages: template.skippedStages,
-        scanStages: template.scanStages,
-        dependencyStages: template.dependencyStages,
-        buildStages: template.buildStages,
-        deployStages: template.deployStages
-      };
-      if (preview.duplicate) {
-        if (task.expectedCommit || input.duplicate && input.duplicate.runName !== preview.duplicate.runName)
-          throw new KsError("\u5728\u9014\u8FD0\u884C\u5DF2\u53D8\u5316\uFF0C\u8BF7\u6838\u5B9E\u5DF2\u6709\u4EFB\u52A1\uFF0C\u672A\u91CD\u590D\u90E8\u7F72", 409);
-        await fresh.authorize(input.accountKey, void 0, deadline);
-        task = {
-          ...task,
-          run: preview.duplicate,
-          phase: preview.duplicate.phase,
-          reused: true,
-          note: "\u5DF2\u8DDF\u8E2A\u5DF2\u6709\u8FD0\u884C"
-        };
-      } else {
-        if (input.duplicate) throw new KsError("\u4E4B\u524D\u7684\u8FD0\u884C\u5DF2\u7ED3\u675F\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8\u540E\u51B3\u5B9A\u662F\u5426\u542F\u52A8", 409);
-        checkDeadline();
-        const send = async (channel, verify) => {
-          checkDeadline();
-          task = { ...task, started: Date.now(), phase: "unknown", note: "\u6B63\u5728\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u5DF2\u53D7\u7406" };
-          await update(batch, task, true);
-          await verify();
-          checkDeadline();
-          sent = true;
-          const name = await createRun(s, template.params, channel);
-          if (name && !previous.includes(name))
-            task = {
-              ...task,
-              phase: "queued",
-              note: void 0,
-              run: { runName: name, number: "", phase: "queued", created: task.started }
-            };
-        };
-        await fresh.authorize(input.accountKey, send, deadline);
-      }
-      await update(batch, task);
-    } catch (e) {
-      const code = e instanceof KsError ? e.code : 0;
-      const uncertain = sent && ![400, 403, 404, 422, 429].includes(code);
-      if (code === 401) await checkLoginSignal("task").catch(() => {
-      });
-      await update(batch, {
-        ...task,
-        phase: uncertain ? "unknown" : "failed",
-        retrySafe: !uncertain,
-        note: describeError(e) + (uncertain ? "\uFF0C\u6B63\u5728\u6838\u5B9E\u662F\u5426\u5DF2\u53D7\u7406" : "")
-      });
-    } finally {
-      busy.delete(operationKey(task));
-    }
-  }
-  async function submit(previews, releaseJobId) {
-    const mode = previews[0]?.mode;
-    if (!mode || !["deploy", "package"].includes(mode) || new Set(previews.map((p) => p.service.id)).size !== previews.length)
-      throw new KsError("\u8BF7\u6309\u540C\u4E00\u79CD\u64CD\u4F5C\u91CD\u65B0\u786E\u8BA4\u6709\u6548\u670D\u52A1", 400);
-    if (releaseJobId && (mode !== "deploy" || previews.length !== 1 || !previews[0].expectedCommit || !previews[0].options?.pre || previews[0].options?.test))
-      throw new KsError("\u4E00\u952E\u53D1\u5E03\u53EA\u80FD\u63D0\u4EA4\u5DF2\u6838\u5B9E\u76EE\u6807\u7248\u672C\u7684\u5355\u9879\u9884\u751F\u4EA7\u90E8\u7F72", 400);
-    const started = Date.now();
-    const tasks = previews.map((p) => {
-      const { service, branch, expectedCommit, signature, options } = p;
-      if (p.mode !== mode || p.error || !signature || !options || (mode === "package" ? branch !== "release" || options.pre || options.test : options.pre === options.test))
-        throw new KsError("\u90E8\u7F72\u76EE\u6807\u6216\u6784\u5EFA\u53C2\u6570\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8", 400);
-      return {
-        service,
-        branch,
-        mode,
-        started,
-        expectedCommit,
-        signature,
-        configuration: p.configuration,
-        targets: { pre: options.pre, test: options.test },
-        phase: "submitting",
-        previous: [],
-        buildStages: [],
-        deployStages: []
-      };
-    });
-    const b = { id: crypto.randomUUID(), releaseJobId, mode, started, tasks };
-    await change((s) => {
-      assertSessionForSubmit(s);
-      if (releaseJobId) {
-        const ids = s.releaseJobIds ??= [];
-        if (ids.includes(releaseJobId) || s.batches.some((batch) => batch.releaseJobId === releaseJobId))
-          throw new KsError("\u8BE5\u4E00\u952E\u4EFB\u52A1\u5DF2\u6709\u6279\u6B21\uFF0C\u8BF7\u67E5\u8BE2\u539F\u4EFB\u52A1", 409);
-        ids.push(releaseJobId);
-      }
-      for (const task of tasks) {
-        checkTarget(s, task.service);
-        const current = s.services.find((svc) => svc.id === task.service.id);
-        if (current.lastUsed !== task.service.lastUsed)
-          throw new KsError("\u9884\u89C8\u540E\u5DF2\u6709\u5176\u4ED6\u7A97\u53E3\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u672C\u6B21\u4EFB\u52A1", 409);
-        if (busy.has(operationKey(task))) throw new KsError("\u672C\u6B21\u4EFB\u52A1\u6B63\u5728\u8DDF\u8E2A\u4E2D\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3", 409);
-      }
-      s.batches.unshift(b);
-      for (const svc of s.services) if (tasks.some((t) => t.service.id === svc.id)) svc.lastUsed = started;
-    });
-    tasks.forEach((t) => busy.add(operationKey(t)));
-    const execute2 = async () => {
-      try {
-        await badge();
-      } catch {
-        await Promise.allSettled(
-          tasks.map(async (task) => {
-            busy.delete(operationKey(task));
-            await update(b.id, {
-              ...task,
-              phase: "failed",
-              retrySafe: true,
-              note: "\u540E\u53F0\u8DDF\u8E2A\u542F\u52A8\u5931\u8D25\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42"
-            });
-          })
-        );
-        await badge();
-        return;
-      }
-      await parallel(tasks, async (t, i) => {
-        await submitOne(b.id, t, previews[i], started + POLICY.previewTtl).catch(() => {
-        });
-      });
-      await pollMode(mode);
-      await badge();
-    };
-    void execute2().catch(() => console.warn("\u540E\u53F0\u8FD0\u884C\u72B6\u6001\u66F4\u65B0\u4E2D\u65AD\uFF0C\u8BF7\u5728\u8FD0\u884C\u4E2D\u5FC3\u6838\u5BF9\u539F\u6279\u6B21"));
-    return b.id;
-  }
-  async function resolve(batchId, id, name) {
-    const task = (await read()).batches.find((b) => b.id === batchId)?.tasks.find((t) => t.service.id === id);
-    if (!task || task.phase !== "unknown" || busy.has(operationKey(task)) || checking.has(batchId + "|" + id))
-      throw new KsError("\u5F53\u524D\u4EFB\u52A1\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5", 409);
-    const key = operationKey(task);
-    busy.add(key);
-    try {
-      if (name) {
-        if (task.run && name !== task.run.runName)
-          throw new KsError("\u4EC5\u53EF\u6838\u5B9E\u5DF2\u8DDF\u8E2A\u7684\u539F\u8FD0\u884C\uFF0C\u4E0D\u80FD\u6539\u4E3A\u5176\u4ED6\u4EFB\u52A1", 409);
-        runUrl(task.service, name);
-        const run2 = await runInfo(task.service, name);
-        if (task.run?.number && task.run.number !== run2.number || !await locate(task, [run2]))
-          throw new KsError("\u6B64\u8BB0\u5F55\u7684\u7F16\u53F7\u3001\u53C2\u6570\u3001\u811A\u672C\u6216\u65F6\u95F4\u4E0E\u672C\u6B21\u63D0\u4EA4\u4E0D\u5339\u914D", 409);
-        await update(batchId, { ...task, missingCount: void 0, run: summary(run2), phase: "queued" });
-      } else {
-        await update(batchId, {
-          ...task,
-          phase: "unverified",
-          note: task.run ? "\u624B\u52A8\u7ED3\u675F\u8DDF\u8E2A\uFF0C\u672A\u786E\u8BA4\u539F\u8FD0\u884C\u7ED3\u679C" : "\u624B\u52A8\u7ED3\u675F\u8DDF\u8E2A\uFF0C\u672A\u786E\u8BA4\u5E73\u53F0\u53D7\u7406\u60C5\u51B5"
-        });
-      }
-    } finally {
-      busy.delete(key);
-    }
-    await badge();
-  }
-  async function recover() {
-    const state = await read();
-    if (tasksOf(state).some((t) => t.phase === "submitting")) {
-      await change((s) => {
-        for (const b of s.batches) {
-          for (const t of b.tasks) {
-            if (t.phase !== "submitting" || busy.has(operationKey(t))) continue;
-            t.phase = "skipped";
-            t.retrySafe = true;
-            t.note = "\u63D0\u4EA4\u524D\u6D4F\u89C8\u5668\u5DF2\u9000\u51FA\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u53C2\u6570";
-            finish(b, t);
-          }
-        }
-      });
-    }
-    if (tasksOf(state).some(following)) await badge().catch(() => {
-    });
-    await poll();
-  }
-
-  // src/kubesphere/mate/popup.ts
-  async function openRunCenter() {
-    await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html#service-runs") });
-  }
-
-  // src/kubesphere/mate/deployedBranch.ts
-  var releaseName2 = /发布|部署|上线|\b(?:deploy(?:ment)?|rollout|release)\b/i;
-  var imageName2 = /(?:构建|编译|上传|推送|打包).*镜像|镜像.*(?:构建|上传|推送)|(?:build|push).*image|docker (?:build|push)/i;
-  var buildStep = /拉取?代码|检出|装依赖|代码分析|扫描|编译|单元测试|checkout|sonar|semgrep|^build$|^test$/i;
-  function stageCluster(name) {
-    if (!releaseName2.test(name)) return;
-    const pre = /预生产|预产|\bpre\b/i.test(name);
-    const test = /测试|\btest\b/i.test(name);
-    const prod = /生产|正式|\b(?:prod(?:uction)?|prd)\b/i.test(name.replace(/预生产/g, ""));
-    if (Number(pre) + Number(test) + Number(prod) !== 1) return;
-    return pre ? DEFAULT_CLUSTER : test ? TEST_CLUSTER : PRODUCTION_CLUSTER;
-  }
-  function branchOf(run2) {
-    const branch = run2.values.BRANCH?.trim().replace(/^refs\/heads\//, "");
-    if (branch && !run2.invalidParameters && !branchError(branch)) return branch;
-  }
-  function disabled(run2, cluster) {
-    const flag = cluster === DEFAULT_CLUSTER ? "INSTALLPRE" : cluster === TEST_CLUSTER ? "INSTALLTEST" : "";
-    return !!flag && !run2.invalidParameters && disabledSwitch.test(run2.values[flag] ?? "");
-  }
-  async function readLatest(service, first, deadline) {
-    if (first.values.BRANCH || first.invalidParameters) return first;
-    const detail = await runInfo(service, first.runName, deadline).catch(() => void 0);
-    if (!detail) return first;
-    return {
-      ...detail,
-      number: first.number || detail.number,
-      created: first.created || detail.created,
-      values: { ...first.values, ...detail.values }
-    };
-  }
-  function outcome(run2, stages) {
-    const releases = stages.filter((stage) => releaseName2.test(stage.name));
-    const allSkipped = releases.length > 0 && releases.every(skipped);
-    if (run2.phase === "success" && !run2.invalidParameters) {
-      const published = [DEFAULT_CLUSTER, TEST_CLUSTER, PRODUCTION_CLUSTER].filter((cluster) => {
-        const matches3 = releases.filter((stage) => stageCluster(stage.name) === cluster);
-        return matches3.length > 0 && matches3.every(completed) && !disabled(run2, cluster);
-      });
-      if (published.length) return { published };
-      const executed = stages.filter((stage) => !skipped(stage));
-      if ((!releases.length || allSkipped) && executed.some(({ name }) => imageName2.test(name)) && executed.every(
-        (stage) => completed(stage) && (imageName2.test(stage.name) || buildStep.test(stage.name))
-      )) {
-        return "image";
-      }
-    }
-    if (allSkipped) return "skipped";
-  }
-  async function findDeployment(service, rows, cluster, latest2, deadline) {
-    let checked = 0;
-    for (const run2 of rows) {
-      const current = run2.runName === latest2.runName;
-      const candidate = run2.phase === "success" && !disabled(run2, cluster);
-      if (!candidate && !(current && (run2.phase === "success" || run2.phase === "failed"))) continue;
-      if (++checked > POLICY.branchStageLimit || Date.now() >= deadline) return;
-      const stages = await nodes(service, run2.runName, deadline).catch(() => []);
-      if (current) {
-        if (run2.phase === "failed" && cancelledStages(stages)) latest2.cancelled = true;
-        latest2.outcome = outcome(run2, stages);
-      }
-      const matches3 = stages.filter((stage) => stageCluster(stage.name) === cluster);
-      if (!candidate) {
-        if (run2.phase === "success" && matches3.some((stage) => !skipped(stage))) return;
-        continue;
-      }
-      if (!stages.length) return;
-      if (!matches3.length || matches3.every(skipped)) continue;
-      if (!matches3.every(completed) || run2.invalidParameters) return;
-      const detail = current || run2.values.BRANCH ? run2 : await runInfo(service, run2.runName, deadline);
-      if (detail.phase !== "success" || disabled(detail, cluster)) return;
-      const branch = branchOf(detail);
-      if (!branch) return;
-      return {
-        branch,
-        cluster,
-        runName: run2.runName,
-        number: run2.number || detail.number,
-        created: run2.created || detail.created
-      };
-    }
-  }
-  async function latestForCard(service, cluster) {
-    const rows = [...await history(service, cluster ? POLICY.branchHistoryLimit : 1)];
-    rows.sort((a, b) => b.created - a.created);
-    const first = rows[0];
-    if (!first) return null;
-    const deadline = Date.now() + POLICY.branchLookupTimeout;
-    const current = await readLatest(service, first, deadline);
-    const latest2 = { ...summary(current), branch: branchOf(current) };
-    if (current.cancelled) latest2.cancelled = true;
-    if (cluster) {
-      rows[0] = current;
-      latest2.deployment = await findDeployment(service, rows, cluster, latest2, deadline).catch(() => void 0);
-    }
-    return latest2;
-  }
-
-  // src/kubesphere/mate/observation.ts
-  function validateCluster2(cluster) {
-    if (!WORKLOAD_CLUSTERS.includes(cluster)) throw new KsError("\u8BF7\u9009\u62E9\u5DF2\u914D\u7F6E\u7684\u96C6\u7FA4\u67E5\u770B\u5DE5\u4F5C\u8D1F\u8F7D", 400);
-  }
-  function workspaceFor(cluster) {
-    if (cluster === PRODUCTION_CLUSTER) return PRODUCTION_WORKSPACE;
-    if (cluster === DEFAULT_CLUSTER) return DEFAULT_PROJECTS[0].workspace;
-    throw new KsError("\u6D4B\u8BD5\u73AF\u5883\u4F7F\u7528\u9884\u751F\u4EA7\u5171\u4EAB\u6D41\u6C34\u7EBF\uFF0C\u8BF7\u4ECE\u9884\u751F\u4EA7\u96C6\u7FA4\u8BFB\u53D6\u8FD0\u884C\u8BB0\u5F55", 400);
-  }
-  async function pipelineIndex(cluster) {
-    const { projects, skipped: skipped2 } = await discoverProjects({ cluster, workspace: workspaceFor(cluster) });
-    const warnings = skipped2 ? ["\u90E8\u5206\u9879\u76EE\u6807\u8BC6\u4E0D\u53EF\u7528"] : [];
-    const services = await parallel(projects, async (project) => {
-      try {
-        return await discover(project);
-      } catch (error) {
-        if (error instanceof KsError && error.code === 401) throw error;
-        warnings.push(
-          project.project + (error instanceof KsError && error.code === 403 ? " \u65E0\u6D41\u6C34\u7EBF\u67E5\u770B\u6743\u9650" : " \u6D41\u6C34\u7EBF\u8BFB\u53D6\u5931\u8D25")
-        );
-        return [];
-      }
-    });
-    return { projects, services: services.flat(), warnings };
-  }
-  async function namespaces(cluster) {
-    const rows = await listObjects(
-      "/kapis/clusters/" + cluster + "/resources.kubesphere.io/v1alpha3/namespaces"
-    );
-    return rows.flatMap((item) => {
-      const meta = object(item.metadata);
-      const id = meta.name;
-      if (!isSegment(id) || meta.clusterName && meta.clusterName !== cluster) return [];
-      const alias = object(meta.annotations)["kubesphere.io/alias-name"];
-      return [
-        {
-          cluster,
-          workspace: cluster === TEST_CLUSTER ? "" : workspaceFor(cluster),
-          projectId: id,
-          namespace: id,
-          project: isLabel(alias) ? alias : id
-        }
-      ];
-    });
-  }
-  async function observe(request) {
-    switch (request.action) {
-      case "identity": {
-        const digest = await subjectDigest(await observerIdentity());
-        await observeAccount(digest);
-        return digest;
-      }
-      case "namespaces":
-      case "deployments":
-      case "pipelines":
-        validateCluster2(request.cluster);
-        if (request.action === "namespaces") return namespaces(request.cluster);
-        if (request.action === "deployments") return readDeployments(request.cluster);
-        return pipelineIndex(request.cluster);
-      case "detail":
-      case "images": {
-        const d = request.deployment;
-        validateCluster2(d.cluster);
-        workloadUrl(d);
-        if (d.kind !== "deployments") throw new KsError("\u4EC5\u652F\u6301\u67E5\u770B\u90E8\u7F72\u7C7B\u578B\u7684\u5DE5\u4F5C\u8D1F\u8F7D", 400);
-        return request.action === "detail" ? readDeployment(d) : runningImages(d);
-      }
-      case "latest":
-      case "history": {
-        const p = request.pipeline;
-        validateCluster2(p.cluster);
-        pipelineUrl(p);
-        if (p.workspace !== workspaceFor(p.cluster) || keyOf(p, p.pipeline) !== p.id)
-          throw new KsError("\u6D41\u6C34\u7EBF\u6240\u5C5E\u96C6\u7FA4\u6216\u9879\u76EE\u4E0D\u5339\u914D", 400);
-        if (request.action === "latest") {
-          const target2 = request.shared && p.cluster === DEFAULT_CLUSTER ? TEST_CLUSTER : p.cluster;
-          const last = await latestForCard(p, target2);
-          return last ? [last] : [];
-        }
-        return (await history(p)).map(summary);
-      }
-      default:
-        throw new KsError("\u672A\u77E5\u7684\u5DE5\u4F5C\u8D1F\u8F7D\u67E5\u8BE2", 400);
-    }
-  }
-
-  // src/kubesphere/mate/packageHistory.ts
-  function matchRun(run2, values, file) {
-    if (run2.jenkinsfile && run2.jenkinsfile !== file) return "different";
-    if (run2.invalidParameters) return "unknown";
-    const fields2 = Object.entries(run2.values);
-    if (fields2.some(([key, value]) => values[key] !== value)) return "different";
-    if (!run2.jenkinsfile || fields2.length !== Object.keys(values).length) return "unknown";
-    return "exact";
-  }
-  async function packageHistory(service, intent, { page = 1, runName }, options) {
-    assertRunnable(service);
-    if (runName !== void 0 && !isSegment(runName)) throw new KsError("\u6253\u5305\u8FD0\u884C\u8D44\u6E90\u540D\u65E0\u6548", 400);
-    const deadline = Date.now() + POLICY.evidenceTimeout;
-    const [definition2, source] = await Promise.all([
-      details(service, deadline),
-      runName ? runInfo(service, runName, deadline) : historyPage(service, page, deadline)
-    ]);
-    const draft = { service, mode: "package", branch: "release", checks: {}, options };
-    const { template, values, configuration, signature } = await resolveTemplate(
-      draft,
-      definition2,
-      intent,
-      "first" in source ? source.first : void 0,
-      deadline
-    );
-    if (template.error) throw new KsError(template.error, 422);
-    const target2 = {
-      serviceId: service.id,
-      pipeline: service.pipeline,
-      repository: definition2.repository,
-      repositoryHost: repositoryHost(values.GITURL?.trim() ?? ""),
-      branch: draft.branch,
-      sonar: /^true$/i.test(values["check-code"] ?? ""),
-      semgrep: /^true$/i.test(values["semgrep-check"] ?? ""),
-      signature
-    };
-    const describe = (run3) => ({
-      number: run3.number || null,
-      runName: run3.runName,
-      url: runUrl(service, run3.runName),
-      phase: run3.phase,
-      created: run3.created || null,
-      match: matchRun(run3, values, definition2.file)
-    });
-    if ("records" in source) {
-      const { records, total, nextPage } = source;
-      const times = records.map((r) => r.created);
-      return {
-        ...target2,
-        page,
-        nextPage,
-        total,
-        scanned: records.length,
-        firstRunName: records[0]?.runName ?? null,
-        lastRunName: records.at(-1)?.runName ?? null,
-        oldestCreated: times.length && times.every(Boolean) ? Math.min(...times) : null,
-        runs: records.filter((r) => isActive(r.phase) || r.phase === "success").map(describe).filter((r) => r.match !== "different")
-      };
-    }
-    const run2 = describe(source);
-    if (run2.match !== "exact" || run2.phase !== "success") return { ...target2, run: run2 };
-    const verification = await verifyPackage(
-      {
-        service,
-        mode: draft.mode,
-        branch: draft.branch,
-        started: source.created,
-        phase: source.phase,
-        run: summary(source),
-        signature,
-        configuration,
-        previous: [],
-        buildStages: template.buildStages,
-        scanStages: template.scanStages,
-        dependencyStages: template.dependencyStages,
-        deployStages: template.deployStages,
-        skippedStages: template.skippedStages
-      },
-      deadline,
-      source
-    );
-    return { ...target2, run: { ...run2, verification } };
-  }
-
-  // src/kubesphere/platform.ts
-  function serviceById(state, id) {
-    const matches3 = state.services.filter((s) => s.id === id);
-    if (matches3.length !== 1) throw new KsError("\u672A\u627E\u5230\u552F\u4E00\u7684\u670D\u52A1\uFF0C\u8BF7\u5237\u65B0\u540E\u6838\u5BF9\u9879\u76EE\u548C\u6D41\u6C34\u7EBF", 404);
-    const service = matches3[0];
-    assertRunnable(service);
-    return service;
-  }
-  var prepared = /* @__PURE__ */ new WeakMap();
-  async function preparePre(target2) {
-    const { serviceId, branch, host, repository, expectedCommit } = target2;
-    const invalid = typeof branch === "string" ? branchError(branch) : "\u8BF7\u9009\u62E9\u76EE\u6807\u5206\u652F";
-    if (invalid) throw new KsError(invalid, 400);
-    if (expectedCommit !== void 0 && (typeof expectedCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(expectedCommit)))
-      throw new KsError("\u9700\u8981\u5B8C\u6574\u7684\u76EE\u6807\u63D0\u4EA4\u53F7\u624D\u80FD\u9884\u53D1\u5E03", 400);
-    const state = await read();
-    assertSessionForSubmit(state);
-    const service = serviceById(state, serviceId);
-    checkTarget(state, service);
-    if (!host || !repository || repository !== service.repository)
-      throw new KsError("\u672C\u673A\u4ED3\u5E93\u4E0E\u670D\u52A1\u76EE\u5F55\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u5173\u8054", 409);
-    const fresh = await plan({
-      service,
-      branch,
-      mode: "deploy",
-      checks: {},
-      options: { pre: true, test: false },
-      expectedCommit
-    });
-    const { preview, template } = fresh;
-    if (host !== fresh.host) throw new KsError("\u672C\u673A\u4ED3\u5E93\u4E3B\u673A\u4E0E\u6D41\u6C34\u7EBF GITURL \u4E0D\u4E00\u81F4", 409);
-    if (preview.error) throw new KsError(preview.error, 409);
-    if (preview.duplicate) throw new KsError("\u6D41\u6C34\u7EBF\u5DF2\u6709\u5728\u9014\u4EFB\u52A1\uFF0C\u8BF7\u5F85\u5176\u7ED3\u675F\u540E\u518D\u6838\u5BF9\u76EE\u6807\u7248\u672C", 409);
-    const pre = template.params.find((p) => p.name === "INSTALLPRE");
-    const others = template.params.filter((p) => /^(INSTALL|DEPLOY)/.test(p.name) && p !== pre);
-    if (!pre || !/^true$/i.test(String(pre.value)) || !template.deployStages.length || template.reliesOnTestHistory || others.some((p) => !disabledSwitch.test(String(p.value))))
-      throw new KsError("\u65E0\u6CD5\u9501\u5B9A\u72EC\u7ACB\u9884\u751F\u4EA7\u5F00\u5173\uFF0C\u8BF7\u6838\u5BF9 INSTALLPRE \u548C\u5176\u4ED6\u73AF\u5883\u5F00\u5173", 409);
-    if (!template.buildStages.length) throw new KsError("\u672A\u786E\u8BA4\u672C\u6B21\u9884\u53D1\u5E03\u7684\u955C\u50CF\u6784\u5EFA\u9636\u6BB5", 409);
-    await fresh.authorize();
-    const latest2 = await read();
-    assertSessionForSubmit(latest2);
-    checkTarget(latest2, service);
-    preview.params = preview.params.filter(
-      (p) => /^(?:BRANCH$|INSTALL|DEPLOY|DOCKERARM$|check-code$|semgrep-check$)/.test(p.name)
-    );
-    if (expectedCommit)
-      prepared.set(preview, { snapshot: structuredClone(preview), expires: Date.now() + POLICY.previewTtl });
-    return preview;
-  }
-  async function submitPre(preview, jobId) {
-    const entry = prepared.get(preview);
-    prepared.delete(preview);
-    if (!entry || entry.expires <= Date.now() || !entry.snapshot.expectedCommit || JSON.stringify(entry.snapshot) !== JSON.stringify(preview))
-      throw new KsError("\u9884\u751F\u4EA7\u6838\u9A8C\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u63D0\u4EA4\u548C\u914D\u7F6E", 409);
-    if (typeof jobId !== "string" || !/^[a-zA-Z0-9_.:-]{1,256}$/.test(jobId))
-      throw new KsError("\u4E00\u952E\u4EFB\u52A1\u7F16\u53F7\u65E0\u6548", 400);
-    return submit([entry.snapshot], jobId);
-  }
-
-  // src/kubesphere/platform-gate.ts
-  var tail3 = Promise.resolve();
-  function withServiceGate(fn) {
-    const result = tail3.then(fn);
-    tail3 = result.then(
-      () => {
-      },
-      () => {
-      }
-    );
-    return result;
-  }
-
-  // src/kubesphere/release/model.ts
-  function requireValue(value, message) {
-    if (!value) throw new Error(message);
-  }
-  function field(value, label) {
-    requireValue(
-      typeof value === "string" && value.trim() && !/[\u0000-\u001f\u007f]/.test(value),
-      "\u8BF7\u68C0\u67E5" + label
-    );
-    return value;
-  }
-  function ref(value) {
-    const name = field(value, "\u5206\u652F\u540D\u79F0");
-    requireValue(!/^-|^@?$|\.\.|@\{|[ ~^:?*[\]\\]|(?:^|\/)\.|\.lock(?:\/|$)|\/\/|^\/|[./]$/.test(name), "\u5206\u652F\u540D\u79F0\u65E0\u6548");
-    return name;
-  }
-  function isCommit(value) {
-    return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
-  }
-  function safeText(text2) {
-    if (typeof text2 !== "string" || !/[\u4e00-\u9fff]/.test(text2) || /:\/\/|[^\s]+@[^\s]+:|(?:cookie|authorization|bearer|token|password|secret)[\s:=]/i.test(text2)) {
-      return "\u64CD\u4F5C\u672A\u5B8C\u6210\uFF0C\u8BF7\u6838\u5BF9\u672C\u673A\u548C\u8FD0\u884C\u4E2D\u5FC3\u7684\u8BB0\u5F55";
-    }
-    return text2.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 1024);
-  }
-  var reason = (error) => safeText(error instanceof Error ? error.message : void 0);
-  var sameRepository = (a, b) => a.repoId === b.repoId || a.path === b.path || a.host === b.host && a.repository === b.repository;
-  function checkIdentity(binding, info) {
-    requireValue(info?.target === binding.target, "\u76EE\u6807\u5206\u652F\u4E0E\u5173\u8054\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
-    requireValue(
-      info.repoId === binding.repoId && info.path === binding.path && info.host === binding.host && info.repository === binding.repository && info.remote === binding.remote,
-      "\u672C\u673A\u76EE\u5F55\u6216\u8FDC\u7A0B\u4ED3\u5E93\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u6D4B\u8BD5\u5173\u8054"
-    );
-  }
-  function serviceKey(service) {
-    const w = service.workload;
-    return JSON.stringify([
-      service.id,
-      service.cluster,
-      service.workspace,
-      service.projectId,
-      service.pipeline,
-      service.repository,
-      service.alias,
-      w?.cluster,
-      w?.namespace,
-      w?.kind,
-      w?.name
-    ]);
-  }
-
-  // src/kubesphere/release/native.ts
-  var Interrupted = class extends Error {
-  };
-  async function native(action, payload = {}) {
-    const runtime = globalThis.InternalDevToolkit;
-    const host = await runtime.componentInspectorBackground.readyNativeHost();
-    const port = chrome.runtime.connectNative(host);
-    const id = crypto.randomUUID();
-    const minutes = action === "ksCommit" ? 20 : 5;
-    let timer;
-    try {
-      return await new Promise((resolve2, reject) => {
-        timer = setTimeout(() => reject(new Interrupted("\u672C\u673A\u64CD\u4F5C\u8D85\u65F6\uFF0C\u8BF7\u5148\u6838\u5BF9\u5B9E\u9645\u7ED3\u679C")), minutes * 6e4);
-        port.onDisconnect.addListener(() => {
-          void chrome.runtime.lastError;
-          reject(new Interrupted("\u672C\u673A\u8FDE\u63A5\u4E2D\u65AD\uFF0C\u8BF7\u5148\u6838\u5BF9\u5B9E\u9645\u7ED3\u679C"));
-        });
-        port.onMessage.addListener((message) => {
-          if (message?.id !== id) return;
-          if (message.ok === true) resolve2(message);
-          else if (["KS_PUSH_UNCERTAIN", "KS_DSH_UNCERTAIN", "KS_DSH_UNVERIFIED"].includes(message.code)) {
-            reject(new Interrupted(safeText(message.error)));
-          } else reject(new Error(safeText(message.error)));
-        });
-        port.postMessage({ ...payload, id, action });
-      });
-    } finally {
-      clearTimeout(timer);
-      port.disconnect();
-    }
-  }
-  function displayInfo(info) {
-    const {
-      repoId,
-      path,
-      host,
-      repository,
-      remote,
-      remotes,
-      branches,
-      branch,
-      head,
-      staged,
-      unstaged,
-      untracked,
-      ahead,
-      indexTree,
-      target: target2,
-      targetHead,
-      targetContainsSource
-    } = info;
-    return {
-      repoId,
-      path,
-      host,
-      repository,
-      remote,
-      remotes,
-      branches,
-      branch,
-      head,
-      staged,
-      unstaged,
-      untracked,
-      ahead,
-      indexTree,
-      target: target2,
-      targetHead,
-      targetContainsSource
-    };
-  }
-  async function inspect(repoId, remote, target2, online = false) {
-    const { info } = await native("ksInspect", {
-      repoId: field(repoId, "\u672C\u673A\u76EE\u5F55"),
-      ...remote && { remote: field(remote, "\u8FDC\u7A0B\u540D\u79F0") },
-      ...target2 && { target: ref(target2) },
-      online
-    });
-    requireValue(
-      info?.repoId === repoId && (!remote || info.remote === remote) && typeof info.path === "string" && info.path.startsWith("/") && typeof info.host === "string" && /^[\w.-]+$/.test(info.host) && typeof info.repository === "string" && info.repository && !/[:@?#\\\s]/.test(info.repository) && Array.isArray(info.remotes) && info.remotes.includes(info.remote) && Array.isArray(info.branches),
-      "\u672C\u673A\u76EE\u5F55\u6216\u8FDC\u7A0B\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u68C0\u67E5\u6240\u9009 Git \u4ED3\u5E93"
-    );
-    if (online || target2 !== void 0) {
-      requireValue(target2 && info.target === target2, "\u65E0\u6CD5\u6838\u5B9E\u672C\u673A\u68C0\u67E5\u7684\u76EE\u6807\u5206\u652F\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
-    }
-    if (online) {
-      requireValue(
-        info.branch && isCommit(info.head) && isCommit(info.indexTree) && isCommit(info.targetHead) && (info.targetContainsSource === void 0 || typeof info.targetContainsSource === "boolean") && [info.staged, info.unstaged, info.untracked, info.ahead].every((n) => Number.isSafeInteger(n) && n >= 0),
-        "\u65E0\u6CD5\u6838\u5B9E\u5F53\u524D\u5206\u652F\u3001\u6682\u5B58\u5185\u5BB9\u6216\u8FDC\u7AEF\u76EE\u6807\u7248\u672C"
-      );
-      requireValue(info.branch !== target2, "\u8BF7\u5207\u6362\u5230\u529F\u80FD\u5206\u652F\uFF0C\u6E90\u5206\u652F\u548C\u76EE\u6807\u5206\u652F\u4E0D\u80FD\u76F8\u540C");
-    }
-    return info;
-  }
-
-  // src/kubesphere/release/checks.ts
-  function evidence(preview) {
-    return {
-      serviceKey: serviceKey(preview.service),
-      signature: preview.signature,
-      configuration: preview.configuration,
-      accountKey: preview.accountKey
-    };
-  }
-  async function previewPre(binding, previous, expectedCommit) {
-    const { serviceId, target: branch, host, repository } = binding;
-    const preview = await preparePre({ serviceId, branch, host, repository, expectedCommit });
-    requireValue(!preview.error && !preview.duplicate && preview.signature && (preview.accountKey === void 0 || typeof preview.accountKey === "string" && preview.accountKey) && preview.service.id === serviceId && preview.service.repository === repository && preview.mode === "deploy" && preview.branch === branch && preview.expectedCommit === expectedCommit && preview.options?.pre === true && preview.options.test === false, "\u65E0\u6CD5\u6838\u5B9E\u72EC\u7ACB\u9884\u751F\u4EA7\u76EE\u6807\u548C\u90E8\u7F72\u53C2\u6570");
-    if (previous) {
-      requireValue(previous.accountKey === preview.accountKey, "\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
-      requireValue(previous.signature === preview.signature && previous.configuration === preview.configuration && previous.serviceKey === serviceKey(preview.service), "\u670D\u52A1\u3001\u6D41\u6C34\u7EBF\u5B9A\u4E49\u6216\u8FD0\u884C\u53C2\u6570\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
-    }
-    return preview;
-  }
-  async function validate(input) {
-    requireValue(input && typeof input.id === "string", "\u8BF7\u68C0\u67E5\u9879\u76EE\u5173\u8054");
-    const { id, repoId, remote, path, host, repository, confirm } = input;
-    const name = field(input.name, "\u9879\u76EE\u663E\u793A\u540D").trim();
-    const serviceId = field(input.serviceId, "\u9884\u751F\u4EA7\u670D\u52A1");
-    const target2 = ref(input.target);
-    requireValue(["inherit", "always", "never"].includes(confirm), "\u8BF7\u9009\u62E9\u786E\u8BA4\u65B9\u5F0F");
-    const binding = { id, name, repoId, path, host, repository, remote, target: target2, serviceId, confirm };
-    const info = await inspect(repoId, field(remote, "\u8FDC\u7A0B\u540D\u79F0"), target2, true);
-    checkIdentity(binding, info);
-    const preview = await previewPre(binding);
-    return { info, binding, preview };
-  }
-  function checkSnapshot(before, after) {
-    const keys = ["branch", "head", "indexTree", "staged", "ahead", "target", "targetHead"];
-    requireValue(keys.every((key) => before[key] === after[key]), "\u5206\u652F\u3001\u63D0\u4EA4\u3001\u6682\u5B58\u5185\u5BB9\u6216\u76EE\u6807\u7248\u672C\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
-  }
-  async function lockSource(binding, info) {
-    const { info: result } = await native("ksCommit", { info, target: binding.target });
-    checkIdentity(binding, result);
-    if (info.staged) {
-      requireValue(isCommit(result.head) && result.head !== info.head, "\u65E0\u6CD5\u6838\u5B9E\u6682\u5B58\u5185\u5BB9\u5DF2\u63D0\u4EA4\uFF0C\u8BF7\u6838\u5BF9\u529F\u80FD\u5206\u652F");
-      checkSnapshot({ ...info, head: result.head, staged: 0, ahead: 0 }, result);
-    } else {
-      checkSnapshot(info, result);
-    }
-    return result;
-  }
-  async function verifyRemote(job, info) {
-    checkIdentity(job.binding, info);
-    requireValue(info.target === job.target, "\u539F\u4EFB\u52A1\u7684\u76EE\u6807\u5206\u652F\u4E0E\u672C\u673A\u68C0\u67E5\u7ED3\u679C\u4E0D\u4E00\u81F4");
-    requireValue(isCommit(job.commit), "\u672A\u53D6\u5F97\u5B8C\u6574\u7684\u9884\u671F\u76EE\u6807\u63D0\u4EA4");
-    const { verified: verified2 } = await native("ksVerify", { info, target: job.target, commit: job.commit });
-    requireValue(verified2 === true, "\u65E0\u6CD5\u6838\u5B9E\u8FDC\u7AEF\u76EE\u6807\u4E0E\u9884\u671F\u63D0\u4EA4\u4E00\u81F4\uFF0C\u5DF2\u505C\u6B62\u90E8\u7F72");
-  }
-
-  // src/kubesphere/release/jobs.ts
-  var titles = {
-    check: "\u6838\u5BF9\u672C\u673A\u548C\u9884\u751F\u4EA7\u6743\u9650",
-    source: "\u9501\u5B9A\u529F\u80FD\u5206\u652F\u63D0\u4EA4",
-    merge: "\u5408\u5E76\u5E76\u63A8\u9001\u76EE\u6807\u5206\u652F",
-    verify: "\u6838\u5BF9\u8FDC\u7AEF\u7248\u672C\u548C\u90E8\u7F72\u53C2\u6570",
-    submit: "\u63D0\u4EA4\u9884\u751F\u4EA7\u6D41\u6C34\u7EBF",
-    build: "\u6838\u5BF9\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4",
-    deploy: "\u6838\u5BF9\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5",
-    ready: "\u6838\u5BF9\u65B0\u7248\u672C\u5B9E\u4F8B\u5C31\u7EEA"
-  };
-  var steps = Object.keys(titles);
-  var deploymentSucceeded = (job) => job.steps[steps.indexOf("deploy")]?.status === "success";
-  function createJob(binding, branch, evidence2, retry) {
-    const job = {
-      id: crypto.randomUUID(),
-      name: binding.name,
-      bindingId: binding.id,
-      serviceId: binding.serviceId,
-      target: binding.target,
-      branch,
-      binding,
-      started: Date.now(),
-      ...evidence2,
-      phase: "check",
-      status: "running",
-      canRetry: false,
-      steps: steps.map((key) => ({ title: titles[key], status: "pending" }))
-    };
-    if (retry) {
-      job.retryOf = retry.id;
-      job.commit = retry.commit;
-      job.sourceCommit = retry.sourceCommit;
-      setStep(job, "source", "skipped", "\u4EC5\u91CD\u8BD5\u90E8\u7F72\uFF0C\u6CBF\u7528\u539F\u63D0\u4EA4");
-      setStep(job, "merge", "skipped", "\u4E0D\u518D\u5408\u5E76\u6216\u63A8\u9001");
-    }
-    setStep(job, "check", "running");
-    return job;
-  }
-  function setStep(job, key, status, note) {
-    const step = job.steps[steps.indexOf(key)];
-    if (step.status === status && step.note === note) return;
-    step.status = status;
-    step.at = Date.now();
-    if (note) step.note = note;
-    else delete step.note;
-  }
-  function stop(job, error, status = "failed", canRetry = false) {
-    job.phase = "done";
-    job.status = status;
-    job.finished = Date.now();
-    job.error = error;
-    job.canRetry = canRetry;
-    if (!job.batchId) job.noticePending = true;
-    for (const step of job.steps) {
-      if (step.status === "running") Object.assign(step, { status, at: job.finished, note: error });
-      if (step.status === "pending") Object.assign(step, { status: "skipped", at: job.finished });
-    }
-  }
-  var inFlight = (task) => isActive(task.phase) || !!task.readinessUntil;
-  function isPre(task) {
-    return task.mode === "deploy" && (!task.targets || task.targets.pre === true && task.targets.test === false);
-  }
-  function verified(task, commit) {
-    return isPre(task) && task.phase === "success" && !task.readinessUntil && task.run?.phase === "success" && !!task.run.runName && task.checkedOutCommit === commit && (!task.expectedCommit || task.expectedCommit === commit) && task.deployed === true && task.ready === true && !!task.image?.digest && !!task.image.ref;
-  }
-  function alreadyDeployed(state, batches, binding, commit) {
-    if (!isCommit(commit)) return false;
-    const same = (serviceId, target2) => serviceId === binding.serviceId && target2 === binding.target;
-    return state.jobs.some(
-      (job) => same(job.serviceId, job.target) && job.binding.host === binding.host && job.binding.repository === binding.repository && job.status === "success" && job.commit === commit
-    ) || batches.some((b) => b.tasks.some(
-      (t) => same(t.service.id, t.branch) && t.service.repository === binding.repository && verified(t, commit)
-    ));
-  }
-  function matches2(job, batch) {
-    const [t] = batch.tasks;
-    return batch.releaseJobId === job.id && (!job.batchId || batch.id === job.batchId) && batch.mode === "deploy" && batch.tasks.length === 1 && t && isPre(t) && t.service.id === job.serviceId && serviceKey(t.service) === job.serviceKey && t.branch === job.target && t.signature === job.signature && isCommit(job.commit) && t.expectedCommit === job.commit;
-  }
-  function linkedBatch(job, batches) {
-    const found = batches.filter((b) => b.releaseJobId === job.id);
-    if (found.length === 1 && matches2(job, found[0])) return found[0];
-  }
-  function canRetryFailure(job, task) {
-    return task.phase === "failed" && task.retrySafe === true && !inFlight(task) && !task.deployed && !deploymentSucceeded(job) && (!task.run || task.run.phase === "failed") && (!task.checkedOutCommit || task.checkedOutCommit === job.commit);
-  }
-  function retryable(job, state, batches) {
-    if (!job.canRetry || job.status !== "failed" || !job.batchId || !isCommit(job.commit)) return false;
-    const current = state.bindings.find((b) => b.id === job.bindingId);
-    if (JSON.stringify(current) !== JSON.stringify(job.binding)) return false;
-    const original = linkedBatch(job, batches);
-    if (!original?.tasks[0] || !canRetryFailure(job, original.tasks[0])) return false;
-    return !batches.slice(0, batches.indexOf(original)).some((b) => b.tasks.some(
-      (t) => t.service.id === job.serviceId && t.branch === job.target && isPre(t)
-    ));
-  }
-  function failedPipeline(job, task, failure2, matched) {
-    if (deploymentSucceeded(job)) {
-      if (!matched) setStep(job, "build", "unverified", "\u672A\u80FD\u6838\u5B9E\u672C\u6B21\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u4E00\u81F4");
-      setStep(job, "ready", "unverified", "\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u65B0\u7248\u672C\u955C\u50CF\u548C\u5B9E\u4F8B");
-      return stop(job, failure2);
-    }
-    if (!canRetryFailure(job, task)) {
-      const mismatch = task.checkedOutCommit && !matched;
-      setStep(job, "deploy", "unverified", "\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C\uFF0C\u8BF7\u5148\u6838\u5BF9\u539F\u8FD0\u884C");
-      return stop(job, failure2 + (mismatch ? "\uFF0C\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u7248\u672C\u4E0D\u4E00\u81F4" : "\uFF0C\u53D1\u5E03\u7ED3\u679C\u5F85\u6838\u9A8C"), "unverified");
-    }
-    if (task.stage && task.deployStages?.includes(task.stage)) {
-      if (!matched) setStep(job, "build", "unverified", "\u672A\u83B7\u5F97\u5B8C\u6574\u7684\u6784\u5EFA\u63D0\u4EA4\u8BC1\u636E");
-      setStep(job, "deploy", "failed", failure2);
-    }
-    return stop(job, failure2, "failed", true);
-  }
-  function reconcile(job, batches, interrupted) {
-    if (job.phase === "done") return;
-    if (job.phase !== "track" && job.phase !== "submit") {
-      const uncertain = job.phase === "source" || job.phase === "merge";
-      return stop(job, uncertain ? "\u540E\u53F0\u4E2D\u65AD\uFF0C\u8BF7\u5148\u6838\u5B9E\u672C\u673A\u63D0\u4EA4\u548C\u8FDC\u7AEF\u5206\u652F\uFF0C\u672A\u53D1\u8D77\u90E8\u7F72" : "\u540E\u53F0\u5728\u63D0\u4EA4\u90E8\u7F72\u524D\u4E2D\u65AD\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9", uncertain ? "unverified" : "failed");
-    }
-    const batch = linkedBatch(job, batches);
-    if (!batch) {
-      if (!deploymentSucceeded(job)) setStep(job, "deploy", "unverified", "\u8BF7\u6838\u5BF9\u539F\u6279\u6B21\u7684\u53D1\u5E03\u7ED3\u679C");
-      return stop(job, interrupted || "\u672A\u80FD\u552F\u4E00\u5173\u8054\u539F\u6279\u6B21\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u4E2D\u5FC3\uFF0C\u672A\u81EA\u52A8\u8865\u53D1", "unverified");
-    }
-    const t = batch.tasks[0];
-    job.batchId = batch.id;
-    job.phase = "track";
-    job.status = "running";
-    delete job.error;
-    const note = t.note && safeText(t.note);
-    const stage = t.stage && safeText("\u9636\u6BB5 " + t.stage);
-    const progress = [phaseText[t.phase], stage, note].filter(Boolean).join(" \xB7 ");
-    if (t.deployed === true) setStep(job, "deploy", "success", "\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F");
-    if (t.phase === "unknown" || t.phase === "submitting") {
-      if (t.phase === "unknown") {
-        job.status = "unverified";
-        job.error = note || "\u6B63\u5728\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u53D7\u7406\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4";
-      }
-      return setStep(job, "submit", "running", progress);
-    }
-    const actual = t.checkedOutCommit;
-    const matched = isCommit(actual) && actual === job.commit;
-    if (t.run?.runName) setStep(job, "submit", "success", "\u8FD0\u884C " + t.run.runName);
-    if (matched) setStep(job, "build", "success", actual);
-    else if (t.run?.runName) setStep(job, "build", "running", progress);
-    if (t.phase === "failed" && !inFlight(t)) {
-      const failure2 = stage ? stage + " \xB7 " + (note || "\u6267\u884C\u5931\u8D25") : note || (t.run?.runName ? "\u9884\u751F\u4EA7\u6D41\u6C34\u7EBF\u5931\u8D25" : "\u9884\u751F\u4EA7\u8BF7\u6C42\u5931\u8D25");
-      return failedPipeline(job, t, failure2, matched);
-    }
-    if (!t.run?.runName) {
-      if (!deploymentSucceeded(job)) setStep(job, "deploy", "unverified", "\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C");
-      return stop(job, note || "\u7F3A\u5C11\u672C\u6B21\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u53D7\u7406", "unverified");
-    }
-    if (deploymentSucceeded(job)) setStep(job, "ready", "running", progress);
-    else if (matched) setStep(job, "deploy", "running", progress);
-    if (inFlight(t)) return;
-    if (!matched && !deploymentSucceeded(job)) setStep(job, "deploy", "unverified", "\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C");
-    if (actual && !matched) {
-      return stop(job, "\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u7248\u672C\u4E0D\u4E00\u81F4" + (isCommit(actual) ? "\uFF0C\u5B9E\u9645\u4E3A " + actual : ""), "unverified");
-    }
-    if (!matched || !verified(t, job.commit)) {
-      const missing = !matched ? "\u7F3A\u5C11\u5B9E\u9645\u6784\u5EFA\u7248\u672C\u8BC1\u636E" : !t.deployed ? "\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u6210\u529F" : "\u672A\u80FD\u786E\u8BA4\u672C\u6B21\u6784\u5EFA\u7684\u955C\u50CF\u548C\u5B9E\u4F8B\u5C31\u7EEA";
-      return stop(job, note || missing, "unverified");
-    }
-    setStep(job, "ready", "success", "\u5DF2\u6838\u5BF9\u672C\u6B21\u6784\u5EFA\u7684\u955C\u50CF\u548C\u5C31\u7EEA\u5B9E\u4F8B");
-    job.status = "success";
-    job.phase = "done";
-    job.finished = t.finished ?? batch.finished ?? Date.now();
-  }
-
-  // src/kubesphere/release/state.ts
-  var executing = /* @__PURE__ */ new Set();
-  async function load() {
-    const { ksRelease } = await chrome.storage.local.get("ksRelease");
-    if (ksRelease === void 0) return { confirm: true, bindings: [], jobs: [] };
-    requireValue(
-      typeof ksRelease?.confirm === "boolean" && Array.isArray(ksRelease.bindings) && Array.isArray(ksRelease.jobs),
-      "\u53D1\u5E03\u8BB0\u5F55\u635F\u574F\uFF0C\u5DF2\u505C\u6B62\u6267\u884C\uFF0C\u8BF7\u6838\u5BF9\u672C\u5730\u5B58\u50A8"
-    );
-    return ksRelease;
-  }
-  var notifying = /* @__PURE__ */ new Set();
-  async function notify(job) {
-    if (notifying.has(job.id)) return;
-    notifying.add(job.id);
-    try {
-      const step = job.steps.find((item) => item.status === job.status);
-      await chrome.notifications.create(NOTICE_PREFIX + "release-" + job.id, {
-        type: "basic",
-        iconUrl: chrome.runtime.getURL("icons/icon128.png"),
-        title: job.status === "failed" ? "\u4E00\u952E\u9884\u53D1\u5E03\u5931\u8D25" : "\u4E00\u952E\u9884\u53D1\u5E03\u5F85\u6838\u9A8C",
-        message: safeText(job.name + " \xB7 " + (step?.title || "\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3") + " \xB7 " + job.error)
-      });
-      await withServiceGate(async () => {
-        const state = await load();
-        const saved = state.jobs.find((item) => item.id === job.id);
-        if (saved?.noticePending) {
-          delete saved.noticePending;
-          await chrome.storage.local.set({ ksRelease: state });
-        }
-      });
-    } catch {
-    } finally {
-      notifying.delete(job.id);
-    }
-  }
-  async function transaction(fn) {
-    const { result, pending } = await withServiceGate(async () => {
-      const [state, { batches }] = await Promise.all([load(), read()]);
-      const before = JSON.stringify(state);
-      for (const job of state.jobs) {
-        if (job.phase !== "done" && !executing.has(job.id)) reconcile(job, batches);
-      }
-      const result2 = fn(state, batches);
-      for (const job of state.jobs) {
-        if (job.noticePending && batches.some((b) => b.releaseJobId === job.id)) delete job.noticePending;
-      }
-      if (before !== JSON.stringify(state)) {
-        let history2 = 0;
-        state.jobs = state.jobs.filter((job) => job.phase !== "done" || ++history2 <= 200);
-        await chrome.storage.local.set({ ksRelease: state });
-      }
-      return { result: result2, pending: state.jobs.filter((job) => job.noticePending) };
-    });
-    await Promise.all(pending.map(notify));
-    return result;
-  }
-  async function isServiceBusy(id) {
-    return (await load()).jobs.some((job) => job.serviceId === id && job.phase !== "done");
-  }
-  function assertFree(state, batches, binding, own) {
-    requireValue(
-      !state.jobs.some((job) => job.id !== own && job.phase !== "done" && (job.serviceId === binding.serviceId || sameRepository(job.binding, binding))),
-      "\u8BE5\u670D\u52A1\u6216\u4ED3\u5E93\u5DF2\u6709\u53D1\u5E03\u4EFB\u52A1\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3"
-    );
-    requireValue(!batches.some((batch) => batch.tasks.some((task) => task.service.id === binding.serviceId && inFlight(task))), "\u8BE5\u670D\u52A1\u5DF2\u6709\u5728\u9014\u6279\u6B21\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3");
-  }
-  function lookup(state, id) {
-    const binding = state.bindings.find((item) => item.id === id);
-    requireValue(binding, "\u9879\u76EE\u5173\u8054\u4E0D\u5B58\u5728\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
-    return binding;
-  }
-  function checkBinding(state, binding) {
-    requireValue(JSON.stringify(lookup(state, binding.id)) === JSON.stringify(binding), "\u9879\u76EE\u5173\u8054\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
-  }
-  function recoverReleases() {
-    return transaction(() => {
-    });
-  }
-  function snapshot2() {
-    return transaction((state, batches) => ({
-      confirm: state.confirm,
-      bindings: state.bindings,
-      jobs: state.jobs.map((item) => {
-        const { binding, signature, configuration, accountKey, serviceKey: serviceKey2, phase, retryOf, noticePending, ...job } = item;
-        job.canRetry = retryable(item, state, batches) && !state.jobs.some((j) => j.serviceId === job.serviceId && j.phase !== "done");
-        return job;
-      })
-    }));
-  }
-
-  // src/kubesphere/release/workflow.ts
-  var tickets = /* @__PURE__ */ new Map();
-  function invalidate(id) {
-    for (const [token, ticket] of tickets) {
-      if (!id || ticket.binding.id === id || ticket.expires <= Date.now()) tickets.delete(token);
-    }
-  }
-  function latest(state, batches, binding) {
-    const job = state.jobs.find((j) => j.serviceId === binding.serviceId || sameRepository(j.binding, binding));
-    const batch = batches.find((b) => b.tasks.some((t) => t.service.id === binding.serviceId));
-    return JSON.stringify([job?.id, batch?.id]);
-  }
-  async function prepare(id) {
-    const binding = await transaction((state, batches) => {
-      const binding2 = lookup(state, id);
-      assertFree(state, batches, binding2);
-      return binding2;
-    });
-    const { info, preview } = await validate(binding);
-    return transaction((state, batches) => {
-      checkBinding(state, binding);
-      assertFree(state, batches, binding);
-      const candidates = info.targetContainsSource === true ? [info.targetHead] : info.targetContainsSource === false ? [info.head] : [info.targetHead, info.head];
-      const repeatCommit = info.staged ? void 0 : candidates.find((commit) => alreadyDeployed(state, batches, binding, commit));
-      const last = state.jobs.find((j) => j.serviceId === binding.serviceId || sameRepository(j.binding, binding));
-      const needsReview = !info.staged && last?.status === "failed" && deploymentSucceeded(last) && last.serviceId === binding.serviceId && last.target === binding.target && !!last.commit && candidates.includes(last.commit);
-      const confirm = !!repeatCommit || needsReview || last?.status === "unverified" || binding.confirm === "always" || binding.confirm === "inherit" && state.confirm;
-      for (const [token2, ticket] of tickets) if (ticket.expires <= Date.now()) tickets.delete(token2);
-      const token = crypto.randomUUID();
-      tickets.set(token, {
-        binding,
-        info,
-        evidence: evidence(preview),
-        globalConfirm: state.confirm,
-        repeatCommit,
-        latest: latest(state, batches, binding),
-        expires: Date.now() + 12e4
-      });
-      return { token, confirm, binding, info: displayInfo(info), alreadyDeployed: !!repeatCommit };
-    });
-  }
-  function checkTicket(state, ticket) {
-    requireValue(ticket.expires > Date.now(), "\u786E\u8BA4\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5");
-    requireValue(ticket.globalConfirm === state.confirm, "\u786E\u8BA4\u9009\u9879\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5");
-    checkBinding(state, ticket.binding);
-  }
-  function retryJob(state, batches, id) {
-    const original = state.jobs.find((job) => job.id === id);
-    requireValue(
-      original && retryable(original, state, batches),
-      "\u4EC5\u80FD\u91CD\u8BD5\u539F\u6279\u6B21\u5DF2\u660E\u786E\u5931\u8D25\u7684\u90E8\u7F72\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3"
-    );
-    checkBinding(state, original.binding);
-    assertFree(state, batches, original.binding);
-    const newer = state.jobs.slice(0, state.jobs.indexOf(original));
-    requireValue(
-      !newer.some((job) => job.serviceId === original.serviceId && job.batchId),
-      "\u8BE5\u670D\u52A1\u5DF2\u6709\u66F4\u65B0\u7684\u90E8\u7F72\uFF0C\u8BF7\u6838\u5BF9\u6700\u65B0\u8BB0\u5F55"
-    );
-    const { binding, branch, signature, configuration, accountKey, serviceKey: serviceKey2 } = original;
-    return createJob(binding, branch, { signature, configuration, accountKey, serviceKey: serviceKey2 }, original);
-  }
-  async function start(input) {
-    let ticket;
-    if ("token" in input) {
-      ticket = tickets.get(input.token);
-      tickets.delete(input.token);
-      requireValue(ticket, "\u786E\u8BA4\u5DF2\u5931\u6548\u6216\u5DF2\u4F7F\u7528\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5");
-    }
-    let reserved;
-    try {
-      const job = await transaction((state, batches) => {
-        let job2;
-        if ("jobId" in input) {
-          job2 = retryJob(state, batches, input.jobId);
-        } else {
-          const current = ticket;
-          checkTicket(state, current);
-          assertFree(state, batches, current.binding);
-          requireValue(current.latest === latest(state, batches, current.binding), "\u5DF2\u6709\u66F4\u65B0\u7684\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
-          job2 = createJob(current.binding, current.info.branch, current.evidence);
-        }
-        reserved = job2.id;
-        executing.add(job2.id);
-        state.jobs.unshift(job2);
-        return job2;
-      });
-      void execute(job, ticket).catch(() => {
-      }).finally(() => executing.delete(job.id));
-      return { jobId: job.id };
-    } catch (error) {
-      if (reserved) executing.delete(reserved);
-      throw error;
-    }
-  }
-  function checkpoint(job, ticket) {
-    return transaction((state, batches) => {
-      const i = state.jobs.findIndex((j) => j.id === job.id && j.phase !== "done");
-      requireValue(i >= 0, "\u53D1\u5E03\u8BB0\u5F55\u5DF2\u6539\u53D8\uFF0C\u5DF2\u505C\u6B62\u64CD\u4F5C");
-      checkBinding(state, job.binding);
-      assertFree(state, batches, job.binding, job.id);
-      if (ticket && job.phase === "source") checkTicket(state, ticket);
-      if (job.phase === "submit" && !job.retryOf && alreadyDeployed(state, batches, job.binding, job.commit)) {
-        requireValue(ticket?.repeatCommit === job.commit, "\u8BE5\u7248\u672C\u5DF2\u6210\u529F\u90E8\u7F72\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u662F\u5426\u518D\u6B21\u90E8\u7F72");
-      }
-      if (job.phase === "submit" && job.retryOf) {
-        const original = state.jobs.find((j) => j.id === job.retryOf);
-        requireValue(original && retryable(original, state, batches), "\u539F\u90E8\u7F72\u8BB0\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");
-        original.canRetry = false;
-      }
-      state.jobs[i] = job;
-    });
-  }
-  async function merge(job, ticket) {
-    const { binding, target: target2 } = job;
-    const info = await inspect(binding.repoId, binding.remote, target2, true);
-    checkIdentity(binding, info);
-    checkSnapshot(ticket.info, info);
-    await previewPre(binding, job);
-    job.phase = "source";
-    setStep(job, "check", "success", "\u5DF2\u6838\u5B9E\u4ED3\u5E93\u3001\u76EE\u6807\u3001\u53C2\u6570\u548C\u8FD0\u884C\u6743\u9650");
-    setStep(job, "source", "running", info.staged ? "\u7531 DSH \u63D0\u4EA4\u6682\u5B58\u5E76\u63A8\u9001\u529F\u80FD\u5206\u652F" : "\u6838\u5BF9\u672C\u5730\u63D0\u4EA4");
-    await checkpoint(job, ticket);
-    const source = await lockSource(binding, info);
-    job.sourceCommit = source.head;
-    setStep(job, "source", "success", (info.staged ? "\u5DF2\u6838\u5B9E DSH \u63D0\u4EA4\u548C\u63A8\u9001 " : "\u65E0\u6682\u5B58\uFF0C\u6CBF\u7528\u672C\u5730\u63D0\u4EA4 ") + source.head);
-    job.phase = "merge";
-    setStep(job, "merge", "running", "\u57FA\u4E8E\u8FDC\u7AEF\u76EE\u6807 " + info.targetHead);
-    await checkpoint(job);
-    await previewPre(binding, job);
-    const result = await native("ksMerge", { info: source, target: target2 });
-    requireValue(isCommit(result.commit) && typeof result.skipped === "boolean" && result.skipped === (result.commit === info.targetHead), "\u672A\u80FD\u6838\u5B9E\u5408\u5E76\u548C\u63A8\u9001\u7ED3\u679C\uFF0C\u8BF7\u6838\u5BF9\u8FDC\u7AEF\u7248\u672C");
-    job.commit = result.commit;
-    setStep(
-      job,
-      "merge",
-      result.skipped ? "skipped" : "success",
-      (result.skipped ? "\u76EE\u6807\u5DF2\u5305\u542B\u529F\u80FD\u63D0\u4EA4\uFF0C\u6CBF\u7528 " : "\u5DF2\u63A8\u9001 ") + result.commit
-    );
-    return source;
-  }
-  async function execute(job, ticket) {
-    let handedOff = false;
-    let failure2;
-    try {
-      const { binding } = job;
-      let info;
-      if (ticket) info = await merge(job, ticket);
-      else {
-        info = await inspect(binding.repoId, binding.remote, binding.target, false);
-        await verifyRemote(job, info);
-        setStep(job, "check", "success", "\u5DF2\u6838\u5BF9\u539F\u5173\u8054\u548C\u76EE\u6807\u7248\u672C");
-      }
-      job.phase = "verify";
-      setStep(job, "verify", "running", "\u9884\u671F\u63D0\u4EA4 " + job.commit);
-      await checkpoint(job);
-      const preview = await previewPre(binding, job, job.commit);
-      await verifyRemote(job, info);
-      setStep(job, "verify", "success", "\u8FDC\u7AEF\u76EE\u6807\u4E0E\u9884\u671F\u63D0\u4EA4\u4E00\u81F4\uFF0C\u5DF2\u590D\u6838\u6743\u9650\u548C\u914D\u7F6E");
-      job.phase = "submit";
-      setStep(job, "submit", "running");
-      await checkpoint(job, ticket);
-      handedOff = true;
-      job.batchId = await submitPre(preview, job.id);
-    } catch (error) {
-      failure2 = reason(error);
-      if (!handedOff) stop(job, failure2, error instanceof Interrupted ? "unverified" : "failed");
-    }
-    await transaction((state, batches) => {
-      const i = state.jobs.findIndex((j) => j.id === job.id);
-      if (i < 0) return;
-      if (handedOff) reconcile(job, batches, failure2);
-      state.jobs[i] = job;
-    });
-  }
-
-  // src/kubesphere/release.ts
-  function editable(state, id) {
-    requireValue(
-      !state.jobs.some((job) => job.bindingId === id && job.phase !== "done"),
-      "\u8BE5\u5173\u8054\u6B63\u5728\u53D1\u5E03\uFF0C\u7ED3\u675F\u540E\u518D\u4FEE\u6539\u6216\u5220\u9664"
-    );
-    return lookup(state, id);
-  }
-  async function save(input) {
-    const old = input?.id ? await transaction((state) => editable(state, input.id)) : void 0;
-    const { binding } = await validate(input);
-    return transaction((state) => {
-      if (old) {
-        checkBinding(state, old);
-        const current = editable(state, old.id);
-        state.bindings[state.bindings.indexOf(current)] = binding;
-        invalidate(old.id);
-      } else {
-        binding.id = crypto.randomUUID();
-        state.bindings.push(binding);
-      }
-      return binding;
-    });
-  }
-  async function releaseCommand(ks, payload = {}) {
-    switch (ks) {
-      case "release.read":
-        return snapshot2();
-      case "release.settings": {
-        const { confirm } = payload;
-        requireValue(typeof confirm === "boolean", "\u8BF7\u9009\u62E9\u662F\u5426\u9700\u8981\u4E8C\u6B21\u786E\u8BA4");
-        return transaction((state) => {
-          if (state.confirm !== confirm) invalidate();
-          state.confirm = confirm;
-        });
-      }
-      case "release.choose": {
-        const selected = await native("ksChoose");
-        if (selected.cancelled) return null;
-        const info = await inspect(selected.repoId);
-        requireValue(selected.path === info.path, "\u6240\u9009\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9");
-        return displayInfo(info);
-      }
-      case "release.inspect": {
-        const repoId = field(payload.repoId, "\u672C\u673A\u76EE\u5F55");
-        const remote = payload.remote === void 0 ? void 0 : field(payload.remote, "\u8FDC\u7A0B\u540D\u79F0");
-        const target2 = payload.target === void 0 ? void 0 : field(payload.target, "\u76EE\u6807\u5206\u652F");
-        return displayInfo(await inspect(repoId, remote, target2));
-      }
-      case "release.test":
-        return { info: displayInfo((await validate(payload.binding)).info) };
-      case "release.save":
-        return save(payload.binding);
-      case "release.remove":
-        return transaction((state) => {
-          const binding = editable(state, field(payload.id, "\u9879\u76EE\u5173\u8054"));
-          state.bindings.splice(state.bindings.indexOf(binding), 1);
-          invalidate(binding.id);
-        });
-      case "release.prepare":
-        return prepare(field(payload.id, "\u9879\u76EE\u5173\u8054"));
-      case "release.start":
-        requireValue(Object.keys(payload).length === 1, "\u8BF7\u53EA\u63D0\u4EA4\u786E\u8BA4\u4EE4\u724C");
-        return start({ token: field(payload.token, "\u786E\u8BA4\u4EE4\u724C") });
-      case "release.retry":
-        requireValue(Object.keys(payload).length === 1, "\u8BF7\u53EA\u63D0\u4EA4\u539F\u4EFB\u52A1\u7F16\u53F7");
-        return start({ jobId: field(payload.jobId, "\u539F\u4EFB\u52A1\u7F16\u53F7") });
-      default:
-        throw new Error("\u672A\u77E5\u7684\u9884\u53D1\u5E03\u64CD\u4F5C");
-    }
-  }
-
-  // src/kubesphere/platform-panel.ts
-  var tickets2 = /* @__PURE__ */ new Map();
-  async function snapshot3() {
-    const { connection, warning, lastSync, projects, services, workloads, batches } = await read();
-    return { connection, warning, lastSync, projects, services, workloads, batches };
-  }
-  function runOptions({ target: target2, checks = {} }) {
-    if (target2 !== "test" && target2 !== "pre" && target2 !== "package")
-      throw new KsError("\u4EC5\u652F\u6301\u6D4B\u8BD5\u90E8\u7F72\u3001\u9884\u751F\u4EA7\u90E8\u7F72\u6216\u751F\u4EA7\u6253\u5305", 400);
-    if (object(checks) !== checks || Object.entries(object(checks)).some(
-      ([key, value]) => !["sonar", "semgrep", "arm"].includes(key) || typeof value !== "boolean"
-    ))
-      throw new KsError("\u68C0\u67E5\u9879\u548C\u6784\u5EFA\u5F00\u5173\u5FC5\u987B\u4E3A\u6709\u6548\u9009\u9879", 400);
-    return { ...object(checks), pre: target2 === "pre", test: target2 === "test" };
-  }
-  async function reusable(service, candidate, preview) {
-    const current = await packageHistory(service, void 0, { runName: candidate }, preview.options);
-    if (current.signature !== preview.signature || !("run" in current) || !current.run) return;
-    const { verification, number, runName } = current.run;
-    if (number && verification?.status === "complete" && verification.checkedOutCommit)
-      return { number, runName, commit: verification.checkedOutCommit };
-  }
-  async function previewBatch(payload) {
-    const { ids, target: target2 } = payload;
-    const options = runOptions(payload);
-    const mode = target2 === "package" ? "package" : "deploy";
-    const branch = string(payload.branch).trim();
-    if (!Array.isArray(ids) || !ids.length || ids.length > 30 || new Set(ids).size !== ids.length || ids.some((id) => typeof id !== "string" || !id))
-      throw new KsError("\u8BF7\u9009\u62E9 1 \u5230 30 \u4E2A\u4E0D\u540C\u7684\u670D\u52A1", 400);
-    if (mode === "package" && branch !== "release") throw new KsError("\u751F\u4EA7\u6253\u5305\u53EA\u5141\u8BB8 release \u5206\u652F", 400);
-    const state = await read();
-    assertSessionForSubmit(state);
-    const previews = [];
-    const items2 = await parallel(ids, async (id) => {
-      try {
-        const service = serviceById(state, id);
-        const { preview, authorize, candidate } = await plan({ service, mode, branch, checks: {}, options });
-        const { signature, controls, duplicate, buildStages, deployStages } = preview;
-        const branches = preview.branches.filter((b) => !branchError(b));
-        const item = { id, branch, branches, controls, signature, duplicate, buildStages, deployStages };
-        if (preview.error) return { ...item, error: preview.error };
-        checkTarget(await read(), service);
-        await authorize();
-        const verified2 = candidate && !duplicate ? await reusable(service, candidate, preview).catch(() => void 0) : void 0;
-        previews.push({ ...preview, params: [] });
-        return { ...item, reusable: verified2 };
-      } catch (error) {
-        return { id, branch, branches: [], signature: "", error: describeError(error) };
-      }
-    });
-    if (previews.length !== ids.length) return { token: "", items: items2 };
-    const now = Date.now();
-    for (const [key, entry] of tickets2) if (entry.expires <= now) tickets2.delete(key);
-    if (tickets2.size >= 64) tickets2.delete(tickets2.keys().next().value);
-    const token = crypto.randomUUID();
-    previews.sort((a, b) => ids.indexOf(a.service.id) - ids.indexOf(b.service.id));
-    tickets2.set(token, { expires: now + POLICY.previewTtl, previews });
-    return { token, items: items2 };
-  }
-  function submitTicket(payload) {
-    if (Object.keys(payload).some((key) => key !== "token")) throw new KsError("\u8BF7\u53EA\u63D0\u4EA4\u9884\u89C8\u7F16\u53F7", 400);
-    const token = string(payload.token);
-    const entry = tickets2.get(token);
-    tickets2.delete(token);
-    return withServiceGate(async () => {
-      if (!entry || Date.now() >= entry.expires) throw new KsError("\u9884\u89C8\u5DF2\u5931\u6548\u6216\u5DF2\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8", 409);
-      for (const p of entry.previews)
-        if (await isServiceBusy(p.service.id)) throw new KsError("\u8BE5\u670D\u52A1\u5DF2\u6709\u4E00\u952E\u53D1\u5E03\u4EFB\u52A1\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3", 409);
-      return { batchId: await submit(entry.previews) };
-    });
-  }
-  async function panelCommand(ks, payload) {
-    const id = string(payload.id);
-    switch (ks) {
-      case "read":
-        return snapshot3();
-      case "sync":
-        await sync();
-        await poll();
-        return snapshot3();
-      case "poll":
-        await poll();
-        return snapshot3();
-      case "login": {
-        const result = await startDingTalk();
-        if (result === "console") {
-          await syncAfterLogin();
-          await poll();
-        }
-        return result;
-      }
-      case "favorite":
-        return change((state) => {
-          if (typeof payload.favorite !== "boolean") throw new KsError("\u8BF7\u9009\u62E9\u6536\u85CF\u72B6\u6001", 400);
-          serviceById(state, id).favorite = payload.favorite;
-        });
-      case "latest": {
-        const cluster = string(payload.cluster);
-        if (![TEST_CLUSTER, DEFAULT_CLUSTER, PRODUCTION_CLUSTER].includes(cluster))
-          throw new KsError("\u8BF7\u9009\u62E9\u5177\u4F53\u7684\u73AF\u5883\u67E5\u770B\u8FD0\u884C\u8BB0\u5F55", 400);
-        return latestForCard(serviceById(await read(), id), cluster);
-      }
-      case "history":
-        return (await history(serviceById(await read(), id))).map(summary);
-      case "observe":
-        return observe(payload.request);
-      case "preview":
-        return previewBatch(payload);
-      case "submit":
-        return submitTicket(payload);
-      case "packageHistory": {
-        const { page, runName } = payload;
-        if (page !== void 0 && typeof page !== "number" || runName !== void 0 && typeof runName !== "string")
-          throw new KsError("\u8BF7\u6838\u5BF9\u9875\u7801\u548C\u8FD0\u884C\u8D44\u6E90\u540D", 400);
-        return packageHistory(
-          serviceById(await read(), id),
-          void 0,
-          { page, runName },
-          runOptions({ target: "package", checks: payload.checks })
-        );
-      }
-      case "resolve": {
-        const { runName } = payload;
-        if (runName !== void 0 && (typeof runName !== "string" || !runName))
-          throw new KsError("\u8BF7\u586B\u5199\u6709\u6548\u7684\u8FD0\u884C\u8D44\u6E90\u540D", 400);
-        return resolve(string(payload.batchId), id, runName);
-      }
-      default:
-        if (ks.startsWith("release.")) return releaseCommand(ks, payload);
-        throw new KsError("\u4E0D\u652F\u6301\u7684\u670D\u52A1\u64CD\u4F5C", 400);
-    }
-  }
-
-  // src/kubesphere/background.ts
-  function fromPanel(sender) {
-    const page = chrome.runtime.getURL("popup.html");
-    return sender.id === chrome.runtime.id && sender.url?.split("#")[0] === page && (!sender.tab?.url || sender.tab.url.split("#")[0] === page) && (sender.frameId === void 0 || sender.frameId === 0) && (!sender.origin || sender.origin === "chrome-extension://" + chrome.runtime.id);
-  }
-  function safeError(error, ks) {
-    const message = ks.startsWith("release.") && error instanceof Error ? error.message : describeError(error);
-    if (!/[\u4e00-\u9fff]/.test(message) || /:\/\/|[\w.-]+@[\w.-]+:|[\r\n]|bearer\s|(?:token|password|secret|cookie)\s*[:=]/i.test(message))
-      return "\u65E0\u6CD5\u5B8C\u6210\u6B64\u64CD\u4F5C\uFF0C\u8BF7\u6838\u5BF9\u767B\u5F55\u72B6\u6001\u548C\u8FD0\u884C\u8BB0\u5F55";
-    return message.slice(0, 500);
-  }
-  chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (typeof message?.ks !== "string" || "type" in message || !fromPanel(sender)) return false;
-    const { ks, payload = {} } = message;
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      respond({ ok: false, error: "\u670D\u52A1\u8BF7\u6C42\u683C\u5F0F\u65E0\u6548" });
-      return false;
-    }
-    void panelCommand(ks, payload).then(
-      (value) => respond({ ok: true, value }),
-      (error) => {
-        if (error instanceof KsError && error.code === 401 && ks !== "observe") run(checkLoginSignal("panel"));
-        respond({ ok: false, error: safeError(error, ks) });
-      }
-    );
-    return true;
-  });
-  function run(operation) {
-    void operation.catch(() => console.warn("\u670D\u52A1\u72B6\u6001\u66F4\u65B0\u4E2D\u65AD\uFF0C\u8BF7\u5237\u65B0\u8FD0\u884C\u4E2D\u5FC3\u6838\u5BF9\u539F\u4EFB\u52A1"));
-  }
-  async function consoleVisit(login) {
-    const { connection } = await read();
-    if (login) {
-      if (!["login", "recovering"].includes(connection)) await checkLoginSignal("console");
-      await badge();
-    } else if (connection !== "online") {
-      await syncAfterLogin();
-      await poll();
-    }
-  }
-  chrome.tabs.onUpdated.addListener((_id, change2, tab) => {
-    if (tab.status !== "complete" || !(change2.status === "complete" || change2.url) || !tab.url?.startsWith(ORIGIN + "/"))
-      return;
-    const login = isLoginPage(tab.url);
-    if (tab.active || !login) run(consoleVisit(login));
-  });
-  chrome.notifications.onClicked.addListener((id) => {
-    if (!id.startsWith(NOTICE_PREFIX)) return;
-    run(openRunCenter());
-    run(chrome.notifications.clear(id));
-  });
-  var waking;
-  function wake() {
-    waking ??= recover().finally(recoverReleases).finally(() => {
-      waking = void 0;
-    });
-    run(waking);
-  }
-  chrome.runtime.onInstalled.addListener(wake);
-  chrome.runtime.onStartup.addListener(wake);
-  chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === FOLLOW) wake();
-  });
-  chrome.storage.onChanged.addListener(({ mate }, area) => {
-    if (area === "local" && mate?.newValue?.batches?.some((b) => b.releaseJobId))
-      run(recoverReleases());
-  });
-  wake();
-})();
+}`}function Pg(e){return/^    IDT_IMAGE = '([a-z0-9.-]+(?::[1-9]\d{0,4})?\/[a-z0-9._/-]+)'$/m.exec(e)?.[1]}function bd(e,t,n,r,i){let o=Fr,s=e.replace(/\r\n/g,`
+`).trim(),a=Pg(s),c=/^    IDT_NAMESPACE = '([a-z0-9-]+)'$/m.exec(s)?.[1],u=/^    IDT_DEPLOYMENT = '([a-z0-9.-]+)'$/m.exec(s)?.[1],d=/environment name: 'check-code', value: '(true)'/i.exec(s)?.[1];if(!a||!c||!u||!d||!t||!A(c)||!A(u)||c.length>63||!a.split("/").every((g,y)=>y===0?A(g.split(":")[0]):/^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(g))||Number(a.split("/")[0].split(":")[1])>65535||a.length>255||a.split("/").at(-1)!==t.pipeline||c!==(t.namespace||t.workload?.namespace)||u!==(t.workload?.name||t.pipeline)||t.workload&&(t.workload.kind!=="deployments"||t.workload.namespace!==c)||s!==xg({image:a,namespace:c,deployment:u},d))return o("EXPECTED_COMMIT \u5DF2\u58F0\u660E\uFF0C\u4F46\u65E0\u6CD5\u6838\u5B9E\u6784\u5EFA\u524D\u68C0\u51FA\u6821\u9A8C\u548C\u955C\u50CF\u6458\u8981\u90E8\u7F72\uFF0C\u8BF7\u68C0\u67E5\u6A21\u677F\u6216\u53D8\u91CF\u8986\u76D6");if(!n.has("INSTALLPRE")||!n.has("INSTALLTEST")||r.pre&&n.get("INSTALLPRE")!=="true"||r.test&&n.get("INSTALLTEST")!=="true")return o("\u9501\u7248\u6A21\u677F\u9700\u8981\u72EC\u7ACB\u7684\u9884\u751F\u4EA7\u548C\u6D4B\u8BD5\u53D1\u5E03\u5F00\u5173\uFF0C\u5F00\u542F\u503C\u5FC5\u987B\u4E3A true");if(i.has("semgrep-check")||i.has("check-code")&&i.get("check-code")!==d)return o("\u9501\u7248\u6A21\u677F\u4E0E\u672C\u6B21\u626B\u63CF\u914D\u7F6E\u4E0D\u7B26\uFF0C\u8BF7\u6838\u5BF9\u626B\u63CF\u9636\u6BB5");let l=Ja(t,r.test?q:$);if((r.pre||r.test)&&!l)return o("\u9501\u7248\u6A21\u677F\u7F3A\u5C11\u660E\u786E\u7684\u670D\u52A1\u5173\u8054\uFF0C\u8BF7\u6838\u5BF9\u53D1\u5E03\u76EE\u6807");let p=[],f=[],m=(g,y)=>(g?p:f).push(y);return m(r.test,"\u53D1\u5E03\u5230\u6D4B\u8BD5\u73AF\u5883"),m(r.pre,"\u53D1\u5E03\u5230\u9884\u751F\u4EA7\u73AF\u5883"),{actions:l&&p.length?[{...l,action:"setImage",container:"app"}]:[],queries:[],imageRepository:a,supportsArm:!1,buildStages:["\u68C0\u51FA\u5E76\u6838\u5BF9\u63D0\u4EA4","\u7F16\u8BD1\u4E0A\u4F20\u955C\u50CF"],scanStages:i.has("check-code")?["\u4EE3\u7801\u5206\u6790"]:[],deployStages:p,skippedStages:f}}var Ga=/^[\w./-]+$/,xd=/^(?:\d+(?:ms|s|m|h))+$/,Sd=/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/,Tg=/^(?:deploy|sts|ds|(?:deployments?|statefulsets?|daemonsets?)(?:\.apps)?)$/,Ig=/^[\w.-]+=[\w.:/@-]+(?:\$(?:BUILD_NUMBER|\{BUILD_NUMBER\}))?$/,kd=/^[\w.-]+=(?:[\w.:/@+%-]+|\$\{?(?:env\.)?(?:DOMAIN(?:TEST)?|CMD(?:TEST)?|PORT|Replicas|URLPATH|BUILD_NUMBER)\}?)$/;function Ag(e){if(e.includes("$"))return!1;try{let t=JSON.parse(e);return t!==null&&typeof t=="object"}catch{return!1}}var Rd={"--values":Ga,"--set":kd,"--set-string":kd,"--set-file":/^[\w.-]+=[\w./-]+$/,"--version":/^[\w.+-]+$/,"--repo":/^https:\/\/[\w.-]+(?::\d+)?(?:\/[\w./-]*)?$/,"--description":/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u,"--timeout":xd,"--wait":!0,"--atomic":!0,"--create-namespace":!0},Eg=new Map([["helm install",Rd],["helm upgrade",{...Rd,"--install":!0,"--reuse-values":!0,"--reset-values":!0}],["kubectl apply",{"--filename":Ga,"--recursive":!0,"--server-side":!0}],["kubectl set image",{}],["kubectl rollout restart",{}],["kubectl rollout status",{"--timeout":xd,"--watch":!0}],["kubectl patch",{"--patch":Ag,"--patch-file":Ga,"--type":/^(?:strategic|merge|json)$/}]]);function Cg(e,t,n){if(e.startsWith("helm "))return t.length===2&&Sd.test(t[0])&&/^(?:oci:\/\/)?[\w./:-]+$/.test(t[1]);if(e==="kubectl apply")return!t.length&&n.has("--filename");let r=t[0]?.includes("/")?1:2,i=r===1?t[0].split("/"):t.slice(0,2);return i.length!==2||!Tg.test(i[0])||!Sd.test(i[1])?!1:e==="kubectl set image"?t.length>r&&t.slice(r).every(o=>Ig.test(o)):e==="kubectl patch"&&n.has("--patch")===n.has("--patch-file")?!1:t.length===r}var Og=new Map([["-n","--namespace"],["-f","--filename"],["-R","--recursive"],["-p","--patch"]]),Ng=new Map([["-n","--namespace"],["-f","--values"],["-i","--install"]]);function Pd(e){let t=e[0];if(t!=="kubectl"&&t!=="helm")return;let n=t==="helm"?Ng:Og,r=new Map([[t==="helm"?"--kube-context":"--context","context"],["--kubeconfig","kubeconfig"],["--namespace","namespace"]]),i={},o=new Set,s=[],a=t,c;for(let u=1;u<e.length;u++){let d=e[u];if(!d.startsWith("-")){if(c)s.push(d);else{if(!/^[a-z]+$/.test(d))return;if(a+=" "+d,a==="kubectl set"||a==="kubectl rollout")continue;if(c=Eg.get(a),!c)return}continue}for(;d;){let l=d.startsWith("--"),p=l?d.split("=",1)[0]:d.slice(0,2),f=l?p:n.get(p);if(!f)return;let m=d.slice(p.length),g=r.get(f),y=c&&Object.hasOwn(c,f)?c[f]:void 0;if(!g&&!y||o.has(f)&&!["--filename","--values","--set","--set-string","--set-file"].includes(f))return;if(o.add(f),y===!0){if(!m||/^=(?:true|false)$/.test(m))break;if(l||!/^[a-zA-Z]/.test(m))return;d="-"+m;continue}let v=m?m.replace(/^=/,""):e[++u];if(!v||v.startsWith("-"))return;if(g)i[g]=v;else if(!(typeof y=="function"?y(v):y?.test(v)))return;break}}if(c&&Cg(a,s,o))return{selectors:i,command:a,args:s}}function*tr(e){let t=[],n="",r="",i=!1;for(let o=0;o<e.length;o++){let s=e[o];if(s==="\\"&&r!=="'"&&o+1<e.length){let a=e[++o];a!==`
+`&&(n+=a,i=!0)}else if(r)s===r?r="":n+=s;else if(s==='"'||s==="'"||s==="`")r=s,i=!0;else if(s==="#"&&!i){let a=e.indexOf(`
+`,o);o=a<0?e.length:a-1}else/[\s;&|]/.test(s)?(i&&t.push(n),n="",i=!1,t.length&&/[;\n&|]/.test(s)&&(yield t,t=[])):(n+=s,i=!0)}i&&!r&&t.push(n),t.length&&(yield t)}var nr=/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;function ft(e,t){return e===t||e.replace(/^(?:\*\/|(?:refs\/remotes\/)?origin\/|refs\/heads\/)/,"")===t}var Dg=new Set(["--depth","--shallow-since","--shallow-exclude","--filter","--origin","--upload-pack","--reference","--reference-if-able","--separate-git-dir","--template","--jobs","--config","--bundle-uri","--server-option","--ref-format","--revision","--branch","--create","--force-create","--orphan","--conflict","--pathspec-from-file","--strategy","--strategy-option"]),Lg={clone:"bocju",switch:"cC",checkout:"bB",pull:"jsX"};function Mg(e,t){let n,r=!1,i=[],o=Lg[e];for(let s=0;s<t.length;s++){let a=t[s];if(a==="--"){e!=="checkout"&&i.push(...t.slice(s+1,s+3));break}if(a.startsWith("--")){let c=a.split("=",1)[0];if((c==="--no-checkout"||c==="--bare"||c==="--mirror")&&(r=!0),!Dg.has(c))continue;let u=a.includes("=")?a.slice(c.length+1):t[++s];["--branch","--create","--force-create","--orphan"].includes(c)&&(n=u)}else if(a.startsWith("-")&&a!=="-")for(let c=1;c<a.length;c++){let u=a[c];if(u==="n"&&(r=!0),!o.includes(u))continue;let d=a.slice(c+1)||t[++s];(e==="switch"||u==="b"||u==="B")&&(n=d);break}else i.push(a)}return{ref:n,noCheckout:r,positional:i}}function Jo(e){let t=0;for(;/^(?:[A-Za-z_]\w*=|(?:env|command|exec)$)/.test(e[t]??"");)t++;if(!/^(?:.*\/)?git$/.test(e[t++]??""))return;let n=!1;for(;e[t]?.startsWith("-");){let o=e[t++];if(o==="--help"||o==="--version")return;if(o.startsWith("-C")||/^--(?:git-dir|work-tree)(?:=|$)/.test(o)){let s=o.startsWith("-C")?o.slice(2)||e[t++]:o.includes("=")?o.slice(o.indexOf("=")+1):e[t++],a=o.startsWith("--git-dir")?/^(?:\.\/)?\.git\/?$/:/^(?:\.\/?)?$/;(s===void 0||!a.test(s))&&(n=!0)}else o==="--bare"?n=!0:/^(?:-c|--config-env|--namespace|--super-prefix)$/.test(o)&&t++}let r=e[t++];if(!r)return;let i=e.slice(t);if(!(i[0]==="--help"||i[0]==="-h")){if(r==="rev-parse"){if(n||!/^HEAD(?:\^\{commit\})?$/.test(i.at(-1)??""))return;let o=i.slice(0,-1);return o.every(s=>/^(?:--verify|--quiet|-q|--end-of-options|--short(?:=\d+)?)$/.test(s))?{kind:"head",short:o.some(s=>s.startsWith("--short"))}:void 0}if(r==="config"&&i[0]==="remote.origin.url"&&i[1])return n?{kind:"change"}:{kind:"origin",remote:i[1]};if(["checkout","switch","clone","pull"].includes(r)){let{ref:o,noCheckout:s,positional:a}=Mg(r,i),[c,u]=a;return r==="clone"?{kind:"clone",remote:c?.replace(/\/$/,""),ref:o,noCheckout:s,directory:u,elsewhere:n}:r==="pull"?{kind:"pull",remote:c,ref:u,elsewhere:n}:{kind:"checkout",ref:o??c,start:o?c:void 0,elsewhere:n}}if(/^(?:reset|merge|rebase|cherry-pick|restore|revert|apply|am|commit|read-tree)$/.test(r))return{kind:"change"}}}function Td(e,t){let n=new Map;for(let r of e.split(/[;\r\n]/)){let i=/^\s*(\w+)\s*=\s*(.*?)\s*$/.exec(r);if(!i)continue;let[,o,s]=i,a=/^\x01(\d+)\x01$/.exec(s)??(o==="KUBECONFIG"&&/^credentials\s*\(\s*\x01(\d+)\x01\s*\)$/.exec(s)),c=a?t[Number(a[1])]:void 0;n.set(o,n.has(o)?void 0:c)}return n}var jg=/^\$(?:([A-Za-z_]\w*)|\{(?:env\.)?([A-Za-z_]\w*)\})$/;function Ug(e,t){if(/[\0]|[^\S \t\n]/.test(e)||e.replace(/\$(?:[A-Za-z_]\w*|\{(?:env\.)?[A-Za-z_]\w*\})(?="?(?:[ \t\n;&]|$))/g,"").includes("$"))return!1;for(let[r]of e.matchAll(/"[^"\n]*"|'[^'\n]*'|["']|[^"'\n]+/g)){if(r==='"'||r==="'")return!1;if(r.startsWith('"'))continue;if(r.startsWith("'")){if(r.includes("$"))return!1;continue}let i=r.replace(/\$\{(?:env\.)?([A-Za-z_]\w*)\}/g,(o,s)=>"$"+s);if(/[{}*?\[\]()]/.test(i))return!1;for(let[,o]of i.matchAll(/\$([A-Za-z_]\w*)/g))if(!(o==="BUILD_NUMBER"&&!t.has(o))&&!/^[\w./-]+$/.test(t.get(o)??""))return!1}return!0}function $g(e,t,n,r){let i=c=>c.replace(/\x01(\d+)\x01/g,(u,d)=>t[Number(d)]),o;for(;;){let c=/^\s*(container|withCredentials|withKubeConfig)\s*\(([^{}]+?)\)\s*\{([\s\S]*)\}\s*$/.exec(e);if(!c)break;if(e=c[3],c[1]==="container"&&/^\s*\x01\d+\x01\s*$/.test(c[2]))continue;if(o||/:\s*(?!\s|\x01)/.test(c[2]))return;let u=i(c[2]).trim().replace(/^\[\s*|\s*\]$/g,""),d=/^(file|kubeconfigFile|kubeconfigContent)\s*\(\s*credentialsId\s*:\s*([\w-]+)\s*,\s*variable\s*:\s*(\w+)\s*\)$/.exec(u),l=/^credentialsId\s*:\s*([\w-]+)(?:\s*,\s*contextName\s*:\s*([\w-]+))?$/.exec(u);if(c[1]==="withKubeConfig"&&l&&(!l[2]||l[2]===r)&&l[1]===n+"-kubeconfig")o="file";else if(c[1]==="withCredentials"&&d)if(d[1]==="kubeconfigContent"&&d[2]===n+"-cluster"&&d[3]==="KUBECONFIG_CONFIG")o="content";else if(d[1]!=="kubeconfigContent"&&d[2]===n+"-kubeconfig"&&d[3]==="KUBECONFIG")o="file";else return;else return}let s=[],a=e.replace(/\bsh(?:\s+\x01(\d+)\x01|\s*\(\s*(?:script\s*:\s*)?\x01(\d+)\x01\s*\))/g,(c,u,d)=>(s.push(t[Number(u??d)]),""));if(s.length&&/^[\s;]*$/.test(a))return{bound:o,scripts:s}}function Kg(e,t){let n=/^\s*KUBECONFIG=\$\(mktemp \/tmp\/agent-(pre|test)-kubeconfig\.XXXXXX\)\s+export KUBECONFIG\s+printf\s+'%s'\s+"\$KUBECONFIG_CONFIG"\s*>\s*"\$KUBECONFIG"\s*\n/.exec(e);if(!(!n||n[1]!==t))return e.slice(n[0].length).replace(/^\s*trap 'rm -f "\$KUBECONFIG"' EXIT\s*\n/,"")}function Id(e,t,n,r,i){let o=e===q?"test":"pre",s=$g(t,n,o,e);if(!s||r.has("HELM_KUBEAPISERVER")||r.has("HELM_NAMESPACE")&&(!i||r.get("HELM_NAMESPACE")!==i))return;let a=l=>!!l&&!l.includes("..")&&/^(?:[\w.-]*\/)*[\w.-]+$/.test(l)&&[e,e+"-kubeconfig",o+"-kubeconfig"].includes(l.split("/").at(-1));if(r.has("KUBECONFIG")&&!a(r.get("KUBECONFIG")))return;for(let l of["HELM_KUBECONTEXT","KUBE_CONTEXT"])if(r.has(l)&&r.get(l)!==e)return;let c=l=>{let p=jg.exec(l);return p?r.get(p[1]??p[2]):l},u=[$,q,ye],d=[];for(let l of s.scripts){let p=l.replace(/\r\n/g,`
+`).replace(/\\\n/g,"").replace(/^\s*set -[eux]+\s*\n/gm,"");if(s.bound==="content"){let f=Kg(p,o);if(!f)return;p=f}if(/[`|<>\\]|^#!|(?<!&)&(?!&)|&&&/.test(p)||/\$\(|\$\{(?![\w.]+\})|(?:^|\s)(?:KUBECONFIG|HELM_\w+)\s*=/.test(p)||!Ug(p,r))return;for(let f of tr(p)){let m=f.join(" ");if(u.some(P=>P!==e&&m.toLowerCase().includes(P))||/\b(?:prod(?:uction)?|prd)\b/i.test(m))return;let g=Pd(f);if(!g)return;let{selectors:y,command:v,args:b}=g,{context:S,kubeconfig:k}=y;if(S!==void 0&&c(S)!==e||k!==void 0&&!a(c(k))||y.namespace!==void 0&&(!i||c(y.namespace)!==i)||!(S!==void 0||k!==void 0||!!s.bound||r.has("KUBECONFIG")||f[0]==="helm"&&r.get("HELM_KUBECONTEXT")===e))return;d.push({command:v,args:b,namespace:y.namespace&&c(y.namespace)})}}return d.length?d:void 0}var _g=/^(?:装依赖|安装依赖|依赖安装|install\s+dependencies)$/i,Bg=/^(?:前端构建|构建前端|前端打包|打包前端|build frontend|frontend build)$/i,Fg=/^(?:(?:pnpm|npm)\s+(?:install|i)|npm\s+ci|yarn\s+install)(?:\s+--(?:frozen-lockfile|no-frozen-lockfile|prefer-offline|offline|immutable|ignore-scripts|no-audit|no-fund|legacy-peer-deps))*$/,zg=/^(?:pnpm|npm|yarn)\s+(?:run\s+)?build(?:[:-](?:pre|test|prod|production))?$/,qg=[/^cd\s+(["']?)(?:[\w./-]|\$(?:(?:WORKSPACE|JOB_BASE_NAME)\b|\{(?:WORKSPACE|JOB_BASE_NAME)\}))+\1$/,/^(?:pnpm|npm|yarn)\s+config\s+set\s+registry\s+["']?https?:\/\/[\w./:-]+["']?$/,/^echo\s+["']?(?:\d{1,3}\.){3}\d{1,3}(?:\s+[\w.-]+)+["']?\s*>>\s*\/etc\/hosts$/];function Ad(e){if(_g.test(e.trim()))return"dependencies";if(Bg.test(e.trim()))return"build"}function Ed(e,t,n){let r=[];for(let[,a]of t.matchAll(/\x01(\d+)\x01/g))if(/\$\{(?!(?:WORKSPACE|JOB_BASE_NAME)\})/.test(n[Number(a)]))return!1;let i=t.replace(/\bcontainer\s*\(\s*\x01\d+\x01\s*\)\s*(?=\{)/g,"").replace(/\bwithCredentials\s*\(\s*\[\s*(?:(?:usernamePassword|string|file|sshUserPrivateKey)\s*\(\s*(?:\w+\s*:\s*\x01\d+\x01\s*,?\s*)+\)\s*,?\s*)+\]\s*\)\s*(?=\{)/g,"").replace(/\bsh(?:\s+\x01(\d+)\x01|\s*\(\s*\x01(\d+)\x01\s*\))/g,(a,c,u)=>(r.push(...n[Number(c??u)].split(/\r?\n/)),""));if(!/^[\s{};]*$/.test(i))return!1;let o=e==="dependencies"?Fg:zg,s=!1;for(let a of r){let c=a.trim();if(!(!c||c.startsWith("#"))){if(o.test(c))s=!0;else if(!qg.some(u=>u.test(c)))return!1}}return s}function Hg(e){if(!e||e.includes(""))return;let t=[],n=/\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"""(?:\\[\s\S]|(?!""")[^\\])*"""|'(?:\\[\s\S]|[^'\\\r\n])*'|"(?:\\[\s\S]|[^"\\\r\n])*"|\/\*|['"]/g,r=!1,i=e.replace(n,o=>{if((o==="/*"||o.length===1)&&(r=!0),o.startsWith("/"))return" ";let s=o.startsWith("'''")||o.startsWith('"""')?3:1;return t.push(o.slice(s,-s)),`${t.length-1}`});if(!r)return{code:i,literals:t}}function Ld(e,t){let n=0,r=t;for(;r<e.length;r++){let i=e[r];if((i==="("||i==="[")&&n++,(i===")"||i==="]")&&(n===0||(n--,n===0&&e[t]==="(")))break;if(!n&&(i===";"||i==="}"||i===`
+`&&!e.slice(t,r).trimEnd().endsWith(",")))break}return e.slice(t,r)}function Md(e,t){let n=e.replace(/^\(\s*/,""),r=0,i=0;for(let o=0;o<=n.length;o++){let s=n[o];if((s==="("||s==="[")&&r++,(s===")"||s==="]")&&r--,r||s!==","&&s!==void 0)continue;let a=/^\s*(?:(script)\s*:\s*)?\x01(\d+)\x01\s*$/.exec(n.slice(i,o));if(a&&(a[1]||i===0))return t[Number(a[2])].replace(/\\([nrt'"\\$])/g,(u,d)=>d==="n"?`
+`:d==="r"?"\r":d==="t"?"	":d);i=o+1}}function Wg(e,t,n,r){let i=a=>n&&!a.includes("$")&&!ft(a,n),o=a=>a&&!nr.test(a)&&a!=="HEAD"&&/^[\p{L}\p{N}_][\p{L}\p{N}_./+@-]*$/u.test(a)&&i(a),s=a=>{if(!r)return!1;let c=zo(a),u=ln(a);return a.includes("$")&&!c&&!u?!1:c&&c!==zo(r)||u&&u!==ln(r)||!a.includes("$")&&(!c||!u)};for(let a of e.matchAll(/\b(git|checkout|sh)\b\s*/g)){let c=Ld(e,a.index+a[0].length);if(a[1]==="sh"){let d=Md(c,t);if(!d)continue;for(let l of tr(d)){let p=Jo(l);if(p?.kind==="checkout"&&(o(p.ref)||o(p.start))||p?.kind==="clone"&&(p.ref&&i(p.ref)||p.remote&&s(p.remote))||p?.kind==="pull"&&(o(p.ref)||p.remote&&p.remote!=="origin"&&s(p.remote)))return!0}continue}let u=a[1]==="git"&&/^\(?\s*\x01(\d+)\x01/.exec(c);if(u&&s(t[Number(u[1])]))return!0;for(let d of c.matchAll(/\b(url|branch)\s*:\s*\x01(\d+)\x01(?=\s*(?:[,\])]|$))/g)){let l=t[Number(d[2])];if(d[1]==="url"?s(l):i(l))return!0}for(let d of c.matchAll(/\bbranches\s*:\s*\[([\s\S]*?)\]\s*\]/g))for(let l of d[1].matchAll(/\bname\s*:\s*\x01(\d+)\x01/g))if(i(t[Number(l[1])]))return!0}return!1}function Ya(e){let t=[],n=0,r=0,i=0;for(let o=0;o<e.length;o++)if(e[o]==="{")n===0&&(i=o+1),n++;else if(e[o]==="}"){if(n--,n<0)return;n===0&&(t.push({header:e.slice(r,i-1).trim(),body:e.slice(i,o)}),r=o+1)}if(!n&&!e.slice(r).trim())return t}function Cd(e){let t=Ya(e);if(!t)return;let n=0;for(let r of t){let i=/^agent\s+(?:any|none)(?:\s*;\s*|\s+)([a-zA-Z]+)$/.exec(r.header);i&&(n++,r.header=i[1]),r.header==="agent"&&n++}return n<=1?t:void 0}var Jg=/发布|部署|上线|deploy|rollout|release|install/i,Va=/\b(?:helm|kubectl|kustomize|argocd|ansible-playbook|deploy|ssh(?!:\/\/)|scp|rsync|kubeconfig)\b|\bbuild\s+job\s*:|\b(?:load|httpRequest|evaluate|curl|wget|oc|k3s|kustomization|flux|terraform|ansible|skopeo)\b|\.sh\b/i,zr=/\b(?:INSTALL|DEPLOY)[A-Z_]+/,Od=/(?:构建|编译|上传|推送|打包).*(?:镜像|image)|(?:镜像|image).*(?:构建|编译|上传|推送|打包|build|push)|(?:build|push|docker|buildah).*image/i,Gg=/拉代码|拉取代码|检出|代码分析|代码扫描|扫描报告|安全扫描|编译|单元测试|checkout|sonarqube|semgrep|^build$|^test$/i;function Vg(e){if(/semgrep/i.test(e))return"semgrep-check";if(/sonarqube|代码分析|代码扫描|扫描报告/i.test(e))return"check-code";if(/安全扫描/.test(e))return"semgrep-check"}var Yg=new Set(["git","checkout","scm","scmGit","sh","echo","deleteDir","cleanWs","dir","container","timeout","withCredentials","usernamePassword","string","file","sshUserPrivateKey","withSonarQubeEnv","waitForQualityGate","archiveArtifacts","junit","stash","unstash","true","false","params","env","GITURL","BRANCH"]),Qg=/^(?:(?:[\w./-]+\/)?git|echo|set|cd|docker|podman|buildah|sonar-scanner|semgrep|npm|yarn|pnpm|(?:\.\/)?(?:mvnw?|gradlew?)|go|make|cargo|java|ls|pwd|mkdir|cp|rm|export|printf|cat)$/;function Xg(e,t){for(let n of e.matchAll(/[a-z_]\w*\b(?!\s*:)/gi))if(!Yg.has(n[0]))return!1;for(let n of e.matchAll(/\bsh\b\s*/g)){let r=Md(Ld(e,n.index+n[0].length),t);if(!r||/[\x60]|\$\(/.test(r))return!1;for(let i of tr(r))if(!Qg.test(i[0]))return!1}return!0}function Nd(e,t){for(;;){let i=/^\s*(?:container|withSonarQubeEnv)\s*\(\s*\x01\d+\x01\s*\)\s*\{([\s\S]*)\}\s*$/.exec(e);if(!i)break;e=i[1]}let n=/^\s*sh(?:\s+\x01(\d+)\x01|\s*\(\s*(?:script\s*:\s*)?\x01(\d+)\x01\s*\))\s*;?\s*$/.exec(e);if(!n)return;let r=t[Number(n[1]??n[2])].replace(/^[ \t\r\n]+|[ \t\r\n]+$/g,"");if(!/[\r\n]/.test(r))return r}function Zg(e,t,n){return e==="check-code"?t==="sonar-scanner -Dsonar.qualitygate.wait=true"||!n&&t==="sonar-scanner":t==="semgrep scan --error"||!n&&t==="semgrep scan"}function eh(e,t){if(!e?.startsWith("docker buildx build "))return;let n=e.slice(20).split(/ +/);if(n.pop()!==".")return;let r=!1,i=!1,o;for(let s=0;s<n.length;s++){let a=n[s];if(!i&&a==="--push")i=!0;else if(!r&&(a==="--platform=linux/arm64"||a==="--platform"&&n[++s]==="linux/arm64"))r=!0;else if(!o&&/^(?:-t|--tag)(?:=|$)/.test(a)){let c=a.includes("=")?a.slice(a.indexOf("=")+1):n[++s];if(o=Je(c??""),!o?.includes("/")||o.split("/").at(-1)!==t||c?.includes("@"))return}else return}if(r&&i)return o}function Dd(e,t,n){if(zr.test(n))return!1;if(e==="INSTALLPRE")return/预生产|预产|\bpre\b/i.test(t)&&!/测试|正式|生产|prod(?:uction)?\b|prd\b|test\b/i.test(t.replace(/预生产/g,""))&&!/\btest[-_](?:kubeconfig|cluster)\b|\b(?:DOMAINTEST|CMDTEST)\b/i.test(n);let r=n.replace(/\bdeployment\.cmd(?=\s*=)/g,"");return e==="INSTALLTEST"&&/测试|\btest\b/i.test(t)&&!/预产|正式|生产|prod(?:uction)?\b|prd\b|\bpre\b/i.test(t)&&!/\bpre[-_](?:kubeconfig|cluster)\b|\b(?:DOMAIN|CMD)\b/i.test(r)}function jd(e,t,n,r=!1,i=Ut(n),o,s=new Map,a,c,u){let d=Fr,l=d("\u65E0\u6CD5\u6838\u5B9E Jenkinsfile \u7684\u53D1\u5E03\u8DEF\u5F84\uFF0C\u8BF7\u4ECE\u539F\u751F\u6D41\u6C34\u7EBF\u6838\u5BF9\u5E76\u8FD0\u884C"),p=Hg(e);if(!p)return l;let{code:f,literals:m}=p,g=W=>W.replace(/\x01(\d+)\x01/g,(F,M)=>m[Number(M)]),y=!t.has("INSTALLPRE"),v=g(f).match(/\bINSTALLPRE\b/g)?.length??0,b,S=Ya(f);if(S?.length!==1||S[0]?.header!=="pipeline")return l;let k=Cd(S[0].body);if(!k||k.filter(W=>W.header==="stages").length!==1)return l;let R=k.filter(W=>W.header==="environment");if(R.length>1)return l;let P=Td(R[0]?.body??"",m);if(P.has("DOCKERARM")||P.has("BUILD_NUMBER"))return d("\u6D41\u6C34\u7EBF\u73AF\u5883\u53D8\u91CF\u8986\u76D6 ARM \u6784\u5EFA\u5F00\u5173\u6216\u6784\u5EFA\u7F16\u53F7");for(let W of k){if(!["stages","agent","parameters","options","tools","environment","triggers"].includes(W.header)||W.header!=="stages"&&/\b(?:sh|load|evaluate|script|httpRequest|build\s+job|kubectl|helm)\b/.test(W.body))return l;if(W.header==="environment"&&/\b(?:BRANCH|GITURL|check-code|semgrep-check)\s*=/.test(W.body))return d("\u6D41\u6C34\u7EBF\u73AF\u5883\u53D8\u91CF\u8986\u76D6\u6784\u5EFA\u5206\u652F\u6216\u4ED3\u5E93\uFF0C\u65E0\u6CD5\u786E\u8BA4\u6784\u5EFA\u7248\u672C");if(W.header==="environment"&&zr.test(g(W.body))){let F=/(?:^|[\n;])[ \t]*INSTALLPRE\s*=\s*\x01(\d+)\x01[ \t]*(?=[;\r\n]|$)/.exec(W.body),M=F&&m[Number(F[1])];if(y&&b===void 0&&F&&(M==="true"||M==="false")&&!zr.test(g(W.body.replace(F[0],"")))){b=M==="true";continue}return d("\u6D41\u6C34\u7EBF\u73AF\u5883\u53D8\u91CF\u53EF\u80FD\u8986\u76D6\u53D1\u5E03\u5F00\u5173\uFF0C\u65E0\u6CD5\u9A8C\u8BC1\u53D1\u5E03\u76EE\u6807")}}let x=Ya(k.find(W=>W.header==="stages").body);if(!x?.length)return l;let O=[],L=[],K=[],U,E=new Set,C=[],D=[],Q=new Set,Z=[],It=[],Wn=new Set,st;for(let W of x){let F=/^stage\s*\(\s*\x01(\d+)\x01\s*\)$/.exec(W.header),M=F&&m[Number(F[1])];if(!M||M.length>160||/[\r\n$@]|:\/\//.test(M)||Wn.has(M))return l;Wn.add(M);let j=Cd(W.body);if(!j||j.some(ee=>!["steps","when","agent","options","tools"].includes(ee.header))||j.filter(ee=>ee.header==="steps").length!==1||j.filter(ee=>ee.header==="when").length>1)return d("\u65E0\u6CD5\u8BC6\u522B\u9636\u6BB5\u300C"+M+"\u300D\u7684\u6267\u884C\u6307\u4EE4\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u6838\u5BF9");if(j.some(ee=>!["steps","when"].includes(ee.header)&&/\b(?:sh|load|evaluate|script|httpRequest|build\s+job|kubectl|helm)\b/.test(ee.body)))return l;let $e=j.find(ee=>ee.header==="when")?.body??"",At=j.find(ee=>ee.header==="steps").body;if(Wg(At,m,o,a))return d("\u6D41\u6C34\u7EBF\u660E\u786E\u68C0\u51FA\u7684\u4ED3\u5E93\u6216\u5206\u652F\u4E0E\u672C\u6B21\u9009\u62E9\u4E0D\u7B26\uFF0C\u8BF7\u6838\u5BF9\u68C0\u51FA\u6B65\u9AA4");let qe=g(At);if(/\$\{(?![A-Za-z_]\w*(?:[.-]\w+)*\})/.test(qe))return l;let Jn=Ad(M);if(Jn){if($e.trim()||Va.test(qe)||zr.test(qe)||!Ed(Jn,At,m))return d(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${M}\u300D\u7684\u524D\u7AEF\u6784\u5EFA\u547D\u4EE4\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);Jn==="dependencies"&&Z.push(M);continue}let Ca=Jg.test(M)||Va.test(qe)||Va.test(g($e))||zr.test(qe)||zr.test(g($e)),Gn=/^\s*environment\s+name\s*:\s*\x01(\d+)\x01\s*,\s*value\s*:\s*\x01(\d+)\x01\s*;?\s*$/.exec($e),te=Gn&&m[Number(Gn[1])],Te=Gn&&m[Number(Gn[2])];if(!Ca){if(j.some(He=>He.header==="when")&&!Gn)return l;let ee=Vg(M);if(ee&&s.has(ee)){if(j.some(Vn=>Vn.header==="when")&&(te!==ee||Te!==s.get(ee)))return d(`\u65E0\u6CD5\u786E\u8BA4\u9636\u6BB5\u300C${M}\u300D\u4F1A\u6309\u672C\u6B21\u68C0\u67E5\u8BBE\u7F6E\u6267\u884C\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u6761\u4EF6`);let He=u?.mandatory.includes(ee)??!1;if(!Zg(ee,Nd(At,m),He))return d(`\u9636\u6BB5\u300C${M}\u300D\u7F3A\u5C11\u53EF\u6838\u5B9E\u7684${He?"\u5F3A\u5236":""}\u626B\u63CF\u547D\u4EE4\u6216\u5931\u8D25\u95E8\u7981`);if(He&&(C.length||O.length))return d("\u5F3A\u5236\u626B\u63CF\u5FC5\u987B\u5148\u4E8E\u955C\u50CF\u6784\u5EFA\u548C\u53D1\u5E03");D.push(M),/报告|report/i.test(M)||Q.add(ee)}else{if(!Xg(At,m))return l;if(te==="DOCKERARM"){let He=u&&eh(Nd(At,m),u.service.pipeline);if(U||!u?.armValue||!Te||u.armTrigger!==Te||!/^true$/i.test(Te)||!Od.test(M)||!He||!r&&u.armValue!==Te)return d("\u65E0\u6CD5\u6838\u5B9E ARM \u6784\u5EFA\u547D\u4EE4\u3001\u53D1\u5E03\u5236\u54C1\u6216\u5F00\u5173\u6761\u4EF6");U=He,r||C.push(M)}else if(Od.test(M))C.push(M);else if(!Gg.test(M))return d(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${M}\u300D\u7684\u7528\u9014\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`)}continue}let Ai=(ee,He)=>{let Vn=ee==="INSTALLTEST"?q:$,Mo=Dd(ee,M,qe)&&Id(Vn,At,m,P,c),Et=`\u9636\u6BB5\u300C${M}\u300D\u7684\u53D1\u5E03\u76EE\u6807`;if(!Mo)return Et+"\u4E0E\u672C\u6B21\u64CD\u4F5C\u4E0D\u7B26\u6216\u7F3A\u5C11\u660E\u786E\u7684\u96C6\u7FA4\u51ED\u636E";if(!u)return;let Yn=vd(Mo,u.service,Vn);if(Yn.error)return Et+"\u65E0\u6CD5\u6838\u5B9E\uFF0C"+Yn.error;He&&(L.push(...Yn.actions),K.push(...Yn.queries))};if(y&&/发布|部署|deploy|rollout/i.test(M)&&Dd("INSTALLPRE",M,qe)){let ee=!j.some(sg=>sg.header==="when"),He=te==="INSTALLPRE"&&Te==="true",Vn=te==="BRANCH"&&o&&Te&&/^[\w./-]+$/.test(Te)&&!/\bBRANCH\s*=|\bBRANCH\s*:/.test(g(f)),Mo=(He?1:0)+(b===void 0?0:1);if(st||v!==Mo||!(ee||He||Vn))return d(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${M}\u300D\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u6761\u4EF6\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);let Et=ee?!0:Vn?o===Te:b,Yn=Ai("INSTALLPRE",i.pre&&Et===!0);if(Yn)return d(Yn);if(st=Et===void 0?"conditional":Et?"fixed":"skipped",i.pre){if(Et===!1)return{...d("\u5F53\u524D\u914D\u7F6E\u4F1A\u8DF3\u8FC7\u9884\u751F\u4EA7\u53D1\u5E03\uFF0C\u8BF7\u6838\u5BF9\u5206\u652F\u6216\u9009\u62E9\u5176\u4ED6\u6D41\u6C34\u7EBF"),blockReason:"pre-unavailable"};O.push(M),E.add("INSTALLPRE")}else{if(Et===!0)return d("\u5F53\u524D\u6D41\u6C34\u7EBF\u4F1A\u81EA\u52A8\u53D1\u5E03\u5230\u9884\u751F\u4EA7\uFF0C\u65E0\u6CD5\u6309\u672C\u6B21\u8981\u6C42\u5173\u95ED\u53D1\u5E03");if(Et===void 0)return d("\u7F3A\u5C11 INSTALLPRE\uFF0C\u65E0\u6CD5\u786E\u8BA4\u672C\u6B21\u8FD0\u884C\u4F1A\u8DF3\u8FC7\u9884\u751F\u4EA7\u53D1\u5E03\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u6761\u4EF6");It.push(M)}continue}if(te==="INSTALLTEST"&&!t.has(te))return d("\u7F3A\u5C11 INSTALLTEST\uFF0C\u65E0\u6CD5\u786E\u8BA4\u672C\u6B21\u8FD0\u884C\u4F1A\u8DF3\u8FC7\u6D4B\u8BD5\u53D1\u5E03\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u6761\u4EF6");if(!te||!t.has(te)||!Te||!/^true$/i.test(Te))return d(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${M}\u300D\u7684\u53D1\u5E03\u6761\u4EF6\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);let Or=te==="INSTALLPRE"&&i.pre||te==="INSTALLTEST"&&i.test;if(te==="INSTALLPRE"||te==="INSTALLTEST"){let ee=Ai(te,Or);if(ee)return d(ee)}else if(!/^(?:INSTALL|DEPLOY)_?(?:PROD(?:UCTION)?|PRD)$/.test(te)||!/生产|正式|prod(?:uction)?|prd/i.test(M.replace(/预生产/g,"")))return d(`\u65E0\u6CD5\u6838\u5B9E\u9636\u6BB5\u300C${M}\u300D\u7684\u53D1\u5E03\u6761\u4EF6\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);if(Or||t.get(te)===Te){if(!Or||t.get(te)!==Te)return d(`\u9636\u6BB5\u300C${M}\u300D\u7684\u53D1\u5E03\u76EE\u6807\u4E0E\u672C\u6B21\u64CD\u4F5C\u4E0D\u7B26`);E.add(te),O.push(M)}else It.push(M)}if(i.pre&&!E.has("INSTALLPRE"))return{...d("\u672A\u786E\u8BA4\u53EF\u6267\u884C\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u53D1\u5E03\u6761\u4EF6"),blockReason:"pre-unavailable"};if(i.test&&!E.has("INSTALLTEST"))return d("\u672A\u786E\u8BA4\u53EF\u6267\u884C\u7684\u72EC\u7ACB\u6D4B\u8BD5\u53D1\u5E03\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u53D1\u5E03\u6761\u4EF6");if((n==="package"||!O.length)&&!C.length)return d("\u672A\u786E\u8BA4\u955C\u50CF\u6784\u5EFA\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u914D\u7F6E");for(let W of s.keys())if(!Q.has(W))return d(`\u5DF2\u5F00\u542F ${W==="check-code"?"SonarQube \u4EE3\u7801\u5206\u6790":"Semgrep \u5B89\u5168\u626B\u63CF"}\uFF0C\u4F46\u672A\u786E\u8BA4\u5BF9\u5E94\u7684\u626B\u63CF\u9636\u6BB5\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u914D\u7F6E`);return L.length>1?d("\u591A\u4E2A\u9636\u6BB5\u91CD\u590D\u5199\u5165\u53D1\u5E03\u76EE\u6807\uFF0C\u8BF7\u6838\u5BF9\u552F\u4E00\u7684\u53D1\u5E03\u52A8\u4F5C"):{deployStages:O,buildStages:C,skippedStages:It,dependencyStages:Z,scanStages:D,prePolicy:st,actions:L,queries:K,supportsArm:!!U,armRepository:U}}var th=new Set(["BRANCH","EXPECTED_COMMIT","IDT_REQUEST_ID","GITURL","DOMAIN","DOMAINTEST","Replicas","PORT","URLPATH","CMD","CMDTEST","DOCKERFILE","DOCKERFILEARM","DOCKERARM","check-code","semgrep-check"]),Qa=/^(?:INSTALL|DEPLOY)_?[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/,et=/^(?:false|fale)$/i,rr=/^true$/i;function $t(e){if(!e)return"\u8BF7\u8F93\u5165 Git \u5206\u652F";if(!/^[\p{L}\p{N}_][\p{L}\p{N}_./-]*$/u.test(e)||/^(?:(?:FETCH_|ORIG_|MERGE_|REBASE_|CHERRY_PICK_)?HEAD$|refs\/)/.test(e)||e.includes("..")||e.endsWith(".")||e.split("/").some(t=>!t||t.startsWith(".")||t.endsWith(".lock")))return"\u5206\u652F\u540D\u65E0\u6548\uFF0C\u5FEB\u6377\u8FD0\u884C\u4EC5\u652F\u6301\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u4E0B\u5212\u7EBF\u3001\u77ED\u6A2A\u7EBF\u3001\u70B9\u548C\u659C\u6760\u7EC4\u6210\u7684\u5E38\u89C4\u5206\u652F\u540D"}function qr(e,t){if(e.kind==="boolean")return t;let n=t?rr:et;if(e.kind==="choice"){let r=e.choices??[],i=String(t);return r.includes(i)?i:r.find(o=>n.test(o))}if((e.kind==="string"||e.kind==="text")&&typeof e.value=="string"){if(n.test(e.value))return e.value;if(rr.test(e.value)||et.test(e.value))return String(t)}}var Hr={pre:"INSTALLPRE",test:"INSTALLTEST",arm:"DOCKERARM",sonar:"check-code",semgrep:"semgrep-check"},Xa=Object.keys(Hr);function Ud(e,t,n,r=[],i){return Xa.flatMap(o=>{if(o==="arm"&&!i?.supportsArm)return[];let s=Hr[o],a=e.find(p=>p.name===s);if(!a||!$d(a))return[];let c=r.includes(s),u=[!0,!1].filter(p=>(p||!c)&&qr(a,p)!==void 0);if(o==="pre"&&t.pre&&!u.includes(!0))return[];let d=String(n[s]??a.value),l=c||u.length===1&&u[0]===!0?!0:t[o]??(rr.test(d)?!0:et.test(d)?!1:void 0);return[{key:o,choices:u,value:l}]})}function $d(e){switch(e.kind){case"boolean":return typeof e.value=="boolean";case"choice":return typeof e.value=="string"&&!!e.choices?.includes(e.value);case"string":case"text":return typeof e.value=="string";default:return!1}}function Kd(e,t){let n={};for(let[r,i]of[["check-code",t.sonar],["semgrep-check",t.semgrep]]){if(i===void 0)continue;let o=e.find(a=>a.name===r);if(!o&&(!i||t.fromPreferences))continue;let s=o&&qr(o,i);if(t.fromPreferences){n[r]=s??null;continue}if(s===void 0)return{error:`\u65E0\u6CD5\u6309\u8981\u6C42${i?"\u5F00\u542F":"\u5173\u95ED"}\u68C0\u67E5\u53C2\u6570 ${r}`};n[r]=s}return{checks:n}}function _d(e,t,n,r,i=[],o={},s,a){let c=[],u=R=>({...Fr(R),params:[],supportsPin:!1,versionPinned:!1,versionMode:"branch",mandatoryScans:[],armRequested:!1});if(n!=="package"&&n!=="deploy")return u("\u8BF7\u9009\u62E9\u90E8\u7F72\u5230\u9884\u751F\u4EA7\u6216\u751F\u4EA7\u6253\u5305");let d=n==="package"&&!s?"release":r,l=s??Ut(n);if(n==="package"&&(l.pre||l.test||d!=="release"))return u("\u751F\u4EA7\u6253\u5305\u53EA\u5141\u8BB8 release \u5206\u652F\u4E14\u5FC5\u987B\u5173\u95ED\u6240\u6709\u53D1\u5E03\u5F00\u5173");if(n==="deploy"&&l.pre===l.test)return u("\u8BF7\u660E\u786E\u9009\u62E9\u552F\u4E00\u7684\u9884\u751F\u4EA7\u6216\u72EC\u7ACB\u6D4B\u8BD5\u53D1\u5E03\u76EE\u6807");if(i.some(R=>!["check-code","semgrep-check"].includes(R)||!e.some(P=>P.name===R)))return u("\u65E0\u6CD5\u786E\u8BA4\u6D41\u6C34\u7EBF\u8981\u6C42\u7684\u5F3A\u5236\u626B\u63CF\u914D\u7F6E\uFF0C\u8BF7\u6838\u5BF9\u68C0\u67E5\u53C2\u6570");if(a?.expectedCommit!==void 0&&(typeof a.expectedCommit!="string"||!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(a.expectedCommit)))return u("\u8BF7\u63D0\u4F9B\u5B8C\u6574\u7684\u76EE\u6807\u63D0\u4EA4\u53F7");if(a?.requestId!==void 0&&(typeof a.requestId!="string"||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(a.requestId)))return u("\u8FD0\u884C\u8BF7\u6C42\u7F16\u53F7\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8");if(s){if(typeof s.pre!="boolean"||typeof s.test!="boolean"||Object.entries(s).some(([R,P])=>!Object.hasOwn(Hr,R)||typeof P!="boolean"))return u("\u672C\u6B21\u8FD0\u884C\u7684\u5F00\u5173\u914D\u7F6E\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9");for(let R of Xa)if(!(R==="pre"||s[R]===void 0||R==="test"&&!s.test)&&!((R==="sonar"||R==="semgrep")&&s[R]===!1)&&!e.some(P=>P.name===Hr[R]))return u(`\u6D41\u6C34\u7EBF\u672A\u63D0\u4F9B ${Hr[R]} \u53C2\u6570\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u8FD0\u884C\u914D\u7F6E`)}let p=$t(d);if(p)return u(p);let f=new Set,m=new Map,g=new Map;for(let R of e){let P={...R},{name:x,kind:O}=P;if(!/^[\w-]{1,80}$/.test(x))return u("\u6D41\u6C34\u7EBF\u542B\u672A\u652F\u6301\u7684\u53C2\u6570\u540D\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5BF9");if(f.has(x))return u(`\u6D41\u6C34\u7EBF\u53C2\u6570 ${x} \u91CD\u590D\uFF0C\u65E0\u6CD5\u786E\u8BA4\u751F\u6548\u503C`);if(f.add(x),O==="password"||/password|token|secret|credential|api.?key/i.test(x))return u("\u6D41\u6C34\u7EBF\u542B\u654F\u611F\u53C2\u6570\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C");if(!th.has(x)&&!Qa.test(x))return u(`\u5C1A\u672A\u6838\u5B9E\u53C2\u6570 ${x} \u7684\u7528\u9014\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u8FD0\u884C`);if(!$d(P))return u(`\u53C2\u6570 ${x} \u7684\u7C7B\u578B\u3001\u9ED8\u8BA4\u503C\u6216\u9009\u9879\u4E0E\u5B9A\u4E49\u4E0D\u7B26`);if(x==="GITURL"&&!Ze(String(P.value)))return u(Zn);if(typeof P.value=="string"&&/(?:https?:\/\/[^\s/]*@|ssh:\/\/[^\s/]*:[^\s/]*@|\bgit\s+clone\b[^\r\n]*http:\/\/)/i.test(P.value))return u(Zn);if(/^(?:CMD|DOMAIN|PORT|Replicas|URLPATH|DOCKERFILE)/.test(x)&&/[;&|\x60\r\n]|\$\(|\b(?:helm|kubectl|kubeconfig)\b|--(?:context|kube|server|cluster|namespace)/i.test(String(P.value)))return u("\u8FD0\u884C\u53C2\u6570\u53EF\u80FD\u8986\u76D6\u53D1\u5E03\u76EE\u6807\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u6838\u5B9E\u811A\u672C");if(x==="EXPECTED_COMMIT"||x==="IDT_REQUEST_ID"){if(O!=="string"||P.value!=="")return u(`\u53C2\u6570 ${x} \u5FC5\u987B\u4E3A\u9ED8\u8BA4\u7A7A\u503C\u7684\u5B57\u7B26\u4E32`);P.value=(x==="EXPECTED_COMMIT"?a?.expectedCommit:a?.requestId)??""}if(x==="BRANCH"){if(O!=="string"&&(O!=="choice"||!P.choices?.includes(d)))return u(`\u6D41\u6C34\u7EBF\u4E0D\u652F\u6301\u6240\u9009\u5206\u652F ${d}`);P.value=d}let L=Xa.find(D=>Hr[D]===x),K=L&&!Qa.test(x)?s?.[L]:void 0,U=x==="check-code"||x==="semgrep-check",E=i.includes(x),C=U?o[x]:void 0;if(E&&(K===!1||C!=null&&!rr.test(String(C))))return u(`\u5F3A\u5236\u626B\u63CF ${x} \u5FC5\u987B\u5F00\u542F`);if(K!==void 0||E){let D=E||!!K,Q=qr(P,D);if(Q===void 0)return u(`\u53C2\u6570 ${x} \u4E0D\u652F\u6301${D?"\u5F00\u542F":"\u5173\u95ED"}\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9`);P.value=Q}else if(C!=null){let D=rr.test(String(C)),Q=qr(P,D);if(Q===void 0||typeof C!="boolean"&&Q!==C)return u(`\u68C0\u67E5\u53C2\u6570 ${x} \u7684\u9009\u9879\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u5237\u65B0\u53C2\u6570`);P.value=Q}if(U){if(rr.test(String(P.value)))g.set(x,String(P.value));else if(!et.test(String(P.value)))return u(`\u65E0\u6CD5\u8BC6\u522B\u68C0\u67E5\u53C2\u6570 ${x} \u7684\u5F00\u542F\u72B6\u6001`)}if(Qa.test(x)){let D=x==="INSTALLPRE"&&l.pre||x==="INSTALLTEST"&&l.test,Q=qr(P,D);if(Q===void 0)return x==="INSTALLPRE"&&D?{...u("\u5F53\u524D\u6D41\u6C34\u7EBF\u7684\u9884\u751F\u4EA7\u53D1\u5E03\u5F00\u5173\uFF08INSTALLPRE\uFF09\u6CA1\u6709\u53EF\u7528\u7684\u5F00\u542F\u9009\u9879"),blockReason:"pre-unavailable"}:u(`\u53C2\u6570 ${x} \u7F3A\u5C11\u53EF\u786E\u8BA4\u7684${D?"\u5F00\u542F":"\u5173\u95ED"}\u9009\u9879`);P.value=Q,m.set(x,String(Q))}c.push(P)}if(!f.has("BRANCH"))return u("\u6D41\u6C34\u7EBF\u672A\u63D0\u4F9B BRANCH \u53C2\u6570\uFF0C\u65E0\u6CD5\u6307\u5B9A\u6784\u5EFA\u5206\u652F");let y=f.has("EXPECTED_COMMIT");if(a?.requirePin&&(!y||!a.expectedCommit))return u("\u4EC5\u63A5\u53D7\u6307\u5B9A\u63D0\u4EA4\u9700\u8981\u652F\u6301 EXPECTED_COMMIT \u7684\u9501\u7248\u6A21\u677F\u548C\u5B8C\u6574\u63D0\u4EA4\u53F7");let v=c.find(R=>R.name==="DOCKERARM"),b=v!==void 0&&et.test(String(v.value));if(v&&!b&&!rr.test(String(v.value)))return u("\u65E0\u6CD5\u8BC6\u522B ARM \u6784\u5EFA\u5F00\u5173 DOCKERARM \u7684\u5F00\u542F\u72B6\u6001");let S;if(y){if(!f.has("check-code")||!f.has("GITURL")||f.has("semgrep-check"))return u("\u9501\u7248\u6A21\u677F\u9700\u8981 GITURL \u548C check-code \u53C2\u6570\uFF0C\u4EC5\u652F\u6301\u5185\u7F6E\u626B\u63CF\u9636\u6BB5");S=bd(t,a?.service,m,l,g)}else{if(/\bEXPECTED_COMMIT\b/.test(t))return u("\u811A\u672C\u5F15\u7528\u4E86 EXPECTED_COMMIT\uFF0C\u4F46\u6D41\u6C34\u7EBF\u672A\u63D0\u4F9B\u53EF\u6838\u5B9E\u7684\u9501\u7248\u53C2\u6570");let R=a?.service;S=jd(t,m,n,b,l,d,g,String(c.find(P=>P.name==="GITURL")?.value??""),R?.namespace||R?.workload?.namespace,R&&{service:R,mandatory:i,armValue:v&&String(v.value),armTrigger:v&&String(qr(v,!0))})}if(S.error)return{...u(S.error),blockReason:S.blockReason};if(v&&!b&&!S.supportsArm)return u("\u6A21\u677F\u672A\u63D0\u4F9B\u53EF\u6838\u5B9E\u7684 ARM \u955C\u50CF\u6784\u5EFA\u4E0E\u63A8\u9001\u547D\u4EE4\uFF0C\u8BF7\u5173\u95ED DOCKERARM");if(S.prePolicy==="conditional")return{...u("\u65E0\u6CD5\u786E\u8BA4\u9884\u751F\u4EA7\u5F00\u5173\u662F\u5426\u5F00\u542F\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5B9E\u53D1\u5E03\u76EE\u6807"),prePolicy:"conditional"};if(n==="deploy"&&S.actions.length!==1)return u("\u7F3A\u5C11\u53EF\u6838\u5B9E\u7684\u670D\u52A1\u4E0E\u53D1\u5E03\u76EE\u6807\uFF0C\u8BF7\u6838\u5BF9\u8D1F\u8F7D\u5173\u8054");if(S.actions.some(R=>R.kind!=="deployments"))return u("\u5F53\u524D\u8D1F\u8F7D\u7C7B\u578B\u4EC5\u652F\u6301\u53EA\u8BFB\u67E5\u770B\uFF0C\u5FEB\u6377\u53D1\u5E03\u9700\u8981\u5DF2\u6838\u5B9E\u7684 Deployment");let k=y&&!!a?.expectedCommit;return{...S,params:c,supportsPin:y,versionPinned:k,versionMode:k?"pinned":y&&a?.pinAfterMerge?"afterMerge":"branch",mandatoryScans:[...new Set(i)],armRequested:!!v&&!b}}function Bd(e,t,n,r,i){let{mandatoryScans:o,armRequested:s,armRepository:a}=e;if(!o.length&&!s)return"notRequired";if(!r||t.invalidEvidence||!t.uid||t.uid!==r.runUid||!/^[1-9]\d*$/.test(t.number)||t.number!==r.number||!n||!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(n)||n!==r.commit)return"unverified";for(let c of o){if(!Array.isArray(r.checks))return"unverified";let u=r.checks.filter(d=>d?.name===c);if(u.length!==1)return"unverified";if(u[0].result==="failed")return"failed";if(u[0].result!=="passed")return"unverified"}if(s){let c=r.armImage;if(!c||!a||c.repository!==a||c.platform!=="linux/arm64"||!i||!/^sha256:[a-f0-9]{64}$/.test(i)||c.digest!==i)return"unverified"}return"passed"}function Li(e){let{instance:t}=e,n=pt(e);if(n&&t&&t.uid===n.uid&&t.action===n.action&&t.container===n.container&&Number.isSafeInteger(t.at)&&t.at>0)return t}var ir=/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/,Mi=/^sha256:[a-f0-9]{64}$/;function pt(e){let t=e.releaseTarget,{pre:n,test:r}=e.targets??{};if(e.mode!=="deploy"||!t||typeof n!="boolean"||typeof r!="boolean"||n===r||t.cluster!==(n?$:q)||t.kind!=="deployments"||!A(t.name)||!A(t.namespace)||typeof t.uid!="string"||!t.uid||/[\s\x00-\x1f]/.test(t.uid)||e.service.namespace&&t.namespace!==e.service.namespace||e.targetContainer!==void 0&&e.targetContainer!==t.container||(t.action==="setImage"?!A(t.container):t.action!=="restart"||t.container!==void 0))return;let i=n?e.service.workload:e.testWorkload;if(!(i&&(H(i)!==H(t)||i.uid!==t.uid))&&!(e.conflictKeys&&!e.conflictKeys.includes("workload:"+H(t))))return t}function Wr(e){let t=e.run?.number,n=e.imageTargets;if(!t||!/^[1-9]\d*$/.test(t)||!Number.isSafeInteger(Number(t))||!Array.isArray(n)||!n.length||n.length>16)return[];let r=new Set;for(let i of n){if(!i?.repository||typeof i.tagPattern!="string")return[];let o=i.repository+":"+i.tagPattern.replace(/\$BUILD_NUMBER$/,t);if(o.includes("$")||Je(o)!==i.repository||r.has(o)||e.conflictKeys&&!e.conflictKeys.includes("image:"+i.repository+":"+i.tagPattern))return[];r.add(o)}return[...r]}function Za(e){return!e.service.repositoryHost||!e.service.repository||!e.service.pipelineUid||typeof e.supportsPin!="boolean"||typeof e.versionPinned!="boolean"||e.versionMode!==(e.versionPinned?"pinned":"branch")?!1:e.verifyOnly?!e.supportsPin&&!e.versionPinned&&e.mode==="deploy"&&e.targets?.pre===!0&&!!e.expectedCommit&&ir.test(e.expectedCommit):e.versionPinned?e.supportsPin&&!!e.expectedCommit&&ir.test(e.expectedCommit):e.expectedCommit===void 0}function Go(e,t){let n=Ze(t.values.GITURL??"");return Za(e)&&!!n&&n.host===e.service.repositoryHost&&n.path===e.service.repository&&e.branch===t.values.BRANCH&&(e.supportsPin?t.values.EXPECTED_COMMIT===(e.expectedCommit??""):!Object.hasOwn(t.values,"EXPECTED_COMMIT"))}function or(e,t=e.checkedOutCommit){let{mandatoryScans:n,armRequested:r,armRepository:i,run:o}=e;if(!o||!Array.isArray(n)||typeof r!="boolean")return"\u7F3A\u5C11\u786E\u8BA4\u65F6\u7684\u626B\u63CF\u6216\u67B6\u6784\u8981\u6C42\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C";let s=Bd({mandatoryScans:n,armRequested:r,armRepository:i},o,t);if(s==="failed")return"\u672C\u6B21\u8FD0\u884C\u7684\u5F3A\u5236\u68C0\u67E5\u672A\u901A\u8FC7";if(s==="unverified")return"\u7F3A\u5C11\u7ED1\u5B9A\u672C\u6B21\u8FD0\u884C\u548C\u63D0\u4EA4\u7684\u5F3A\u5236\u626B\u63CF\u6216 ARM \u67B6\u6784\u8BC1\u636E"}function Fd(e){return typeof e.number=="string"&&/^[1-9]\d*$/.test(e.number)&&Number.isSafeInteger(Number(e.number))}function sr(e){return!e.invalidEvidence&&Fd(e)&&!e.missingCreation&&Number.isSafeInteger(e.created)&&e.created>0}function pn(e){return!!e.requestId&&typeof e.preHistory=="string"&&/^[0-9a-f]{64}$/.test(e.preHistory)&&(e.run?e.noAcceptance===void 0:e.noAcceptance==="refused"||e.noAcceptance==="unsent")}function ji(e){if(e.invalidEvidence||e.invalidParameters||!["success","failed","skipped"].includes(e.phase)||!sr(e)&&!(e.missingCreation&&e.uid&&Fd(e)))return;let t=Object.keys(e.values).sort().map(n=>[n,e.values[n]]);return z([e.runName,e.uid,e.number,e.created,e.phase,e.terminalVersion,e.queuedAt,e.startedAt,e.completedAt,e.duration,t,e.jenkinsfile])}function ec(e,t,n){return z(["pre-v1",e,t,n.sort()])}function Vo(e,t){return sr(e)&&sr(t)&&e.phase==="failed"&&t.phase==="failed"&&t.number===e.number&&t.created===e.created&&e.uid===t.uid&&(e.startedAt===void 0||e.startedAt===t.startedAt)&&(e.completedAt===void 0||e.completedAt===t.completedAt)&&(e.duration===void 0||e.duration===t.duration)}function zd(e,t){let n=e.startedAt??e.created,r=e.completedAt;return!!r&&t.length>0&&t.every(i=>!i.invalidEvidence&&!/^(RUNNING|IN_PROGRESS|QUEUED|PENDING|PAUSED)/.test(i.state)&&[i.startedAt,i.completedAt].every(o=>o===void 0||o>=n&&o<=r))}var Jr={submitting:"\u6B63\u5728\u63D0\u4EA4",unknown:"\u63D0\u4EA4\u5F85\u6838\u5B9E",queued:"\u6392\u961F\u4E2D",running:"\u8FD0\u884C\u4E2D",paused:"\u7B49\u5F85\u5BA1\u6838",success:"\u6210\u529F",failed:"\u5931\u8D25",unverified:"\u7ED3\u679C\u5F85\u6838\u9A8C",skipped:"\u5DF2\u8DF3\u8FC7"};function De(e){return["submitting","unknown","queued","running","paused"].includes(e)}var ne=e=>De(e.phase)||!!e.readinessUntil,tc=e=>ne(e)&&(e.phase==="unknown"||e.trackingError===!0),nc=e=>!ne(e)&&Le(e)==="unverified"&&!!e.run?.runName;function Le(e,t){if((e.run?.invalidEvidence||e.run?.possiblyActive)&&!De(e.phase))return"unverified";if(e.phase!=="success")return e.phase;if(e.readinessUntil)return"running";let{run:n,checkedOutCommit:r,expectedCommit:i,image:o}=e;if(e.noAcceptance||!n?.runName||n.phase!=="success"||!/^[1-9]\d*$/.test(n.number)||!Za(e)||or(e)||i!==void 0&&i!==r)return"unverified";let s=pt(e),a=s?.action==="restart";if((e.instance||a)&&Li(e)?.status!=="ready"||a&&(t||i||!e.deployStages?.length||e.deployed!==!0||e.ready!==!0))return"unverified";if(a&&!e.buildStages?.length&&e.imageTargets?.length===0)return"success";if(!e.buildStages?.length||!r||!ir.test(r))return"unverified";let{pre:c,test:u}=Br(e);if(t&&(t.serviceId!==e.service.id||t.target!==e.branch||t.commit!==r||i!==r||!c||u))return"unverified";let d=Wr(e);if(!d.length)return"unverified";if(e.mode==="package"){if(e.releaseTarget||c!==!1||u!==!1||e.branch!=="release"||e.deployStages?.length!==0||!Array.isArray(e.images)||e.images.length!==d.length||!d.every(l=>e.images.some(p=>p?.ref===l&&p.proof==="digest"&&Mi.test(p.digest??""))))return"unverified"}else if(!s||d.length!==1||!e.deployStages?.length||e.deployed!==!0||e.ready!==!0||!o?.ref||o.ref!==d[0]||!Mi.test(o.digest))return"unverified";return"success"}function nh(e){if(!e.length)return"unverified";let t=e.map(n=>Le(n));return t.every(n=>n===t[0])?t[0]:t.includes("unknown")?"unknown":t.some(De)?"running":t.includes("failed")?"partial":"unverified"}function qd(e){return!e.run?.invalidEvidence&&e.retrySafe===!0&&!ne(e)&&e.phase==="failed"&&!e.deployed&&(!e.run||e.run.phase==="failed")&&(!e.checkedOutCommit||!e.expectedCommit||e.checkedOutCommit===e.expectedCommit)}function rc(e){return!qd(e)||!pn(e)||e.reused||e.targets?.pre!==!0||e.targets.test!==!1||!Array.isArray(e.previous)||!e.configuration?!1:e.run?!!e.run.runName&&!e.previous.includes(e.run.runName)&&typeof e.requestTagged=="boolean"&&sr(e.run)&&e.deployed===!1:!e.lastCheckedAt&&e.deployed===void 0&&!e.stage&&!e.checkedOutCommit&&!e.image}function Hd(e){if(!(e.phase!=="failed"||ne(e)||!e.requestId||e.run||e.reused||e.lastCheckedAt||e.stage||e.checkedOutCommit||e.image||e.deployed!==void 0||e.ready!==void 0)&&(e.noAcceptance==="unsent"||e.noAcceptance==="refused"))return e.noAcceptance}function Gr(e,t){let n=Le(e,t);return n==="skipped"||n==="success"&&(!e.expectedCommit||!Br(e).pre)||n==="failed"&&e.deployed!==!0&&!(e.run?rc(e):!!Hd(e))?"unverified":n}function Kt(e,t,n){let r=t?.releaseJobId||n?Gr(e,n):Le(e),i=!!e.run?.runName,o=i&&!e.run?.invalidEvidence&&!!e.buildStages?.length&&!!e.checkedOutCommit&&ir.test(e.checkedOutCommit)&&(!e.expectedCommit||e.expectedCommit===e.checkedOutCommit),s=e.releaseTarget?.action,a=i&&e.deployed===!0,c=Li(e),u=a&&s==="restart"&&e.ready===!0&&c?.status==="ready",d=r==="success"&&a&&s==="setImage",l=d||u?"ready":c?.status==="ready"?"unverified":c?.status??(e.readinessUntil?"rolling":"unverified"),p=e.trackingError&&ne(e)?"\u8DDF\u8E2A\u5F02\u5E38":s==="restart"&&r==="success"?"\u5DF2\u6838\u5B9E\u91CD\u542F":s==="restart"&&r==="unverified"?u?"\u5DF2\u91CD\u542F\uFF0C\u7248\u672C\u5F85\u6838\u9A8C":"\u91CD\u542F\u5F85\u6838\u9A8C":e.readinessUntil?"\u6838\u5BF9\u5B9E\u4F8B\u5C31\u7EEA":r==="unknown"&&i?"\u539F\u8FD0\u884C\u5F85\u6838\u5B9E":Jr[r],f=Hd(e),m=f==="unsent"?"\u672A\u53D1\u9001\u8BF7\u6C42":f==="refused"?"\u5E73\u53F0\u5DF2\u62D2\u7EDD\u8BF7\u6C42":void 0,g=r!==e.phase&&(e.phase==="success"||e.phase==="failed"&&!e.run)?void 0:e.note,y=r==="unverified"?g||e.run&&or(e)||"\u7F3A\u5C11\u539F\u8FD0\u884C\u3001\u786E\u8BA4\u76EE\u6807\u6216\u7248\u672C\u8BC1\u636E\uFF0C\u8BF7\u6838\u5BF9\u539F\u8BB0\u5F55":void 0;return{phase:r,label:p,accepted:i,notAccepted:m,note:g,built:o,deployed:a,ready:d,action:s,restarted:u,run:e.run,checkedOutCommit:e.checkedOutCommit,checkedAt:e.lastCheckedAt,releaseTarget:e.releaseTarget,image:e.image,images:e.images,missingEvidence:y,instanceCheckedAt:c?.at,instanceStatus:l,retrySafe:r==="failed"&&qd(e)}}function Wd(e,t){let n=t??(e.tasks.length===1?e.tasks[0]:void 0);if(n)return Kt(n,e).label;let r=nh(e.tasks);return r==="partial"?"\u90E8\u5206\u5931\u8D25":Jr[r]}function mt(e){return e&&typeof e=="object"&&!Array.isArray(e)?e:{}}function Ie(e){return typeof e=="string"?e:""}function rh(e){try{let t=typeof e=="string"?JSON.parse(e):e;return t&&typeof t=="object"&&!Array.isArray(t)?t:void 0}catch{return}}function mn(e){if(e==null)return;let t=Ie(e),n=/^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})$/.exec(t),r=Date.parse(t);return!n||!(r>0)||new Date(Date.UTC(Number(n[1]),Number(n[2])-1,Number(n[3]))).toISOString().slice(0,10)!==t.slice(0,10)?NaN:r}function Jd(e,t,n=!1){let r=!1,i=c=>{let u=c.filter(d=>d!=null);return u.some(d=>!Number.isSafeInteger(d)||Number(d)<0||d!==u[0])&&(r=!0),typeof u[0]=="number"?u[0]:void 0},o=i([mn(e.startTime),mn(t.startTime)]),s=i([mn(e.completionTime),mn(e.endTime),mn(t.endTime),mn(t.completionTime)]),a=i([e.durationInMillis,t.durationInMillis]);return o&&s&&(o>s||a!==void 0&&s-o!==a)&&(r=!0),n&&o&&s===void 0&&a!==void 0&&(s=o+a),{startedAt:o,completedAt:s,duration:a,invalid:r}}var gn=/^(?:FAILURE|FAILED|ABORTED|ERROR|CANCELED|CANCELLED|UNSTABLE|TIMED_OUT|TIMEOUT)$/,Gd=/^(?:ABORTED|CANCELED|CANCELLED)$/i,Qo=/^(?:PAUSED|PAUSED_PENDING_INPUT|PENDING_INPUT|WAITING_FOR_INPUT|WAITING_FOR_APPROVAL)$/,Ui=/^(?:RUNNING|IN_PROGRESS|INPROGRESS)$/;function Yo(e,t,n){return[e,n,t].some(r=>gn.test(r))?"failed":t==="SKIPPED"||n==="NOT_BUILT"||e==="SKIPPED"?"skipped":Qo.test(t)||Qo.test(e)?"paused":Ui.test(t)?"running":t==="FINISHED"&&n==="SUCCESS"||e==="SUCCEEDED"||e==="SUCCESS"?"success":Ui.test(e)?"running":t==="FINISHED"?"unverified":"queued"}function ic(e){let t=mt(e),n=mt(t.metadata),r=Ie(n.name);if(!r||!r.split(".").every(D=>/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(D)))throw new Error("\u8FD0\u884C\u8BB0\u5F55\u7F3A\u5C11\u6709\u6548\u7684\u8FD0\u884C\u8D44\u6E90\u540D\uFF0C\u8BF7\u67E5\u770B\u539F\u751F\u8FD0\u884C\u8BB0\u5F55");let i=mt(n.annotations),o=i["devops.kubesphere.io/jenkins-pipelinerun-status"],s=rh(o),a=s??{},c=i["devops.kubesphere.io/jenkins-pipelinerun-id"],u=String(c??a.id??""),d=[c,a.id].some(D=>D!=null&&(typeof D!="string"&&typeof D!="number"||String(D)!==u||!/^[1-9]\d*$/.test(u)||!Number.isSafeInteger(Number(u)))),l=mt(t.status),p=Ie(a.state).toUpperCase(),f=Ie(a.result).toUpperCase(),m=Ie(l.phase).toUpperCase(),g=Yo(m,p,f),y=[m,p,f].some(D=>Ui.test(D)||Qo.test(D)||/^(QUEUED|PENDING|WAITING|NOT_STARTED)$/.test(D)),v=mn(n.creationTimestamp),b=Date.parse(Ie(n.creationTimestamp))||Date.parse(Ie(a.enQueueTime))||Date.parse(Ie(l.startTime))||0,{startedAt:S,completedAt:k,duration:R,invalid:P}=Jd(l,a),x=mn(a.enQueueTime),O=x??v,L=Ie(n.uid),K=P||d||o!=null&&!s||De(g)&&(k!==void 0||p==="FINISHED")||n.uid!=null&&!/^[a-zA-Z0-9._-]{1,128}$/.test(L)||n.resourceVersion!=null&&!Ie(n.resourceVersion)||Number.isNaN(v)||Number.isNaN(x)||v&&x!==void 0&&x<v||O&&S!==void 0&&S<O||O&&k!==void 0&&(k<O||R!==void 0&&k-O<R)||[l.phase,a.state,a.result].some(D=>D!=null&&typeof D!="string")||m&&Yo(m,"","")!==g||p&&p!=="FINISHED"&&Yo("",p,"")!==g||f&&Yo("","FINISHED",f)!==g,U=mt(t.spec),E=Object.create(null),C=!1;if(Array.isArray(U.parameters))for(let D of U.parameters){let{name:Q,value:Z}=mt(D);typeof Q=="string"&&Q&&(typeof Z=="string"||typeof Z=="boolean"||typeof Z=="number")?(Object.hasOwn(E,Q)&&(C=!0),E[Q]=String(Z)):C=!0}return{runName:r,number:d?"":u,phase:K?"unverified":g,...K&&(y||De(g))&&{possiblyActive:!0},created:b,...v===void 0&&{missingCreation:!0},...S&&{startedAt:S},...k&&{completedAt:k},...x&&{queuedAt:x},.../^[a-zA-Z0-9._-]{1,128}$/.test(L)&&{uid:L},...K&&{invalidEvidence:!0},terminalVersion:JSON.stringify([n.resourceVersion,n.creationTimestamp,m,p,f,a.enQueueTime,l.startTime,l.completionTime,l.endTime,a.startTime,a.endTime,a.completionTime,l.durationInMillis,a.durationInMillis]),...typeof R=="number"&&Number.isFinite(R)&&R>=0&&{duration:R},values:E,jenkinsfile:Ie(mt(mt(U.pipelineSpec).pipeline).jenkinsfile),...C&&{invalidParameters:C},...g==="failed"&&[l.phase,a.result,a.state].some(D=>Gd.test(Ie(D)))&&{cancelled:!0}}}function Vd(e){let t=Array.isArray(e)?e:mt(e).items;if(!Array.isArray(t))throw new Error("\u672A\u53D6\u5F97\u6709\u6548\u7684\u6D41\u6C34\u7EBF\u9636\u6BB5\u5217\u8868\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u8BE6\u60C5");return t.map(n=>{let r=mt(n),i=Ie(r.displayName)||Ie(r.name);if(!i||i.length>160||/[\r\n$@]|:\/\//.test(i))throw new Error("\u6D41\u6C34\u7EBF\u9636\u6BB5\u7F3A\u5C11\u540D\u79F0\uFF0C\u65E0\u6CD5\u6838\u5BF9\u53D1\u5E03\u7ED3\u679C");let{startedAt:o,completedAt:s,invalid:a}=Jd(r,{},!0);return{name:i,state:Ie(r.state).toUpperCase(),result:Ie(r.result).toUpperCase(),...o&&{startedAt:o},...s&&{completedAt:s},...a&&{invalidEvidence:!0}}})}function ge(e){let{runName:t,number:n,phase:r,created:i,duration:o,stage:s,uid:a,startedAt:c,completedAt:u,missingCreation:d,invalidEvidence:l}=e;return{runName:t,number:n,phase:r,created:i,duration:o,stage:s,uid:a,startedAt:c,completedAt:u,missingCreation:d,invalidEvidence:l,possiblyActive:e.possiblyActive,requestKey:e.requestKey}}function ie(e,t){return e.runName===t.runName&&(!e.number||e.number===t.number)&&(!e.uid||e.uid===t.uid)&&(!e.requestKey||e.requestKey===t.requestKey)&&(e.startedAt===void 0||e.startedAt===t.startedAt)&&(e.completedAt===void 0||e.completedAt===t.completedAt)&&(!e.created||e.missingCreation||!t.missingCreation&&e.created===t.created)&&(!["success","failed","skipped"].includes(e.phase)||e.phase===t.phase)}function yn(e,t){let n=e.startedAt??(e.missingCreation?void 0:e.created);return new Set(t.map(r=>r.name)).size===t.length&&t.every(r=>!r.invalidEvidence&&[r.startedAt,r.completedAt].every(i=>i===void 0||(!n||i>=n)&&(!e.completedAt||i<=e.completedAt))&&(De(e.phase)||hn(r)||gt(r)||e.phase==="failed"&&(r.state==="FINISHED"||gn.test(r.state))&&(gn.test(r.result)||!r.result&&gn.test(r.state))))}function gt(e){return e.state==="SKIPPED"&&["","NOT_BUILT","SKIPPED"].includes(e.result)||e.result==="NOT_BUILT"&&["","FINISHED"].includes(e.state)}function hn(e){return!e.invalidEvidence&&e.state==="FINISHED"&&e.result==="SUCCESS"}function Yd(e){let t=e.flatMap(({state:n,result:r})=>[n,r]).filter(n=>gn.test(n));return t.length>0&&t.every(n=>Gd.test(n))}var Qd=/发布|部署|上线|deploy|rollout|release|install/i;function Xo(e,t){let n=(r,i)=>{let o=t.filter(s=>s.name===r);return o.length===1&&i(o[0])};if(!(!e.deployStages.length||t.some(r=>r.invalidEvidence))){if(e.deployStages.every(r=>n(r,hn)))return!0;if([...e.deployStages,...e.skippedStages??[]].every(r=>n(r,gt))&&t.every(r=>!Qd.test(r.name)||e.dependencyStages?.includes(r.name)||gt(r)))return!1}}function ar(e,t,n){if(e.run&&e.run.runName!==t.runName)throw new Error("\u8FD4\u56DE\u7684\u8FD0\u884C\u8BB0\u5F55\u4E0E\u8DDF\u8E2A\u76EE\u6807\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u672C\u6B21\u8FD0\u884C\u8BE6\u60C5");if(t.invalidEvidence||e.run&&!ie(e.run,t))return{...e,phase:"unverified",retrySafe:!1,note:"\u8FD0\u884C\u8EAB\u4EFD\u3001\u7F16\u53F7\u6216\u72B6\u6001\u5B58\u5728\u51B2\u7A81\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C"};let r={...e,run:ge(t),phase:t.phase,stage:void 0,note:void 0};if(!yn(t,n))return{...r,phase:"unverified",retrySafe:!1,note:"\u9636\u6BB5\u72B6\u6001\u6216\u6267\u884C\u65F6\u95F4\u4E0E\u8FD0\u884C\u8BB0\u5F55\u4E0D\u4E00\u81F4"};let i=n.find(u=>gn.test(u.result)||gn.test(u.state));if(t.phase==="failed")return{...r,stage:i?.name,note:i?"\u9636\u6BB5\u6267\u884C\u5931\u8D25":"\u6D41\u6C34\u7EBF\u5931\u8D25\u6216\u5DF2\u4E2D\u6B62"};if(De(t.phase)){let u=n.find(d=>Qo.test(d.state));return r.stage=u?.name||n.find(d=>Ui.test(d.state))?.name,u&&(r.phase="paused"),r}if(t.phase!=="success")return r;let o=Wo(Br(e)),s=n.find(u=>Qd.test(u.name)&&!e.dependencyStages?.includes(u.name)&&(!o||!e.deployStages.includes(u.name))&&!gt(u));if(s){let u=hn(s)||gn.test(s.result)||Ui.test(s.state);return{...r,phase:u?"failed":"unverified",stage:s.name,note:u?"\u51FA\u73B0\u975E\u9884\u671F\u7684\u53D1\u5E03\u64CD\u4F5C\uFF0C\u8BF7\u7ACB\u5373\u6838\u67E5\u8FD0\u884C\u8BE6\u60C5":"\u65E0\u6CD5\u786E\u8BA4\u975E\u76EE\u6807\u53D1\u5E03\u9636\u6BB5\u5DF2\u8DF3\u8FC7"}}if(i)return{...r,phase:"failed",stage:i.name,note:"\u9636\u6BB5\u6267\u884C\u5931\u8D25"};for(let u of e.skippedStages??[]){let d=n.filter(l=>l.name===u);if(d.length!==1||!gt(d[0]))return{...r,phase:"unverified",stage:u,note:"\u65E0\u6CD5\u786E\u8BA4\u975E\u76EE\u6807\u53D1\u5E03\u9636\u6BB5\u5DF2\u8DF3\u8FC7"}}if((e.mode==="package"||!o)&&!e.buildStages.length)return{...r,phase:"unverified",note:"\u672A\u786E\u8BA4\u5BF9\u5E94\u7684\u955C\u50CF\u6784\u5EFA\u9636\u6BB5"};if(o&&!e.deployStages.length)return{...r,phase:"unverified",note:"\u672A\u786E\u8BA4\u5BF9\u5E94\u7684"+o+"\u53D1\u5E03\u9636\u6BB5"};let c=[...e.buildStages,...e.scanStages??[],...o?e.deployStages:[]];for(let u of c){let d=e.deployStages.includes(u)?o+"\u53D1\u5E03":e.scanStages?.includes(u)?"\u4EE3\u7801\u68C0\u67E5":"\u955C\u50CF\u6784\u5EFA",l=n.filter(f=>f.name===u),p=l[0];if(l.length!==1||!p)return{...r,phase:"unverified",stage:u,note:"\u672A\u80FD\u552F\u4E00\u5B9A\u4F4D"+d+"\u9636\u6BB5"};if(gt(p))return{...r,phase:"skipped",stage:u,note:d+"\u9636\u6BB5\u5DF2\u8DF3\u8FC7"};if(!hn(p))return{...r,phase:"unverified",stage:u,note:"\u65E0\u6CD5\u786E\u8BA4"+d+"\u9636\u6BB5\u5DF2\u6210\u529F"}}return{...r,note:o?o+"\u53D1\u5E03\u6210\u529F":"\u955C\u50CF\u6784\u5EFA\u6210\u529F"}}var es=(e,t="devops")=>"/kapis/clusters/"+e+"/"+t+".kubesphere.io/v1alpha3/",sc=e=>es(e.cluster)+"devops/"+e.projectId+"/pipelines",ac=e=>es(e.cluster)+"namespaces/"+e.projectId,cc=e=>ac(e)+"/pipelines/"+e.pipeline+"/pipelineruns",Vr=class extends h{},Ae=()=>new Vr("\u63A7\u5236\u53F0\u8FD4\u56DE\u7684\u8D44\u6E90\u683C\u5F0F\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u5728\u539F\u9875\u9762\u6838\u5BF9",502),Zo=500;async function Xd(e,t,n,r,i){let o=e+(e.includes("?")?"&":"?")+"page="+t+"&limit="+n,{items:s,totalItems:a}=w(r===void 0?await _e({path:o},void 0,i):await er(o,r));if(!Array.isArray(s))throw Ae();return{items:s,totalItems:a}}async function $i(e,t,n=1/0,r){let i=[],o=Math.min(I.pageSize,n),s="";for(let a=1;a<=Zo;a++){let c=await Xd(e,a,o,void 0,r),u=c.items;if(!u.length){if(Number(c.totalItems)>i.length)throw Ae();return i}let d=w(w(u[0]).metadata),l=N(d.namespace)+"/"+N(d.name);if(l===s)throw new h("\u5217\u8868\u5206\u9875\u6CA1\u6709\u66F4\u65B0\uFF0C\u8BF7\u5728\u63A7\u5236\u53F0\u6838\u5BF9\u6570\u636E",502);if(s=l,i.push(...u.map(t)),i.length>=n||i.length>=Number(c.totalItems)||c.totalItems==null&&u.length<o)return i.slice(0,n)}throw Ae()}async function Zd(e){if(!A(e.cluster)||!A(e.projectId))throw Ae();let{status:t,issue:n,authFailure:r,data:i}=await Ho(sc(e)+"?page=1&limit=1");return{status:t,issue:n,authFailure:r,valid:Array.isArray(w(i).items)}}async function ts(e,t){let{cluster:n,workspace:r}=e,i=await $i(Dr(e),s=>{let a=w(w(s).metadata),c=w(a.labels)["kubesphere.io/workspace"];if(c!==void 0&&c!==r)return null;let u=a.name;if(!A(u))return null;let d=N(a.generateName).replace(/-$/,""),l=A(d)?d:u,p=w(a.annotations)["kubesphere.io/alias-name"],f=Zu(p)?p.trim():l;return{cluster:n,workspace:r,projectId:u,namespace:l,project:f}},void 0,t),o=i.filter(s=>s!==null);return{projects:o,skipped:i.length-o.length}}function ih(e,t){try{return w(JSON.parse(N(w(w(w(e).metadata).annotations)[t])))}catch{return{}}}function el(e){let t=w(e),n=w(t.metadata),r=w(t.spec),i=w(r.pipeline),o=ih(e,"pipeline.devops.kubesphere.io/jenkins-metadata").parameters,a=(Array.isArray(i.parameters)?i.parameters:[]).map(f=>{let m=w(f),g=N(m.name),y=m.default_value,v=N(m.type),b=Array.isArray(o)?w(o.find(S=>w(S).name===g)):{};if(v==="choice"){let S=Array.isArray(m.choices)?m.choices.map(N):typeof y=="string"?y.split(/\r?\n/).filter(k=>k!==""):Array.isArray(b.choices)?b.choices.map(N):[];return{name:g,kind:v,choices:S,value:S[0]??""}}return v==="boolean"&&(typeof y=="boolean"||/^(false|true)$/i.test(N(y)))?{name:g,kind:v,value:String(y).toLowerCase()==="true"}:(v==="string"||v==="text")&&typeof y=="string"?{name:g,kind:v,value:y}:{name:g,kind:v==="password"?"password":"unknown",value:""}}),c=a.filter(f=>f.name==="GITURL"),u=c.length===1?Ze(N(c[0]?.value)):void 0,d=w(n.annotations)["idt.kubesphere.io/required-checks"],l=d===void 0?[]:N(d).split(",").map(f=>f.trim()),p=[t.canRun,w(t.permissions).run];return{name:N(n.name),projectId:N(n.namespace),cluster:N(n.clusterName),params:a,mandatory:l,file:N(i.jenkinsfile),repository:u?.path??"",repositoryHost:u?.host,type:N(r.type),allowed:p.includes(!1)?!1:p.includes(!0)?!0:void 0,invalidPermission:p.some(f=>f!==void 0&&typeof f!="boolean"),uid:N(n.uid)}}function ns(e,t){return $i(sc(e),n=>{let r=el(n);if(r.projectId!==e.projectId||!r.name||r.cluster&&r.cluster!==e.cluster)throw Ae();let i={...e,id:dt(e,r.name),alias:r.repository.split("/").pop()||r.name,repository:r.repository,repositoryHost:r.repositoryHost,pipelineUid:r.uid,pipeline:r.name,lastUsed:0,favorite:!1};return Ei(i),i},void 0,t)}async function rs(e,t,n,r,i=Yr,o,s){let a=es(e,"resources")+t+"?sortBy=createTime";if(t!=="deployments")return i(()=>$i(a,n,void 0,s));let c=new Set,u=()=>new h("\u5DE5\u4F5C\u8D1F\u8F7D\u5206\u9875\u53D1\u751F\u53D8\u5316\u6216\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u65B0\u6838\u5BF9",502);async function d(S){let{items:k,totalItems:R}=await i(()=>Xd(a,S,I.pageSize,o,s)),P=typeof R=="string"&&/^\d+$/.test(R)?Number(R):R;if(k.length>I.pageSize||P!=null&&(typeof P!="number"||!Number.isSafeInteger(P)||P<k.length))throw u();return{rows:k.map(O=>{let L=w(w(O).metadata),K=N(L.namespace)+"/"+N(L.name);if(c.has(K))throw u();return c.add(K),n(O)}),total:P}}let{rows:l,total:p}=await d(1);if(p==null){if(!l.length)return l;let S;for(let k=2;k<=Zo;k++){r?.({rows:l.slice(),total:S});let R=await d(k);if(o!==void 0&&R.total!=null)throw u();if(R.total!=null){if(S!=null&&S!==R.total)throw u();S=R.total}if(l.push(...R.rows),!R.rows.length||S!=null&&l.length>=S){if(S!=null&&S!==l.length)throw u();return l}}throw u()}if(l.length===p)return l;let f=l.length;if(!f)throw u();let m=Math.ceil(p/f);if(m>Zo)throw u();let g=[l],y=1;r?.({rows:l.slice(),total:p});let v=Array.from({length:m-1},(S,k)=>k+2),b=!1;return await Oe(v,async S=>{if(!b)try{let k=await d(S);if(b)return;let R=Math.min(f,p-(S-1)*f);if((o!==void 0||k.total!=null)&&k.total!==p||k.rows.length!==R)throw u();g[S-1]=k.rows,y++,y<m&&r?.({rows:g.flat(),total:p})}catch(k){throw b=!0,k}}),g.flat()}function uc(e,t,n){return rs(e,t,r=>{let i=w(w(r).metadata);if(i.clusterName&&i.clusterName!==e)throw Ae();let o={cluster:e,kind:t,uid:N(i.uid)||void 0,namespace:N(i.namespace),name:N(i.name)};return Lr(o),o},void 0,void 0,void 0,n)}function is(e){return rs(q,"deployments",t=>{let n=w(t),r=w(n.metadata),i={cluster:q,kind:"deployments",namespace:N(r.namespace),name:N(r.name),uid:N(r.uid)};if(r.clusterName!==void 0&&r.clusterName!==q||n.kind!==void 0&&n.kind!=="Deployment")throw Ae();return Lr(i),i},void 0,t=>t(),e)}async function tl(e,t){Lr(e);let n=es(e.cluster,"resources")+"namespaces/"+e.namespace+"/deployments/"+e.name;return w(await er(n,t))}async function cr(e,t,n=!1,r){Ei(e);let i=sc(e)+"/"+e.pipeline,o=el(n?await er(i,t):await _e({path:i,deadline:t},void 0,r));if(o.name!==e.pipeline||o.projectId!==e.projectId||o.cluster&&o.cluster!==e.cluster)throw new h("\u6D41\u6C34\u7EBF\u4E0E\u5DF2\u4FDD\u5B58\u7684\u9879\u76EE\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65",409);if(n&&o.allowed===!1)throw new h("\u8D26\u53F7\u7F3A\u5C11\u6B64\u6D41\u6C34\u7EBF\u7684\u8FD0\u884C\u6743\u9650",403);if(n&&o.invalidPermission)throw new h("\u6D41\u6C34\u7EBF\u7684\u8FD0\u884C\u6743\u9650\u683C\u5F0F\u5F02\u5E38\uFF0C\u65E0\u6CD5\u786E\u8BA4\u6388\u6743",403);if(o.type!=="pipeline"||!o.file)throw new h("\u4EC5\u652F\u6301\u80FD\u8BFB\u53D6\u5B8C\u6574 Jenkinsfile \u7684\u666E\u901A\u6D41\u6C34\u7EBF\uFF0C\u8BF7\u4F7F\u7528\u539F\u751F\u9875\u9762",422);if(o.params.filter(s=>s.name==="GITURL").length!==1)throw new h("\u6D41\u6C34\u7EBF\u7684 GITURL \u7F3A\u5931\u6216\u91CD\u590D\uFF0C\u8BF7\u6838\u5B9E\u4ED3\u5E93\u914D\u7F6E",422);if(o.params.some(s=>s.name==="GITURL"&&!ln(N(s.value))))throw new h(Zn,422);if(!e.repositoryHost||!e.pipelineUid||!o.uid||o.uid!==e.pipelineUid||/[\s\x00-\x1f]/.test(o.uid))throw new h("\u76EE\u5F55\u7F3A\u5C11\u4ED3\u5E93\u4E3B\u673A\u6216\u6D41\u6C34\u7EBF UID \u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65",409);if(o.repositoryHost!==e.repositoryHost)throw new h("\u4ED3\u5E93\u4E3B\u673A\u6216\u7AEF\u53E3\u4E0E GITURL \u4E0D\u7B26\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u5E76\u6838\u5BF9\u670D\u52A1\u5173\u8054",409);if(!o.repository||!e.repository||e.repository!==o.repository)throw new h("\u4ED3\u5E93\u672A\u7ED1\u5B9A\u6216\u4E0E GITURL \u4E0D\u7B26\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u670D\u52A1\u5173\u8054",409);return o}function dc(e,t){let n=w(w(e).metadata),r=w(w(w(e).spec).pipelineRef);if(r.name!==t.pipeline||r.uid!==void 0&&r.uid!==t.pipelineUid||r.namespace&&r.namespace!==t.projectId||n.namespace!==t.projectId||n.clusterName&&n.clusterName!==t.cluster)throw Ae();return ic(e)}async function nl(e){let t=e.values.IDT_REQUEST_ID;return t&&(e.requestKey=await z(t)),e}function wn(e,t=I.branchHistoryLimit,n=e.cluster,r,i,o){return _t(["history",...os(e,n),t],({scope:s})=>$i(cc(e)+"?backward=false",a=>dc(a,e),t,s),r,i,o)}async function Ki(e,t,n={}){let{reconcileSince:r,packageMatch:i}=n,o=r??Date.now()-5e3,s=[],a,c=new Set,u=new Set,d=!0;for await(let l of lc(e,t,r===void 0,n.scope)){if(r===void 0)for(let[p,f]of l.records.entries()){if(!f.possiblyActive)continue;let m=await Be(e,f.runName,t,!0);!m.invalidEvidence&&ie(f,m)&&!f.invalidParameters&&!m.invalidParameters&&(l.records[p]=m)}n.observe&&await Promise.all(l.records.map(n.observe));for(let p of l.records)p.number&&c.has(p.number)&&u.add(p.number),c.add(p.number),!p.invalidEvidence&&p.phase==="success"&&(!a||p.created>a.created)&&i?.(p)&&(a=p),(d||p.possiblyActive||De(p.phase)||p.created>=o)&&s.push(p);d=!1}a&&!s.includes(a)&&s.push(a);for(let l of s)u.has(l.number)&&(l.invalidEvidence=!0);return s}async function*lc(e,t,n,r){let i=new Set,o=new Set,s=null,a=0,c=!1;for(let u=1;u<=Zo;u++){let d=await oc(e,u,t,n,r),l=d.records.length;if(u===1&&(s=d.total,a=l),s!==d.total||l>a||c&&l||s!==null&&l!==Math.min(a,s-i.size))throw Ae();if(!l){if(s!==null&&s!==i.size)throw Ae();return}c=l<a;for(let p of d.records){if(i.has(p.runName)||p.uid&&o.has(p.uid))throw Ae();i.add(p.runName),p.uid&&o.add(p.uid)}if(yield d,s===i.size)return}throw new h("\u8FD0\u884C\u8BB0\u5F55\u8FC7\u591A\uFF0C\u672A\u80FD\u5B8C\u6574\u6838\u5BF9\uFF0C\u8BF7\u5728\u63A7\u5236\u53F0\u786E\u8BA4",409)}async function oc(e,t,n,r=!1,i){let o=cc(e)+"?backward=false&page="+t+"&limit="+I.pageSize,{items:s,totalItems:a}=w(r?await er(o,n):await _e({path:o,deadline:n},void 0,i));if(!Array.isArray(s)||s.length>I.pageSize)throw Ae();let c=typeof a=="string"&&/^\d+$/.test(a)?Number(a):a;if(c!=null&&(typeof c!="number"||!Number.isSafeInteger(c)||c<s.length))throw Ae();let u=s.map(d=>dc(d,e));if(new Set(u.map(d=>d.runName)).size!==u.length)throw new Vr("\u8FD0\u884C\u8BB0\u5F55\u5B58\u5728\u91CD\u590D\u9879\uFF0C\u8BF7\u4ECE\u7B2C\u4E00\u9875\u91CD\u65B0\u67E5\u8BE2",502);return await Promise.all(u.map(nl)),{records:u,total:c??null}}async function rl(e,t,n,r=!1,i){if(ke(e),!Number.isSafeInteger(t)||t<1||!Number.isSafeInteger(t*I.pageSize))throw new h("\u8BF7\u63D0\u4F9B\u6709\u6548\u7684\u8FD0\u884C\u8BB0\u5F55\u9875\u7801",400);let o=oc(e,1,n,r,i),[s,a]=await Promise.all([o,t===1?o:oc(e,t,n,r,i)]),{records:c,total:u}=a,d=s.records.length,l=(t-1)*d,p=new Set(s.records.map(m=>m.runName));if(u!==s.total||t>1&&(!d||c.some(m=>p.has(m.runName)))||u!=null&&(d===0&&u>0||c.length!==Math.min(d,u-l)))throw new h("\u8FD0\u884C\u8BB0\u5F55\u5206\u9875\u53D1\u751F\u53D8\u5316\u6216\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u4ECE\u7B2C\u4E00\u9875\u91CD\u65B0\u67E5\u8BE2",502);let f=u==null?c.length>0:l+c.length<u;return{records:c,total:u,first:s.records,nextPage:f?t+1:null}}async function Be(e,t,n,r=!1,i){let o=ac(e)+"/pipelineruns/"+t,s=dc(r?await er(o,n):await _e({path:o,deadline:n},void 0,i),e);if(s.runName!==t)throw Ae();return nl(s)}async function ht(e,t,n,r=!1,i){let o=ac(e)+"/pipelineruns/"+t+"/nodedetails";return Vd(r?await er(o,n):await _e({path:o,deadline:n},void 0,i))}async function il(e,t,n){if(ke(e),!/^[1-9]\d*$/.test(t))throw Ae();let r=`/kapis/clusters/${e.cluster}/devops.kubesphere.io/v1alpha2/devops/${e.projectId}/pipelines/${e.pipeline}/runs/${t}/log/?start=`,i=0,o=0,s="";for(let a=0;a<I.logMaxPages;a++){let c=w(await _e({path:r+i,deadline:n.deadline},void 0,n));if(typeof c.text!="string"||typeof c.bytes!="number")throw Ae();if(o+=c.bytes,o>I.logMaxBytes)break;if(s+=c.text,c.next===null)return s;if(typeof c.next!="number"||!Number.isSafeInteger(c.next)||c.next<=i||!c.bytes)break;i=c.next}throw new h("\u8FD0\u884C\u65E5\u5FD7\u8FC7\u5927\u6216\u7EED\u8BFB\u4E0D\u5B8C\u6574\uFF0C\u65E0\u6CD5\u6838\u9A8C\u672C\u6B21\u6253\u5305",413)}async function ol(e,t,n,r){ke(e);let i={parameters:t.map(u=>({name:u.name,value:String(u.value)}))},o=await _e({path:cc(e),body:i},n),s=w(w(o).metadata),a=w(w(o).spec),c=w(a.pipelineRef);if(a.parameters!==void 0){if(!Array.isArray(a.parameters))return"";let u=a.parameters.map(w).filter(l=>l.name==="IDT_REQUEST_ID"),d=i.parameters.find(l=>l.name==="IDT_REQUEST_ID");if(u.length>1||u.length&&(!d||u[0].value!==d.value))return""}return s.namespace&&s.namespace!==e.projectId||s.clusterName&&s.clusterName!==e.cluster||c.name&&c.name!==e.pipeline||c.namespace&&c.namespace!==e.projectId||!A(s.name)?"":(r&&r(ic(o)),s.name)}function oh(e){if(!Lt(e)||e.workloadMode==="none")return[];let t=e.workload,n=t&&{cluster:q,namespace:t.namespace,kind:t.kind,name:t.name};if(n&&e.workloadMode!=="auto")return[n];let r=e.namespace?.replace(/-$/,"")||t?.namespace;if(!r)return[];let i={cluster:q,namespace:r,kind:t?.kind??"deployments",name:e.pipeline};return n?.namespace===r&&n.name!==i.name?[i,n]:[i]}function ss(e,t){let n=new Map;for(let o of e){if(o.cluster!==q)continue;let s=H(o);n.set(s,n.has(s)?null:o)}let r=new Map,i=new Map;for(let o of t)for(let[s,a]of oh(o).entries()){let c=n.get(H(a));if(c===void 0)continue;if(!c)break;let u=r.get(c);u===void 0||s<u?(r.set(c,s),i.set(c,o)):u===s&&i.delete(c);break}return i}var as=()=>new h("\u53D1\u5E03\u76EE\u6807\u7F3A\u5931\u3001\u91CD\u590D\u6216\u5DF2\u91CD\u5EFA\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u5E76\u6838\u5BF9\u5DE5\u4F5C\u8D1F\u8F7D UID",409);function Qr(e,t){return!e||!t?e===t:!!e.uid&&e.uid===t.uid&&H(e)===H(t)&&e.action===t.action&&e.container===t.container}async function sh(e,t,n,r){let[i]=t.actions;if(e.mode==="package"){if(i||t.deployStages.length)throw new h("\u6253\u5305\u5FC5\u987B\u5173\u95ED\u6240\u6709\u53D1\u5E03\u52A8\u4F5C",409);return}let o=(e.options??Ut(e.mode)).test?q:$;if(!i||t.actions.length!==1||i.cluster!==o||i.kind!=="deployments"||!["setImage","restart"].includes(i.action))throw as();let{service:s}=e,a;if(o===q){let f=await is(r),m=[...n.services.filter(g=>g.id!==s.id),s];for(let[g,y]of ss(f,m))y===s&&(a=g)}else{let f=n.workloads.filter(m=>H(i)===H(m));if(f.length!==1||f[0]?.uid!==s.workload?.uid)throw as();a=s.workload}if(!a?.uid||/[\s\x00-\x1f]/.test(a.uid)||H(a)!==H(i))throw as();let c=await tl(i,r),u=w(c.metadata);if(u.uid!==a.uid||u.namespace!==i.namespace||u.name!==i.name||u.deletionTimestamp!=null||c.kind!==void 0&&c.kind!=="Deployment"||u.clusterName!==void 0&&u.clusterName!==o)throw as();let d=w(w(w(c.spec).template).spec),l=Array.isArray(d.containers)?d.containers.map(w):[],p=l.map(f=>f.name);if(!p.length||new Set(p).size!==p.length||l.some(f=>!A(f.name)||!N(f.image).trim())||i.action==="setImage"&&!p.includes(i.container))throw new h("\u76EE\u6807\u5BB9\u5668\u7F3A\u5931\u3001\u91CD\u540D\u6216\u914D\u7F6E\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u6838\u5BF9\u5DE5\u4F5C\u8D1F\u8F7D",409);return{...i,uid:a.uid}}var Bi="$BUILD_NUMBER",_i=()=>new h("\u65E0\u6CD5\u786E\u8BA4\u6784\u5EFA\u548C\u63A8\u9001\u7684\u955C\u50CF\u4ED3\u5E93\u53CA\u6807\u7B7E\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5BF9",409);function ah(e,t,n){let r=[];if(t.imageRepository)r.push({repository:t.imageRepository,tagPattern:"SNAPSHOT-"+Bi});else{let i=[...n.matchAll(/\bsh\s+'docker build -t ([^\s']+) \. && docker push \1'/g)],o=n.match(/\bpush\b/g)??[];if(i.length+Number(t.supportsArm)!==o.length||i.length>1)throw _i();let s=i[0]?.[1];if(s){let a=Je(s);if(!a?.includes("/")||s.includes("@")||![e.service.pipeline,e.service.repository.split("/").at(-1)].includes(a.split("/").at(-1)))throw _i();let c=s.slice(a.length+1).replace(/\$\{BUILD_NUMBER\}$/,Bi);if(t.actions.some(u=>u.action==="setImage")&&[...n.matchAll(/\bapp=([^\s'"]+)/g)].some(u=>u[1]!==s))throw _i();r.push({repository:a,tagPattern:c})}else if(e.mode==="package"||t.actions.some(a=>a.action==="setImage"))throw _i()}if(t.armRequested){let i=[...n.matchAll(/\bdocker buildx build ([^'"\r\n]+?) \.(?=['"])/g)],o=/(?:^| )(?:-t|--tag)(?:=| +)([^ ]+)/.exec(i[0]?.[1]??"")?.[1],s=t.armRepository;if(i.length!==1||!s||!o||Je(o)!==s||o.includes("@"))throw _i();let a=o.slice(s.length+1).replace(/\$\{BUILD_NUMBER\}$/,Bi);if(r.some(c=>c.repository===s&&al(c.tagPattern,a)))throw new h("ARM \u4E0E\u4E3B\u955C\u50CF\u53EF\u80FD\u63A8\u9001\u540C\u4E00\u6807\u7B7E\uFF0C\u8BF7\u6838\u5BF9\u6784\u5EFA\u914D\u7F6E",409);r.push({repository:s,tagPattern:a})}return r}async function sl(e,t,n,r,i){let o=ah(e,t,n),s=await sh(e,t,r,i),a=[...s?["workload:"+H(s)]:[],...o.map(c=>"image:"+c.repository+":"+c.tagPattern)];return{releaseTarget:s,imageTargets:o,conflictKeys:a}}function al(e,t){if(e==="*"||t==="*"||e===t)return!0;let n=(r,i)=>{if(!r.endsWith(Bi))return!1;let o=r.slice(0,-Bi.length);return i.startsWith(o)&&/^\d+$/.test(i.slice(o.length).replace(/\$BUILD_NUMBER$/,"1"))};return n(e,t)||n(t,e)}function at(e,t){if(e.releaseTarget&&t.releaseTarget&&H(e.releaseTarget)===H(t.releaseTarget))return"\u5DE5\u4F5C\u8D1F\u8F7D";if(e.imageTargets?.some(n=>t.imageTargets?.some(r=>n.repository===r.repository&&al(n.tagPattern,r.tagPattern))))return"\u955C\u50CF\u6807\u7B7E"}function Xr(e){let t=new Map,n=r=>r.service.projectId+"/"+r.service.pipeline;for(let[r,i]of e.entries())for(let o of e.slice(r+1)){let s=at(i,o);if(!s)continue;let a=n(i)+" \u4E0E "+n(o)+" \u7684"+s+"\u51B2\u7A81\uFF0C\u8BF7\u5206\u5F00\u8FD0\u884C";for(let c of[i,o])t.has(c.service.id)||t.set(c.service.id,a)}return t}var pc=e=>typeof e=="string"&&!!e&&!/[\s\x00-\x1f]/.test(e),mc=e=>JSON.stringify([e.releaseTarget&&H(e.releaseTarget),e.imageTargets.map(t=>[t.repository,t.tagPattern])]);function ch(e){let t=e.releaseTarget,n=t&&{cluster:t.cluster,namespace:t.namespace,kind:t.kind,name:t.name},r=(e.imageTargets??[]).map(({repository:i,tagPattern:o})=>({repository:i,tagPattern:o}));return r.sort((i,o)=>i.repository.localeCompare(o.repository)||i.tagPattern.localeCompare(o.tagPattern)),{releaseTarget:n,imageTargets:r}}function gc(e){if(e===void 0)return!0;if(!Array.isArray(e)||!e.length)return!1;let t=0,n=new Set;for(let r of e){if(!Number.isSafeInteger(r?.count)||r.count<=0||(t+=r.count,!Number.isSafeInteger(t)))return!1;let{releaseTarget:i,imageTargets:o}=r;if(i!==void 0&&(!i||i.kind!=="deployments"||![i.cluster,i.namespace,i.name].every(pc))||!Array.isArray(o)||!i&&!o.length||o.length>2||o.some(a=>!pc(a?.repository)||!pc(a?.tagPattern)))return!1;let s=mc(r);if(n.has(s))return!1;n.add(s)}return!0}function Pe(e,t){let n=0;for(let r of e.targetRevisions??[])at(r,t)&&(n+=r.count);return n}function cs(e,t){let n=Pe(e,t);if(t.targetRevision!==n)throw new h("\u9884\u89C8\u540E\u76EE\u6807\u5DF2\u6709\u5176\u4ED6\u7A97\u53E3\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);let r=e.targetRevisions??[],i=ch(t),o=mc(i),s=r.findIndex(c=>mc(c)===o),a=r.slice();if(s<0?a.push({...i,count:1}):a[s]={...i,count:r[s].count+1},!gc(a))throw new h("\u53D1\u5E03\u76EE\u6807\u7248\u672C\u8BB0\u5F55\u5F02\u5E38\u6216\u5DF2\u8FBE\u4E0A\u9650\uFF0C\u5DF2\u505C\u6B62\u63D0\u4EA4",409);return e.targetRevisions=a,n+1}var cl=256,Zr=4096,dl=512;function ll(e){return!!e&&typeof e=="object"&&!Array.isArray(e)&&Object.entries(e).every(([t,n])=>/^(0|[1-9]\d*)$/.test(t)&&Number(t)<dl&&typeof n=="string"&&n.length===Zr/4&&!/[^0-9a-f]/.test(n))}function ul(e){return z(e).then(t=>Array.from({length:8},(n,r)=>parseInt(t.slice(r*8,r*8+8),16)%(dl*Zr)))}function hc(e=[],t){return[...new Set([...e,...t.flatMap(n=>n.releaseJobId?[n.releaseJobId]:[])])]}async function yc(e,t,n){let r=new Map,i=(s,a)=>{let c=Math.floor(s/Zr),u=Math.floor(s%Zr/4),d=1<<s%4,l=e[c];if(l!==void 0&&(l.length!==Zr/4||/[^0-9a-f]/.test(l)))throw new h("\u4E00\u952E\u4EFB\u52A1\u5F52\u6863\u6821\u9A8C\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u63D0\u4EA4");let p=r.get(c);return a?(p||(p=l?Uint8Array.from([...l].map(f=>parseInt(f,16))):new Uint8Array(Zr/4),r.set(c,p)),p[u]=p[u]|d,!0):!!((p?.[u]??parseInt(l?.[u]??"0",16))&d)};for(let s of n)if((await ul(s)).every(a=>i(a,!1)))throw new h("\u8BE5\u4E00\u952E\u4EFB\u52A1\u7F16\u53F7\u4E0E\u5DF2\u5F52\u6863\u8BB0\u5F55\u91CD\u590D\uFF0C\u8BF7\u6838\u5BF9\u539F\u4EFB\u52A1\u6216\u91CD\u65B0\u786E\u8BA4",409);let o=t.length-cl;for(let s=0;s<o;s+=128){let a=t.slice(s,Math.min(s+128,o));for(let c of await Promise.all(a.map(ul)))for(let u of c)i(u,!0)}for(let[s,a]of r)e[s]=Array.from(a,c=>c.toString(16)).join("");return t.slice(-cl)}async function vn(e,t){try{let n=await e?.getBytesInUse(t);if(typeof n=="number"&&Number.isSafeInteger(n)&&n>=0)return n}catch{}}function us(e,t){let n=e?.QUOTA_BYTES;if(t!==void 0&&n!==void 0&&Number.isSafeInteger(n)&&n>=0)return Math.max(0,n-t)}var fl=e=>new TextEncoder().encode(e).length,ds=(e,t)=>fl(e)+fl(JSON.stringify(t)),pl=/^ks\.groups\.v1\.[a-f0-9]{64}\.(test|pre)$/,ml=/^ks\.versions\.v1\.[a-f0-9]{64}\.(.+)$/;async function vc(e){try{return await e?.getKeys()}catch{}}async function wc(e,t,n){if(!t||typeof e?.getBytesInUse!="function")return;let r=t.filter(i=>n.test(i));return r.length?vn(e,r):0}var bc=()=>new h("\u6269\u5C55\u672C\u5730\u5B58\u50A8\u7A7A\u95F4\u4E0D\u8DB3\uFF08storage quota\uFF09\uFF0C\u5DF2\u505C\u6B62\u5199\u5165\u3002\u8BF7\u5728\u670D\u52A1\u8BBE\u7F6E\u4E2D\u4EC5\u6E05\u7406\u76EE\u5F55\u5FEB\u7167\uFF0C\u6216\u6E05\u7406\u5176\u4ED6\u6A21\u5757\u7F13\u5B58\u540E\u91CD\u8BD5\u3002",507);async function ur(...e){let t=chrome.storage.local;if(us(t,0)===void 0)return;let[n,...r]=await Promise.all([vn(t,null),...e.map(o=>vn(t,Object.keys(o)))]),i=us(t,n);if(i===void 0||r.some(o=>o===void 0))throw new h("\u65E0\u6CD5\u6838\u5B9E\u6269\u5C55\u672C\u5730\u5269\u4F59\u7A7A\u95F4\uFF0C\u8BF7\u68C0\u67E5\u5B58\u50A8\u6743\u9650\u540E\u91CD\u8BD5",507);for(let[o,s]of e.entries())if(i+=r[o]-Object.entries(s).reduce((a,[c,u])=>a+ds(c,u),0),i<0)throw bc()}var uh={catalog:"\u76EE\u5F55\u5FEB\u7167",preferences:"\u504F\u597D\u4E0E\u63D0\u4EA4\u7248\u672C",connection:"\u8D26\u53F7\u4E0E\u8FDE\u63A5","batches.active":"\u5728\u9014\u6279\u6B21","batches.history":"\u5386\u53F2\u6279\u6B21","batches.order":"\u6279\u6B21\u7D22\u5F15",ids:"\u8FD1\u671F\u4EFB\u52A1\u7F16\u53F7",archive:"\u9632\u91CD\u5F52\u6863",bindings:"\u672C\u673A\u5173\u8054\u4E0E\u8BBE\u7F6E","jobs.active":"\u5728\u9014\u9884\u53D1\u5E03","jobs.history":"\u9884\u53D1\u5E03\u5386\u53F2","jobs.order":"\u9884\u53D1\u5E03\u7D22\u5F15"};async function gl(e){let{local:t,session:n}=chrome.storage,r=[[lt,"\u9650\u65F6\u5173\u6CE8"],["ks.schema","\u5206\u533A\u7D22\u5F15"],["ks.pre.grants","\u672C\u673A\u6388\u6743\u4E0E\u5F85\u64A4\u9500"],["mate","\u65E7\u7248\u670D\u52A1\u8BB0\u5F55"],["ksRelease","\u65E7\u7248\u9884\u53D1\u5E03\u8BB0\u5F55"]],[i,o]=await Promise.all([vc(t),vc(n)]),[s,a,c,u,d,l,p]=await Promise.all([vn(t,null),vn(n,null),Promise.all(e.map(async({name:m,current:g,spare:y})=>{let[v,b]=await Promise.all([vn(t,[g]),vn(t,[y])]);return{label:uh[m],paired:!0,current:v,spare:b}})),Promise.all(r.map(async([m,g])=>({label:String(g),current:await vn(t,[m])}))),wc(t,i,pl),wc(t,i,ml),wc(n,o,/^ks\./)]);u.push({label:"\u5206\u6279\u53D1\u5E03\u7EC4\u5408",current:d},{label:"\u73AF\u5883\u5BF9\u7167\u5173\u8054",current:l});let f=[...c.flatMap(m=>[m.current,m.spare]),...u.map(m=>m.current)].reduce((m,g)=>m+(g??NaN),0);return{local:s,remaining:us(t,s),session:a,sessionRemaining:us(n,a),serviceSession:p,otherSession:a!==void 0&&p!==void 0&&p<=a?a-p:void 0,parts:[...c,...u],other:s!==void 0&&f<=s?s-f:void 0}}var dh=720*60*60*1e3,hl=e=>e.workloadMode==="none"||e.workload&&!e.workloadMode||e.alias!==(e.repository.split("/").pop()||e.pipeline);async function yl(e,t,n){let r=Date.now(),i=new Set;for(let c of e)(!c.hiddenSince||c.hiddenSince>r)&&(c.hiddenSince=r),r-c.hiddenSince>=dh&&!hl(c)&&i.add(c.id);if(!i.size)return e;for(let{flags:c}of[t,...Object.values(t.profiles??{})])for(let u of c)i.delete(u.id);if(!i.size)return e;let o=await n();for(let c of o.bindings.bindings)i.delete(c.serviceId);for(let c of o["jobs.active"])i.delete(c.serviceId??c.binding.serviceId);for(let c of o["batches.active"])for(let u of c.tasks)i.delete(u.service.id);if(!i.size)return e;let s=await vc(chrome.storage.local);if(!s)return e;if(s.includes(lt))try{let c=(await chrome.storage.local.get(lt))[lt];if(!Array.isArray(c))return e;for(let u of c){if(!u?.source?.id||!Number.isSafeInteger(u.expires))return e;u.expires>r&&i.delete(u.source.id)}}catch{return e}for(let c of s){let u=ml.exec(c);u&&i.delete(u[1])}let a=s.filter(c=>pl.test(c));if(a.length)try{let c=await chrome.storage.local.get(a),u=d=>{if(typeof d=="string")i.delete(d);else if(d&&typeof d=="object")for(let[l,p]of Object.entries(d))i.delete(l),u(p)};u(c)}catch{return e}return e.filter(c=>!i.has(c.id))}function Sc(e){let t=new Set(e.automaticProjects),n=e.projects.filter(i=>!t.has(i.cluster+":"+i.projectId)),r=[...e.services,...e.inactiveServices??[]].filter(hl);return{owner:e.owner,projects:n,automaticProjects:[],services:[],workloads:[],inactiveServices:r,catalogCleared:!0}}function bn(e){let{releaseTarget:t,imageTargets:n,conflictKeys:r,mandatoryScans:i,armRequested:o,armRepository:s,supportsPin:a,verifyOnly:c,versionPinned:u,versionMode:d,policySignature:l,submissionVersion:p,targetRevision:f}=e;return{releaseTarget:t,imageTargets:n,conflictKeys:r,mandatoryScans:i,armRequested:o,armRepository:s,supportsPin:a,verifyOnly:c,versionPinned:u,versionMode:d,policySignature:l,submissionVersion:p,targetRevision:f}}function Fe(e,t){let{releaseTarget:n,imageTargets:r,conflictKeys:i,submissionVersion:o}=e;return!e.policySignature||!Array.isArray(i)||!Array.isArray(r)||!r.every(s=>s?.repository&&s.tagPattern&&i.includes("image:"+s.repository+":"+s.tagPattern))||typeof e.supportsPin!="boolean"||typeof e.versionPinned!="boolean"||typeof e.armRequested!="boolean"||!Array.isArray(e.mandatoryScans)||o===void 0||!Number.isSafeInteger(o)||o<0?!1:t==="package"?!n&&!!r.length:!!(n?.uid&&n.cluster&&n.namespace&&n.name&&n.kind==="deployments"&&(n.action==="restart"||n.action==="setImage"&&n.container&&r.length)&&i.includes("workload:"+H(n)))}function yt(e,t){return!!e.policySignature&&e.policySignature===t.policySignature&&e.supportsPin===t.supportsPin&&!!e.verifyOnly==!!t.verifyOnly&&Qr(e.releaseTarget,t.releaseTarget)&&e.armRequested===t.armRequested&&e.armRepository===t.armRepository&&JSON.stringify(e.mandatoryScans)===JSON.stringify(t.mandatoryScans)&&e.imageTargets?.length===t.imageTargets?.length&&e.imageTargets?.every((n,r)=>n.repository===t.imageTargets?.[r]?.repository&&n.tagPattern===t.imageTargets?.[r]?.tagPattern)&&JSON.stringify(e.conflictKeys)===JSON.stringify(t.conflictKeys)}function Sn(e,t){return yt(e,t)&&e.versionMode===t.versionMode&&e.versionPinned===t.versionPinned&&e.submissionVersion===t.submissionVersion&&e.targetRevision===t.targetRevision}function ls(e,t,n,r){return e.jobs.some(i=>i.id!==r&&i.phase!=="done"&&(i.serviceId===t||n&&(!Fe(i,"deploy")||at(n,i))))||e.batches.some(i=>i.tasks.some(o=>ne(o)&&(o.service.id===t||n&&(!Fe(o,o.mode)||at(n,o)))))}function ei(e,t,n){if(ls(e,t.service.id,t,n))throw new h("\u76EE\u6807\u6709\u5176\u4ED6\u4EFB\u52A1\uFF0C\u8BF7\u7A0D\u540E\u91CD\u65B0\u9884\u89C8",409)}function tt(e){let t=e.workload;return JSON.stringify([e.id,e.cluster,e.workspace,e.namespace,e.projectId,e.pipeline,e.pipelineUid,e.repositoryHost,e.repository,e.workloadMode,t?.cluster,t?.namespace,t?.kind,t?.name,t?.uid])}function kn(e,t){return!!t&&tt(e)===tt(t)}function wt(e,t){ke(t);let n=e.services.filter(i=>i.id===t.id);if(n.length!==1||!kn(t,n[0]))throw new h("\u670D\u52A1\u5173\u8054\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);if(e.batches.find(i=>i.tasks.some(o=>o.service.id===t.id&&(De(o.phase)||o.readinessUntil))))throw new h("\u76EE\u6807\u6709\u5176\u4ED6\u4EFB\u52A1\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u4E2D\u5FC3",409)}var ae=class extends h{constructor(t){super(t+"\uFF0C\u672A\u53D1\u9001\u91CD\u8BD5\u8BF7\u6C42\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C\u548C\u9884\u751F\u4EA7\u7248\u672C",409)}};function kc(e){return e.targets?e.targets.pre!==!1||e.mode==="deploy"&&e.targets.test!==!0:e.mode==="deploy"}function fs(e,t){let n=e.tasks[0],r=t.tasks[0];return!!e.releaseJobId&&!!e.finished&&e.tasks.length===1&&n?.retrySourceBatch===t.id&&n.phase==="failed"&&!n.run&&n.deployed===void 0&&n.retrySafe===!1&&Gr(n)==="failed"&&n.requestId!==r.requestId&&n.service.id===r.service.id&&(!r.releaseTarget||yt(n,r)&&n.versionMode===r.versionMode&&n.versionPinned===r.versionPinned)&&n.signature===r.signature&&n.expectedCommit===r.expectedCommit&&n.branch===r.branch}function ps(e,t,n){let r=e.tasks[0],i=t.indexOf(e),o=e.started??r.started;return t.some((s,a)=>s!==e&&(!n||s.id!==n)&&!fs(s,e)&&s.tasks.some(c=>(at(c,r)==="\u5DE5\u4F5C\u8D1F\u8F7D"||c.service.id===r.service.id&&kc(c))&&(a<i||s.started>o||c.started>r.started||c.deployed&&c.run&&r.run&&c.run.created>r.run.created||c.deployed&&c.finished&&c.finished>o)))}function Rn(e,t,n){let r=t.filter(o=>o.releaseJobId===e.jobId||o.id===e.batchId),i=r[0];if(r.length!==1||!i||i.id!==e.batchId||i.releaseJobId!==e.jobId||i.mode!=="deploy"||i.tasks.length!==1||JSON.stringify(i.tasks[0])!==JSON.stringify(e.task))throw new ae("\u539F\u90E8\u7F72\u8BB0\u5F55\u5DF2\u53D8\u5316\u6216\u7F3A\u5931");if(ps(i,t,n))throw new ae("\u672C\u673A\u5DF2\u6709\u66F4\u65B0\u7684\u9884\u751F\u4EA7\u90E8\u7F72");return i.tasks[0]}function lh(e,t,n){if(e.invalidParameters||e.jenkinsfile!==t||!et.test(e.values.INSTALLPRE??""))return!1;let r=i=>/^(INSTALL|DEPLOY)/i.test(i);return Object.keys(n).filter(r).every(i=>Object.hasOwn(e.values,i))&&Object.entries(e.values).every(([i,o])=>Object.hasOwn(n,i)?r(i)?et.test(o)||i==="INSTALLTEST"&&/^true$/i.test(o):!/^(CMD|DOCKERFILE|DOMAIN|PORT|Replicas|URLPATH|GITURL)/.test(i)||o===n[i]:!1)}var fh=3;function wl(e,t,n,r,i){let o=e?.task;if(o&&(!kn(o.service,t.service)||o.service.workloadMode!==t.service.workloadMode||o.branch!==t.branch||!o.expectedCommit||o.expectedCommit!==t.expectedCommit||t.mode!=="deploy"||!t.options?.pre||t.options.test!==!1))throw new ae("\u670D\u52A1\u6216\u90E8\u7F72\u76EE\u6807\u5DF2\u53D8\u5316");if(o&&!pn(o))throw new ae("\u7F3A\u5C11\u539F\u63D0\u4EA4\u524D\u7684\u5B8C\u6574\u5386\u53F2\u6216\u672A\u53D7\u7406\u4F9D\u636E");let s=o?.run,a=[],c=[],u,d=!1,l;async function p(m){let g=m.values.IDT_REQUEST_ID;if(o&&s&&m.runName===s.runName){ie(s,m)&&Vo(s,m)&&i(m)&&o.requestTagged===Object.hasOwn(r,"IDT_REQUEST_ID")&&(o.requestTagged?g&&g===o.requestId:g===void 0)&&(u=await ji(m));return}if(g&&(g===o?.requestId||g===t.requestId)){l="\u539F\u8BF7\u6C42\u7F16\u53F7\u5BF9\u5E94\u7684\u8FD0\u884C\u4E0D\u552F\u4E00";return}if(lh(m,n,r))return;let y=await ji(m);if(!y){d=!0;return}a.push(y),s&&(Number(m.number)>=Number(s.number)||m.created>=s.created||[m.queuedAt,m.startedAt,m.completedAt].some(v=>v!==void 0&&v>=s.created)?l="\u6709\u66F4\u65B0\u6216\u91CD\u53E0\u7684\u8FD0\u884C\u53EF\u80FD\u5DF2\u53D1\u5E03\u5230\u9884\u751F\u4EA7":sr(m)&&c.length<fh&&c.push(ge(m)))}async function f(m){if(l)throw new ae(l);if(s&&!u)throw new ae("\u65E0\u6CD5\u6838\u5B9E\u539F\u5931\u8D25\u8FD0\u884C\u7684\u7F16\u53F7\u3001\u65F6\u95F4\u548C\u53C2\u6570");if(d){if(o)throw new ae("\u9884\u751F\u4EA7\u5386\u53F2\u7F3A\u5C11\u53EF\u9760\u7684\u8EAB\u4EFD\u3001\u65F6\u95F4\u6216\u7ED3\u675F\u72B6\u6001");return}if(o&&o.preHistory!==await ec(o.service.id,o.requestId,a)){if(!s)throw new ae("\u9884\u751F\u4EA7\u5386\u53F2\u5DF2\u53D8\u5316\uFF0C\u6709\u66F4\u65B0\u7684\u8FD0\u884C\u6216\u539F\u8BB0\u5F55\u5DF2\u88AB\u66FF\u6362");if(!a.length||a.length!==c.length||c.some(g=>!g.completedAt))throw new ae("\u65E0\u6CD5\u786E\u8BA4\u5176\u4ED6\u9884\u751F\u4EA7\u8FD0\u884C\u5747\u65E9\u4E8E\u539F\u8BF7\u6C42\u7ED3\u675F");for(let g of c)if(!zd(g,await m(g.runName)))throw new ae("\u5E73\u53F0\u8FD0\u884C\u548C\u9636\u6BB5\u65F6\u95F4\u4E0D\u4E00\u81F4")}if(e&&u){if(t.requestId&&e.originalDigest!==u)throw new ae("\u4E24\u8F6E\u6838\u5BF9\u4E4B\u95F4\u539F\u5931\u8D25\u8FD0\u884C\u5DF2\u53D8\u5316");e.originalDigest=u,a.push(u)}if(t.requestId)return ec(t.service.id,t.requestId,a)}return{observe:p,verify:f}}function T(e,t){if(!e)throw new Error(t)}function le(e,t){return T(typeof e=="string"&&e.trim()&&!/[\u0000-\u001f\u007f]/.test(e),"\u8BF7\u68C0\u67E5"+t),e}function Fi(e){let t=le(e,"\u5206\u652F\u540D\u79F0");return T(!/^-|^@?$|\.\.|@\{|[ ~^:?*[\]\\]|(?:^|\/)\.|\.lock(?:\/|$)|\/\/|^\/|[./]$/.test(t),"\u5206\u652F\u540D\u79F0\u65E0\u6548"),t}function ce(e){return typeof e=="string"&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(e)}function nt(e){return typeof e!="string"||!/[\u4e00-\u9fff]/.test(e)||/:\/\/|[^\s]+@[^\s]+:|(?:cookie|authorization|bearer|token|password|secret)[\s:=]/i.test(e)?"\u64CD\u4F5C\u672A\u5B8C\u6210\uFF0C\u8BF7\u6838\u5BF9\u672C\u673A\u548C\u8FD0\u884C\u4E2D\u5FC3\u7684\u8BB0\u5F55":e.replace(/[\u0000-\u001f\u007f]/g," ").slice(0,1024)}var Bt=e=>nt(e instanceof Error?e.message:void 0),ti=(e,t)=>e.repoId===t.repoId||e.path===t.path||e.host===t.host&&e.repository===t.repository,xn=e=>JSON.stringify([e.id,e.revision??0,e.name,e.repoId,e.path,e.remote,e.host,e.repository,e.target,e.serviceId,e.confirm]);function Ft(e,t){T(t?.target===e.target,"\u76EE\u6807\u5206\u652F\u4E0E\u5173\u8054\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),T(t.repoId===e.repoId&&t.path===e.path&&t.host===e.host&&t.repository===e.repository&&t.remote===e.remote,"\u672C\u673A\u76EE\u5F55\u6216\u8FDC\u7A0B\u4ED3\u5E93\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u6D4B\u8BD5\u5173\u8054")}var Ee=tt;var bl={check:"\u6838\u5BF9\u672C\u673A\u548C\u9884\u751F\u4EA7\u6743\u9650",source:"\u9501\u5B9A\u529F\u80FD\u5206\u652F\u63D0\u4EA4",merge:"\u5408\u5E76\u5E76\u63A8\u9001\u76EE\u6807\u5206\u652F",verify:"\u6838\u5BF9\u8FDC\u7AEF\u7248\u672C\u548C\u90E8\u7F72\u53C2\u6570",submit:"\u63D0\u4EA4\u9884\u751F\u4EA7\u6D41\u6C34\u7EBF",build:"\u6838\u5BF9\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4",deploy:"\u6838\u5BF9\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5",ready:"\u6838\u5BF9\u65B0\u7248\u672C\u5B9E\u4F8B\u5C31\u7EEA"},ms=Object.keys(bl),Pn=e=>e.steps[ms.indexOf("deploy")]?.status==="success";function Pc(e,t,n,r){let i={id:crypto.randomUUID(),name:e.name,bindingId:e.id,serviceId:e.serviceId,target:e.target,branch:t,binding:e,started:Date.now(),...n,phase:"check",status:"running",canRetry:!1,steps:ms.map(o=>({title:bl[o],status:"pending"}))};return r&&(i.retryOf=r.id,i.commit=r.commit,i.sourceCommit=r.sourceCommit,i.skipped=r.skipped,J(i,"source","skipped","\u4EC5\u91CD\u8BD5\u90E8\u7F72\uFF0C\u6CBF\u7528\u539F\u63D0\u4EA4"),J(i,"merge","skipped","\u4E0D\u518D\u5408\u5E76\u6216\u63A8\u9001")),J(i,"check","running"),i}function J(e,t,n,r){let i=e.steps[ms.indexOf(t)];i.status===n&&i.note===r||(i.status=n,i.at=Date.now(),r?i.note=r:delete i.note)}function rt(e,t,n="failed",r=!1){e.phase="done",e.status=n,e.finished=Date.now(),e.error=t,e.canRetry=r,e.batchId||(e.noticePending=!0);for(let i of e.steps)i.status==="running"&&Object.assign(i,{status:n,at:e.finished,note:t}),i.status==="pending"&&Object.assign(i,{status:"skipped",at:e.finished})}var Rc=ne;function Tc(e){return e.mode==="deploy"&&(!e.targets||e.targets.pre===!0&&e.targets.test===!1)}function xc(e){let{proof:t,releaseTarget:n,imageTargets:r,conflictKeys:i}=e,o=e.versionPinned===!0&&e.supportsPin===!0&&e.versionMode==="pinned"&&!e.verifyOnly,s=e.verifyOnly===!0&&e.supportsPin===!1&&e.versionPinned===!1&&e.versionMode==="branch";if(!t||n?.action!=="setImage"||!Qr(n,e.proofTarget)||n.cluster!==$||n.kind!=="deployments"||!A(n.namespace)||!A(n.name)||!A(n.container)||!n.uid||/\s/.test(n.uid)||!Array.isArray(i)||!i.includes("workload:"+H(n))||!Array.isArray(r)||r.length!==1||!o&&!s||!Array.isArray(e.mandatoryScans)||e.mandatoryScans.length||e.armRequested!==!1)return!1;let a=r[0];return e.status==="success"&&!!e.batchId&&t.serviceId===e.serviceId&&t.target===e.target&&ce(t.commit)&&e.commit===t.commit&&A(t.runName)&&typeof t.number=="string"&&/^[1-9]\d*$/.test(t.number)&&Number.isSafeInteger(Number(t.number))&&t.deployed===!0&&t.ready===!0&&!!a?.repository&&typeof a.tagPattern=="string"&&i.includes("image:"+a.repository+":"+a.tagPattern)&&t.image?.ref===a.repository+":"+a.tagPattern.replace(/\$BUILD_NUMBER$/,t.number)&&!t.image.ref.includes("$")&&Je(t.image.ref)===a.repository&&Mi.test(t.image.digest)}function vl(e,t){if(delete e.proof,delete e.proofTarget,!Kt(t,void 0,e).ready||!Tc(t)||!t.image||!t.run||!t.checkedOutCommit||t.releaseTarget?.action!=="setImage"||!Qr(e.releaseTarget,t.releaseTarget))return;let{cluster:n,namespace:r,kind:i,name:o,uid:s,action:a,container:c}=t.releaseTarget;e.proofTarget={cluster:n,namespace:r,kind:i,name:o,uid:s,action:a,container:c},e.proof={serviceId:t.service.id,target:t.branch,commit:t.checkedOutCommit,runName:t.run.runName,number:t.run.number,deployed:!0,ready:!0,image:{ref:t.image.ref,digest:t.image.digest}}}function Ic(e,t,n,r,i){if(!ce(r))return!1;let o=s=>s?.action==="setImage"&&(!i||Qr(i,s));return e.jobs.some(s=>s.serviceId===n.serviceId&&s.binding.host===n.host&&s.target===n.target&&s.binding.repository===n.repository&&xc(s)&&s.commit===r&&o(s.releaseTarget)&&!t.some(a=>a.id===s.batchId||a.releaseJobId===s.id))||t.some(s=>s.mode==="deploy"&&s.tasks.some(a=>a.service.id===n.serviceId&&a.service.repository===n.repository&&a.service.repositoryHost===n.host&&Tc(a)&&a.branch===n.target&&o(a.releaseTarget)&&Kt(a,s).ready&&a.checkedOutCommit===r&&(!s.releaseJobId||e.jobs.some(c=>c.id===s.releaseJobId&&zt(c,t)===s&&Gr(a,c)==="success"))))}function ph(e,t){let[n]=t.tasks;return t.releaseJobId===e.id&&(!e.batchId||t.id===e.batchId)&&t.mode==="deploy"&&t.tasks.length===1&&n&&Tc(n)&&n.service.id===e.serviceId&&Ee(n.service)===e.serviceKey&&n.branch===e.target&&n.signature===e.signature&&ce(e.commit)&&n.expectedCommit===e.commit&&n.configuration===e.configuration&&(e.policySignature&&e.conflictKeys?Sn(e,n):!n.conflictKeys)}function zt(e,t){let n=t.filter(r=>r.releaseJobId===e.id);if(n.length===1&&ph(e,n[0]))return n[0]}function Sl(e,t){if(!rc(t)||Pn(e)||t.configuration!==e.configuration)return!1;if(t.run)return!0;if(e.retryOf)return!1;let n=e.steps[ms.indexOf("submit")];return n?.status==="running"||n?.status==="failed"}function zi(e,t,n){if(e.targetRevision===void 0||!Fe(e,"deploy")||e.canRetry!==!0||e.phase!=="done"||e.status!=="failed"||!e.batchId||!ce(e.commit)||!e.accountKey)return!1;let r=t.bindings.find(o=>o.id===e.bindingId);if(!r||xn(r)!==xn(e.binding))return!1;let i=zt(e,n);return!i?.tasks[0]||!Sl(e,i.tasks[0])||t.jobs.slice(0,t.jobs.indexOf(e)).some(o=>{if(!o.batchId||o.serviceId!==e.serviceId&&at(o,e)!=="\u5DE5\u4F5C\u8D1F\u8F7D")return!1;let s=o.retryOf===e.id&&zt(o,n);return!s||!fs(s,i)})||n.slice(0,n.indexOf(i)).some(o=>!fs(o,i)&&o.tasks.some(s=>s.targetRevision!==void 0&&at(s,e)==="\u955C\u50CF\u6807\u7B7E"))?!1:!ps(i,n)}function mh(e,t,n,r,i){if(Pn(e))return r||J(e,"build","unverified","\u672A\u80FD\u6838\u5B9E\u672C\u6B21\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u4E00\u81F4"),J(e,"ready","unverified","\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u65B0\u7248\u672C\u955C\u50CF\u548C\u5B9E\u4F8B"),rt(e,n);if(!i){let o=t.checkedOutCommit&&!r,s=!pn(t)&&t.retrySafe===!0;return J(e,"deploy","unverified","\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C\uFF0C\u8BF7\u5148\u6838\u5BF9\u539F\u8FD0\u884C"),rt(e,n+(o?"\uFF0C\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u7248\u672C\u4E0D\u4E00\u81F4":s?"\uFF0C\u7F3A\u5C11\u539F\u63D0\u4EA4\u524D\u7684\u5B8C\u6574\u5386\u53F2\u6216\u53D7\u7406\u4F9D\u636E\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5BF9":"\uFF0C\u53D1\u5E03\u7ED3\u679C\u5F85\u6838\u9A8C"),"unverified")}if(!Sl(e,t)){let o=t.retrySafe===!0&&!pn(t);return rt(e,n+(o?"\uFF0C\u7F3A\u5C11\u63D0\u4EA4\u524D\u7684\u5B8C\u6574\u5386\u53F2\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5BF9":""))}return t.stage&&t.deployStages?.includes(t.stage)&&(r||J(e,"build","unverified","\u672A\u83B7\u5F97\u5B8C\u6574\u7684\u6784\u5EFA\u63D0\u4EA4\u8BC1\u636E"),J(e,"deploy","failed",n)),rt(e,n,"failed",!0)}function dr(e,t,n){if(e.phase==="done"){if(e.status==="failed"&&e.batchId){let p=zt(e,t),f=p?.tasks[0];p&&e.canRetry&&ps(p,t.filter(m=>m===p||m.finished))&&(e.canRetry=!1),f?.releaseTarget?.action==="setImage"&&f.deployed===!0&&f.run?.phase==="failed"&&!f.run.invalidEvidence&&!f.noAcceptance&&!Pn(e)&&(e.canRetry=!1,e.error=nt(f.note||"\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F\uFF0C\u8BF7\u6838\u5BF9\u5B9E\u9645\u7248\u672C"),J(e,"deploy","success","\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F"),J(e,"ready","unverified","\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u65B0\u7248\u672C\u955C\u50CF\u548C\u5B9E\u4F8B")),f&&!Pn(e)&&Gr(f,e)==="unverified"?(e.status="unverified",e.canRetry=!1,e.error="\u7F3A\u5C11\u539F\u63D0\u4EA4\u524D\u7684\u5B8C\u6574\u5386\u53F2\u3001\u53D7\u7406\u6216\u90E8\u7F72\u4F9D\u636E\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5BF9",f.run||J(e,"submit","unverified",e.error),J(e,"deploy","unverified",e.error)):e.canRetry&&f&&!pn(f)&&(e.canRetry=!1,e.error=(e.error||"\u539F\u90E8\u7F72\u5931\u8D25")+"\uFF0C\u7F3A\u5C11\u539F\u63D0\u4EA4\u524D\u7684\u5B8C\u6574\u5386\u53F2\u6216\u53D7\u7406\u4F9D\u636E\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5BF9")}if(e.status==="success"){let p=zt(e,t)?.tasks[0];p&&vl(e,p),(!xc(e)||p&&Le(p,e)!=="success"||!p&&t.some(f=>f.id===e.batchId||f.releaseJobId===e.id))&&(delete e.proof,e.status="unverified",e.error="\u7F3A\u5C11\u5B8C\u6574\u7684\u90E8\u7F72\u6216\u7248\u672C\u8BB0\u5F55\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C",e.canRetry=!1,J(e,"ready","unverified",e.error));return}if(e.status!=="unverified"||!e.batchId)return;let l=zt(e,t)?.tasks[0];if(!l?.finished||!l.run?.runName||Rc(l)||l.finished<=(e.checkedFinished??e.finished??0))return;e.phase="track",dr(e,t),e.canRetry=!1;return}if(e.phase!=="track"&&e.phase!=="submit"){let l=e.phase==="source"||e.phase==="merge";return rt(e,l?"\u540E\u53F0\u4E2D\u65AD\uFF0C\u8BF7\u5148\u6838\u5B9E\u672C\u673A\u63D0\u4EA4\u548C\u8FDC\u7AEF\u5206\u652F\uFF0C\u672A\u53D1\u8D77\u90E8\u7F72":"\u540E\u53F0\u5728\u63D0\u4EA4\u90E8\u7F72\u524D\u4E2D\u65AD\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9",l?"unverified":"failed")}let r=zt(e,t);if(!r)return Pn(e)||J(e,"deploy","unverified","\u8BF7\u6838\u5BF9\u539F\u6279\u6B21\u7684\u53D1\u5E03\u7ED3\u679C"),rt(e,n||"\u672A\u80FD\u552F\u4E00\u5173\u8054\u539F\u6279\u6B21\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u4E2D\u5FC3\uFF0C\u672A\u81EA\u52A8\u8865\u53D1","unverified");let i=r.tasks[0];e.checkedFinished=i.finished,e.batchId=r.id,e.phase="track",e.status="running",delete e.error;let o=Kt(i,r,e),s=o.note&&nt(o.note),a=i.stage&&nt("\u9636\u6BB5 "+i.stage),c=[Jr[o.phase],a,s].filter(Boolean).join(" \xB7 ");if(o.deployed&&o.action==="setImage"&&J(e,"deploy","success","\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F"),i.phase==="unknown"||i.phase==="submitting")return i.phase==="unknown"&&(e.status="unverified",e.error=s||"\u6B63\u5728\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u53D7\u7406\uFF0C\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4"),J(e,"submit","running",c);let u=i.checkedOutCommit,d=ce(u)&&u===e.commit;if(i.run?.runName&&J(e,"submit","success","\u8FD0\u884C "+i.run.runName),d?J(e,"build","success",u):i.run?.runName&&J(e,"build","running",c),i.phase==="failed"&&!Rc(i)){let l=a?a+" \xB7 "+(s||"\u6267\u884C\u5931\u8D25"):s||o.notAccepted||(i.run?.runName?"\u9884\u751F\u4EA7\u6D41\u6C34\u7EBF\u5931\u8D25":"\u672A\u786E\u8BA4\u5E73\u53F0\u662F\u5426\u53D7\u7406");return mh(e,i,l,d,o.phase==="failed")}if(!i.run?.runName)return Pn(e)||J(e,"deploy","unverified","\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C"),rt(e,s||"\u7F3A\u5C11\u672C\u6B21\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u53D7\u7406","unverified");if(Pn(e)?J(e,"ready","running",c):d&&J(e,"deploy","running",c),!Rc(i)){if(!d&&!Pn(e)&&J(e,"deploy","unverified","\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u7ED3\u679C"),u&&!d)return rt(e,"\u5B9E\u9645\u6784\u5EFA\u63D0\u4EA4\u4E0E\u9884\u671F\u7248\u672C\u4E0D\u4E00\u81F4"+(ce(u)?"\uFF0C\u5B9E\u9645\u4E3A "+u:""),"unverified");if(!d||!o.ready){let l=d?i.deployed?"\u672A\u80FD\u786E\u8BA4\u672C\u6B21\u6784\u5EFA\u7684\u955C\u50CF\u548C\u5B9E\u4F8B\u5C31\u7EEA":"\u672A\u786E\u8BA4\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u6210\u529F":"\u7F3A\u5C11\u5B9E\u9645\u6784\u5EFA\u7248\u672C\u8BC1\u636E";return rt(e,s||l,"unverified")}if(J(e,"ready","success","\u5DF2\u6838\u5BF9\u672C\u6B21\u6784\u5EFA\u7684\u955C\u50CF\u548C\u5C31\u7EEA\u5B9E\u4F8B"),vl(e,i),e.status="success",!xc(e))return J(e,"ready","unverified","\u7F3A\u5C11\u5B8C\u6574\u7684\u90E8\u7F72\u6216\u7248\u672C\u8BB0\u5F55"),rt(e,"\u7F3A\u5C11\u5B8C\u6574\u7684\u90E8\u7F72\u6216\u7248\u672C\u8BB0\u5F55\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C","unverified");e.phase="done",e.finished=i.finished??r.finished??Date.now()}}var gs={projects:Nr,pinnedProjects:[],automaticProjects:[],services:[],workloads:[],batches:[],theme:"system",keepAlive:{enabled:se.enabled,minutes:se.minutes,notifyOnExpiry:se.notifyOnExpiry},lastSync:0,connection:"pending",warning:"",openMode:"dock",pipelineChecks:jo()},gh=200,xl=10,ri=e=>e.tasks.some(ne),hh=e=>e.noticePending||e.tasks.some(t=>t.noticePending);function Ac(e){let t=e.filter(r=>!ri(r));if(t.length<=I.historyLimit)return e;t.sort((r,i)=>(i.finished??i.started)-(r.finished??r.started));let n=new Set([...t.slice(0,I.historyLimit),...t.slice(I.historyLimit).filter(hh).slice(0,xl)]);return e.filter(r=>ri(r)||n.has(r))}function ii(e){let t=0,n=0;return e.filter(r=>r.phase!=="done"||++t<=gh||r.noticePending&&++n<=xl)}function Ec(e,t,n){for(let r of e)n&&!n.has(r.id)||(r.phase==="done"||(r.phase==="track"||r.phase==="submit")&&t.some(i=>i.releaseJobId===r.id))&&dr(r,t)}var qt=e=>e.accountSubject||(e.accountSubject===void 0&&e.accountPageSubject?"page:"+e.accountEpoch+":"+e.accountPageSubject:e.accountEpoch?"session:"+e.accountEpoch:"");function Pl(e,t,n){let r=new Map(t);if(e.some(i=>!i.id)||new Set(e.map(i=>i.id)).size!==e.length)throw new h("\u8FD0\u884C\u7F16\u53F7\u4E0D\u552F\u4E00\uFF0C\u5DF2\u505C\u6B62\u5199\u5165");return e.map(i=>[i.id,r.get(i.id)??n])}function Tl(e,t,n){let r=new Map([...e,...t].map(o=>[o.id,o])),i=n.map(([o])=>r.get(o));if(r.size!==e.length+t.length||n.length!==r.size||new Set(i).size!==r.size||i.some(o=>!o))throw new h("\u8FD0\u884C\u8BB0\u5F55\u7D22\u5F15\u4E0D\u5B8C\u6574\uFF0C\u5DF2\u505C\u6B62\u5199\u5165");return i}function Tn(e,t){if(new Set(e.map(([n])=>n)).size!==e.length)throw new h("\u8FD0\u884C\u8BB0\u5F55\u5F52\u5C5E\u4E0D\u552F\u4E00\uFF0C\u5DF2\u505C\u6B62\u8BFB\u53D6");return new Set(e.filter(([,n])=>n===t).map(([n])=>n))}function Cc(e,t,n){return{"batches.order":Pl(e,t,n),"batches.active":e.filter(ri),"batches.history":e.filter(r=>!ri(r))}}function hs(e){return Tl(e["batches.active"],e["batches.history"],e["batches.order"])}function Wi({jobs:e,...t},n,r){return{bindings:t,"jobs.order":Pl(e,n,r),"jobs.active":e.filter(i=>i.phase!=="done"),"jobs.history":e.filter(i=>i.phase==="done")}}function Ji(e){let t=Tl(e["jobs.active"],e["jobs.history"],e["jobs.order"]);if(!t.every(n=>lr(n.binding)&&(Array.isArray(n.steps)||n.steps===void 0&&n.phase!=="done"&&Re(n.binding.serviceId))))throw new h("\u4E00\u952E\u4EFB\u52A1\u7ED3\u6784\u6821\u9A8C\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u672C\u673A\u8BB0\u5F55");return{...e.bindings,jobs:t}}function we(e,t){let n=e.submissionVersions?.[t]??0;if(!Number.isSafeInteger(n)||n<0)throw new h("\u63D0\u4EA4\u7248\u672C\u5F02\u5E38\uFF0C\u8BF7\u6838\u5BF9\u672C\u673A\u8BB0\u5F55",409);return n}function Il(e,t){for(let n of t)for(let r of n.tasks){let{service:i}=r;!n.releaseJobId&&r.targetRevision!==void 0&&cs(e,r);let o=we(e,i.id)+1;if(!Number.isSafeInteger(o))throw new h("\u63D0\u4EA4\u7248\u672C\u8D85\u51FA\u8303\u56F4",409);(e.submissionVersions??={})[i.id]=o}}function oi(e,t,n){let{services:r,inactiveServices:i,projects:o,automaticProjects:s,workloads:a,catalogCleared:c,pinnedProjects:u,theme:d,keepAlive:l,openMode:p,pipelineChecks:f,batches:m,releaseJobIds:g,submissionVersions:y,targetRevisions:v,...b}=e,S=[];function k({favorite:x,lastUsed:O,...L}){return(x||O)&&S.push({id:L.id,favorite:x,lastUsed:O}),L}let R={services:r.map(k),inactiveServices:i?.map(k),projects:o,automaticProjects:s,workloads:a,owner:t,catalogCleared:c};if(n?.flags.length){let x=new Set([...R.services,...R.inactiveServices??[]].map(O=>O.id));for(let O of n.flags)x.has(O.id)||S.push(O)}let P={pinnedProjects:u,theme:d,keepAlive:l,openMode:p,pipelineChecks:f,flags:S,profiles:n?.profiles,submissionVersions:y,targetRevisions:v};return{catalog:R,preferences:P,connection:{...b,catalogOwner:t}}}function In({catalog:e,preferences:t,connection:n}){let{flags:r,profiles:i,...o}=t,{services:s,inactiveServices:a,owner:c,...u}=e,d=new Map(r.map(p=>[p.id,p])),l=p=>({...p,favorite:!1,lastUsed:0,...d.get(p.id)});return{...u,...o,...n,catalogOwner:c,services:s.map(l),inactiveServices:a?.map(l)}}function Gi(e){return{...In(e),batches:hs(e),releaseJobIds:e.ids}}function Al(e,{catalog:t,preferences:n},r){let i={...n.profiles};/^[a-f0-9]{64}$/.test(t.owner)&&(n.flags.length||n.pinnedProjects?.length)&&(i[t.owner]={flags:n.flags,pinnedProjects:n.pinnedProjects});let o=i[r];delete i[r];let s=o?.flags??[],a=new Map(s.map(c=>[c.id,c]));e.pinnedProjects=o?.pinnedProjects??[];for(let c of[...e.services,...e.inactiveServices??[]]){let u=a.get(c.id);c.favorite=u?.favorite??!1,c.lastUsed=u?.lastUsed??0}return{profiles:i,flags:s}}var lr=e=>!!e&&typeof e=="object"&&!Array.isArray(e),ni=e=>typeof e=="string",Re=e=>typeof e=="string"&&!!e.trim(),qi=e=>Array.isArray(e)&&e.every(ni),Hi=e=>typeof e=="number"&&Number.isSafeInteger(e)&&e>=0,kl=e=>Array.isArray(e)&&e.every(t=>Re(t?.id)&&(t.favorite===void 0||typeof t.favorite=="boolean")&&(t.lastUsed===void 0||Hi(t.lastUsed))),Rl=e=>Array.isArray(e)&&e.every(t=>Re(t?.id)&&Re(t.pipeline)&&ni(t.alias)&&ni(t.repository)&&(t.hiddenSince===void 0||Hi(t.hiddenSince)));function si(e,t){switch(e){case"catalog":{let n=t;return lr(n)&&ni(n.owner)&&Rl(n.services)&&(n.catalogCleared===void 0||n.catalogCleared===!0&&!n.services.length)&&(n.inactiveServices===void 0||Rl(n.inactiveServices))&&Array.isArray(n.projects)&&n.projects.every(r=>Re(r?.cluster)&&Re(r.projectId))&&Array.isArray(n.workloads)&&n.workloads.every(r=>Re(r?.cluster)&&Re(r.name))&&(n.automaticProjects===void 0||qi(n.automaticProjects))}case"connection":{let n=t;return lr(n)&&["pending","online","recovering","login","denied","error"].includes(n.connection)&&Hi(n.lastSync)&&[n.accountSubject,n.accountEpoch,n.accountPageSubject,n.catalogOwner].every(r=>r===void 0||ni(r))}case"preferences":{let n=t;return lr(n)&&gc(n.targetRevisions)&&kl(n.flags)&&(n.pinnedProjects===void 0||qi(n.pinnedProjects))&&(n.submissionVersions===void 0||lr(n.submissionVersions)&&Object.values(n.submissionVersions).every(Hi))&&(n.profiles===void 0||lr(n.profiles)&&Object.values(n.profiles).every(r=>kl(r?.flags)&&qi(r.pinnedProjects)))}case"bindings":{let n=t;return lr(n)&&typeof n.confirm=="boolean"&&(n.settingsRevision===void 0||Hi(n.settingsRevision))&&Array.isArray(n.bindings)&&n.bindings.every(r=>Re(r?.id)&&Re(r.serviceId))&&new Set(n.bindings.map(r=>r.id)).size===n.bindings.length}case"jobs.order":case"batches.order":return Array.isArray(t)&&t.every(n=>Array.isArray(n)&&n.length===2&&Re(n[0])&&ni(n[1]))&&new Set(t.map(n=>n[0])).size===t.length;case"jobs.active":case"jobs.history":return Array.isArray(t)&&t.every(n=>Re(n?.id)&&(Re(n.serviceId)||e==="jobs.active"&&n.serviceId===void 0&&Re(n.binding?.serviceId))&&(e==="jobs.history"?n.phase==="done"||n.phase==="track"&&Re(n.batchId):["check","source","merge","verify","submit","track"].includes(n.phase)));case"batches.active":case"batches.history":return Array.isArray(t)&&t.every(n=>Re(n?.id)&&Array.isArray(n.tasks)&&n.tasks.every(r=>Re(r?.service?.id)&&Object.hasOwn(Jr,r.phase)&&(r.conflictKeys===void 0||qi(r.conflictKeys))));case"ids":return qi(t)&&t.every(Re);case"archive":return ll(t)}}var El=Promise.resolve();function Nc(e){let t=El.then(e);return El=t.then(()=>{},()=>{}),t}var An=["catalog","preferences","connection","batches.active","batches.history","batches.order","ids","archive","bindings","jobs.active","jobs.history","jobs.order"],pr="ks.schema",Oc=["mate","ksRelease"],fr=(e,t)=>"ks."+e+(t?".next":""),En=(e,t)=>fr(t,e.alternate.includes(t)),Ht,ai;function Cl(e){ci(e?.version===1&&Array.isArray(e.alternate)&&e.alternate.every(t=>An.includes(t))&&new Set(e.alternate).size===e.alternate.length&&(e.releaseChanged===void 0||typeof e.releaseChanged=="boolean"))}async function Ol(){let e=(await chrome.storage.local.get(pr))[pr];e!==void 0&&Cl(e);let t=await gl(An.map(r=>{let i=e?.alternate.includes(r)??!1;return{name:r,current:fr(r,i),spare:fr(r,!i)}})),n=e&&await Dc(e,["catalog","connection"]);return{report:t,data:n}}function ws(){if(ai)throw ai.error;ci(Ht)}function ci(e){if(!e)throw new h("\u672C\u5730\u670D\u52A1\u8BB0\u5F55\u6821\u9A8C\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u5199\u5165\uFF0C\u8BF7\u6838\u5BF9\u6269\u5C55\u5B58\u50A8")}function Vi(e,t){if(e===t)return!0;if(!e||!t||typeof e!="object"||typeof t!="object"||Array.isArray(e)!==Array.isArray(t))return!1;let n=Object.entries(e);return n.length===Object.keys(t).length&&n.every(([r,i])=>Object.hasOwn(t,r)&&Vi(i,t[r]))}async function Nl(e){try{await chrome.storage.local.set(e)}catch(t){throw/quota|storage.*full/i.test(String(t))?bc():t}}async function Yi(e){let t=JSON.parse(JSON.stringify(e));await Nl(t),ci(Vi(t,await chrome.storage.local.get(Object.keys(t))))}async function Dl(e){Ht=void 0,await Yi({[pr]:e}),Ht=e}async function ys(e){e.length&&await chrome.storage.local.remove(e).catch(()=>{})}async function Dc(e,t){let n=await chrome.storage.local.get(t.map(r=>En(e,r)));return Object.fromEntries(t.map(r=>{let i=n[En(e,r)];return ci(si(r,i)),[r,i]}))}function yh(e,t,n){if(Vi(t,n))return!0;if(e!=="ks.jobs.active"&&e!=="ks.jobs.history")return!1;let r=i=>Array.isArray(i)&&i.map(o=>({...o,finished:void 0,steps:Array.isArray(o?.steps)?o.steps.map(s=>({...s,at:void 0})):o?.steps}));return Vi(r(t),r(n))}async function Ll(e,t){if(Ht)return;ai=void 0;let n=chrome.storage.local,r=await n.get([pr,...Oc]),i=r[pr];if(i===void 0){let o=await e(r);ci(An.every(d=>si(d,o[d])));let s=Object.fromEntries(An.map(d=>[fr(d,!1),o[d]])),a={version:1,alternate:[]},c=await n.get(An.flatMap(d=>[fr(d,!1),fr(d,!0)])),u=JSON.parse(JSON.stringify(s));ci(Object.entries(c).every(([d,l])=>yh(d,l,u[d])));try{await ur(u,{[pr]:a})}catch(d){if(!(d instanceof h)||d.code!==507)throw d;let l={...o.connection,warning:"\u65E7\u8BB0\u5F55\u5C1A\u672A\u8FC1\u79FB\u3002"+d.message};ai={data:{...o,connection:l},error:d};return}await Yi(u),await Dl(a)}else{Cl(i);let o=An.map(c=>fr(c,!i.alternate.includes(c))),s=typeof n.getKeys=="function"?await n.getKeys():Object.keys(await n.get(o)),a=o.filter(c=>s.includes(c));(a.length||Oc.some(c=>r[c]!==void 0))&&(t(await Dc(i,An)),await ys(a)),Ht=i}await ys(Oc.filter(o=>r[o]!==void 0))}async function vs(e){return ai?structuredClone(Object.fromEntries(e.map(t=>[t,ai.data[t]]))):Dc(Ht,e)}async function Ml(e,t){ws();let n={[En(Ht,"connection")]:e},r={[En(Ht,"catalog")]:t};await ur(n,r),await Yi(n),await Yi(r)}function Cn(e){let t=new Map(Object.entries(e).map(([n,r])=>[n,JSON.stringify(r)]));return n=>Object.fromEntries(Object.entries(n).filter(([r,i])=>{let o=t.get(r);if(o===void 0)return!0;let s=JSON.stringify(i);return o!==s&&!Vi(JSON.parse(o),JSON.parse(s))}))}async function ui(e,t=!1){let n=Object.keys(e),r=Ht;if(!n.length)return;if(ws(),n.length===1){let s=n[0],a={[En(r,s)]:JSON.parse(JSON.stringify(e[s]))};await ur(a),await Nl(a);return}let i={version:1,releaseChanged:t,alternate:An.filter(s=>r.alternate.includes(s)!==n.includes(s))},o=Object.fromEntries(n.map(s=>[En(i,s),e[s]]));await ur(o,{[pr]:i});try{await Yi(o)}catch(s){throw await ys(n.map(a=>En(i,a))),s}await Dl(i),await ys(n.map(s=>En(r,s)))}var Qi=["catalog","preferences","connection"],jl=["batches.active","batches.history","batches.order"],Ul=["bindings","jobs.active","jobs.history","jobs.order"],$l=[...Qi,...jl,"ids"];async function wh(e){let t=e.mate,n=t===void 0?structuredClone(gs):t,r=e.ksRelease,i=r===void 0?{confirm:!0,bindings:[],jobs:[]}:r;if(!n||!Array.isArray(n.projects)||!Array.isArray(n.services)||!Array.isArray(n.workloads)||!Array.isArray(n.batches)||!si("batches.active",n.batches)||new Set(n.batches.map(u=>u.id)).size!==n.batches.length||n.releaseJobIds!==void 0&&(!Array.isArray(n.releaseJobIds)||n.releaseJobIds.some(u=>typeof u!="string"))||!i||typeof i.confirm!="boolean"||!Array.isArray(i.bindings)||!Array.isArray(i.jobs)||new Set(i.jobs.map(u=>u?.id)).size!==i.jobs.length||i.jobs.some(u=>!si(u?.phase==="done"?"jobs.history":"jobs.active",[u])))throw new h("\u65E7\u670D\u52A1\u6216\u53D1\u5E03\u8BB0\u5F55\u635F\u574F\uFF0C\u5DF2\u4FDD\u7559\u539F\u8BB0\u5F55\u5E76\u505C\u6B62\u8FC1\u79FB");let o=qt(n),s={},a=await yc(s,hc([...i.jobs.filter(u=>u.batchId).map(u=>u.id),...n.releaseJobIds??[]],n.batches),[]);Ec(i.jobs,n.batches),i.jobs=ii(i.jobs);let c={...oi(n,o),...Cc(Ac(n.batches),[],o),...Wi(i,[],o),ids:a,archive:s};return Gi(c),Ji(c),c}function ze(e){return Nc(async()=>(await Ll(wh,t=>{Gi(t),Ji(t)}),e()))}async function ue(e){return await vs(e)}function Kl({catalog:e,connection:t}){return z([e,t.accountEpoch,t.lastSync])}function _l(){return Nc(async()=>{let{report:e,data:t}=await Ol();if(!t)return e;let n=t,{accountSubject:r,accountEpoch:i}=n.connection;return r&&i&&n.catalog.owner===r&&B({...n.connection,catalogOwner:n.catalog.owner},{subject:r,epoch:i})&&n.connection.lastSync&&(e.revision=await Kl(n),e.parts[0]?.current!==void 0&&(e.reclaimable=Math.max(0,ds("",n.catalog)-ds("",Sc(n.catalog))))),e})}function Bl(e,t){return ze(async()=>{ws();let n=await ue(["catalog","connection"]),{connection:r,catalog:i}=n;if(!B({...r,catalogOwner:i.owner},e)||!r.lastSync||t!==await Kl(n))throw new h("\u8D26\u53F7\u6216\u76EE\u5F55\u5FEB\u7167\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u5B58\u50A8\u7528\u91CF\u540E\u91CD\u65B0\u786E\u8BA4",409);await Ml({...r,accountEpoch:crypto.randomUUID(),lastSync:0,warning:""},Sc(i))})}function X(){return ze(async()=>{let{connection:e}=await ue(["connection"]);return e.catalogOwner===void 0&&(e.catalogOwner=(await ue(["catalog"])).catalog.owner),e})}function Xi(e,t,n){if(n!==void 0&&(!n||e.accountEpoch!==n||t===void 0))return"changed";if(t===void 0)return"current";let{accountSubject:r,accountPageSubject:i,connection:o}=e;return typeof t!="string"||t&&!/^[a-f0-9]{64}$/.test(t)||t!==(r||i||"")||i&&i!==t||o!=="online"&&o!=="denied"?"changed":t&&r!==""?"current":"readonly"}function bs(e,t){qt(e)!==t&&("catalogCleared"in e&&delete e.catalogCleared,e.services=[],e.projects=[],e.automaticProjects=[],e.pinnedProjects=[],e.inactiveServices=[],e.workloads=[],e.warning=e.connection==="denied"?"\u5F53\u524D\u8D26\u53F7\u6CA1\u6709\u5DF2\u914D\u7F6E\u9879\u76EE\u7684\u76EE\u5F55\u6743\u9650\uFF0C\u8BF7\u6838\u5BF9\u9879\u76EE\u6743\u9650\u3002":"",e.lastSync=0)}function On(){return ze(async()=>{let e=await ue(Qi);return{state:{...In(e),batches:[]},catalogOwner:e.catalog.owner}})}async function Ss(){let{state:e,catalogOwner:t}=await On();return bs(e,t),e}function Wt(e=!1){return ze(async()=>{let t=await ue($l),n=Gi(t);if(e){let r=qt(n),i=Tn(t["batches.order"],r);n.batches=n.batches.filter(o=>i.has(o.id))}return bs(n,t.catalog.owner),n})}function Fl(){return ze(async()=>{let e=await ue([...Qi,"batches.active","jobs.active"]),t={...In(e),batches:e["batches.active"],jobs:e["jobs.active"]};return bs(t,e.catalog.owner),t})}function B(e,t){return e.connection==="online"&&!!t.epoch&&e.accountEpoch===t.epoch&&/^[a-f0-9]{64}$/.test(t.subject)&&e.accountSubject===t.subject&&(!e.accountPageSubject||e.accountPageSubject===t.subject)&&e.catalogOwner===t.subject}function re(e,t,n){return ze(async()=>{let r=e==="job"?"jobs.order":"batches.order",{connection:i,[r]:o}=await ue(["connection",r]);i.catalogOwner===void 0&&(i.catalogOwner=(await ue(["catalog"])).catalog.owner);let s=o.filter(([a])=>a===t);return B(i,n)&&s.length===1&&s[0][1]===n.subject})}function zl(e,t){return ze(async()=>{let n=await ue(["connection","jobs.order","jobs.active","jobs.history"]);if(!B(n.connection,t))return;let r=Tn(n["jobs.order"],t.subject),i=[...n["jobs.active"],...n["jobs.history"]].filter(o=>o.batchId===e&&r.has(o.id));return i.length===1?i[0].id:void 0})}function ks(){return ze(async()=>{let e=await ue(["connection","batches.order","jobs.order"]),{connection:t}=e;t.catalogOwner===void 0&&(t.catalogOwner=(await ue(["catalog"])).catalog.owner);let n=t.accountSubject??"";if(B(t,{subject:n,epoch:t.accountEpoch??""}))return{jobs:Tn(e["jobs.order"],n),batches:Tn(e["batches.order"],n)}})}function ql(){return ze(async()=>{let e=await ue([...Qi,"batches.active","batches.order"]),t={...In(e),batches:[]},n=t.accountSubject;if(n&&t.accountEpoch&&B(t,{subject:n,epoch:t.accountEpoch})){let r=Tn(e["batches.order"],n);t.batches=e["batches.active"].filter(i=>r.has(i.id))}return bs(t,e.catalog.owner),t})}function Nn(e,t){return ze(async()=>{let n=await ue(Qi),r={...In(n),batches:[]};if(t==="favorite"&&qt(r)!==n.catalog.owner)throw new h("\u8D26\u53F7\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u65B0\u6536\u85CF",409);let i=Cn(oi(r,n.catalog.owner,n.preferences));e(r);let o=t==="sync"&&r.connection==="online"&&r.lastSync!==n.connection.lastSync;o&&"catalogCleared"in r&&delete r.catalogCleared;let s=o?qt(r):n.catalog.owner,a=s===n.catalog.owner?n.preferences:Al(r,n,s);if(o&&s===n.catalog.owner){let c=new Set([...n.catalog.services,...n.catalog.inactiveServices??[]].map(d=>d.id)),u=new Map(a.flags.map(d=>[d.id,d]));for(let d of r.services){let l=u.get(d.id);l&&!c.has(d.id)&&(d.favorite=l.favorite,d.lastUsed=l.lastUsed)}}o&&r.inactiveServices?.length&&(r.inactiveServices=await yl(r.inactiveServices,n.preferences,()=>ue(["bindings","jobs.active","batches.active"]))),await ui(i(oi(r,s,a)))})}async function Hl(e,t,n){let r=Ac(e),i=Cc(r,t,n);if(r.length!==e.length){let o=e.filter(s=>s.releaseJobId&&!r.includes(s));if(o.length){let s=await ue(Ul),a=Ji(s),c=Cn(s);Ec(a.jobs,e,new Set(o.map(u=>u.releaseJobId))),a.jobs=ii(a.jobs),Object.assign(i,c(Wi(a,s["jobs.order"],n)))}}return i}function Rs(e,t){return ze(async()=>{let n;if(t){let{connection:l,"batches.order":p}=await ue(["connection","batches.order"]);if(n=Tn(p,t.subject),l.catalogOwner===void 0&&(l.catalogOwner=(await ue(["catalog"])).catalog.owner),!B(l,t))return}let r=await ue(["batches.active"]),i=r["batches.active"],o=Cn(r),s=di(i);if(e(n?i.filter(l=>n.has(l.id)):i),i.every(ri))return ui(o(r));let a=await ue(["batches.order","batches.history","connection"]),c=hs({...r,...a}),u=Cn(a),d=await Hl(c,a["batches.order"],qt(a.connection));await ui(u(d),s!==di(i))})}function li(e){return ze(async()=>{let t=await ue($l),n=Gi(t),r=Cn({...t,...oi(n,t.catalog.owner,t.preferences)}),i=di(n.batches),o=new Set(t.ids),s=new Map(n.batches.map(p=>[p.id,p.releaseJobId]));e(n);let a=qt(n);Il(n,n.batches.filter(p=>!s.has(p.id)));let c=n.batches.filter(p=>p.releaseJobId&&s.get(p.id)!==p.releaseJobId),u=c.map(p=>p.releaseJobId);if(u.some(p=>o.has(p))||new Set(u).size!==u.length)throw new h("\u8BE5\u4E00\u952E\u4EFB\u52A1\u5DF2\u6709\u6279\u6B21\uFF0C\u8BF7\u67E5\u8BE2\u539F\u4EFB\u52A1",409);let d=hc([...o,...n.releaseJobIds??[]],c),l=await Hl(n.batches,t["batches.order"],a);if(d.length!==o.size){let{archive:p}=await ue(["archive"]),f=Cn({archive:p});l.ids=await yc(p,d,d.filter(m=>!o.has(m))),Object.assign(l,f({archive:p}))}await ui(r({...l,...oi(n,t.catalog.owner,t.preferences)}),i!==di(n.batches))})}function Lc(){return ze(async()=>(await ue(["jobs.active"]))["jobs.active"])}function Mc(e,t){return ze(async()=>{let n=await ue([...Ul,...jl,"connection"]),r=Ji(n),i=qt(n.connection),o=Cn(Wi(r,n["jobs.order"],i)),s=Xi(n.connection,t),a=await e(r,hs(n),s==="current"?Tn(n["jobs.order"],i):new Set,s);r.jobs=ii(r.jobs);let c=new Set(n["jobs.order"].map(([l])=>l)),u=r.jobs.filter(l=>l.phase==="check"&&l.status==="running"&&!c.has(l.id)),d=u.length?await ue(["preferences"]):void 0;if(d)for(let l of u)l.targetRevision=cs(d.preferences,l);return await ui({...o(Wi(r,n["jobs.order"],i)),...d}),a})}function di(e){return JSON.stringify(e.filter(t=>t.releaseJobId))}function Wl(e){let t=e["ks.schema"];return t?t.newValue?.releaseChanged===!0:e.mate?.newValue?.batches?.some(r=>r.releaseJobId)?!0:Object.entries(e).some(([r,i])=>/^ks\.batches\.(active|history)(\.next)?$/.test(r)&&Array.isArray(i.oldValue)&&Array.isArray(i.newValue)&&di(i.oldValue)!==di(i.newValue))}var Zi=()=>new h("\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u76EE\u5F55\u5E76\u786E\u8BA4",409);function Me(e,t){return e.accountEpoch===t.accountEpoch&&e.accountSubject===t.accountSubject&&e.accountPageSubject===t.accountPageSubject&&e.connection===t.connection&&e.lastSync===t.lastSync}function mr(e){e.accountEpoch=crypto.randomUUID(),delete e.revokedServices,delete e.accountSubject,delete e.accountPageSubject}function Jl(e,t){(e.accountSubject!==void 0&&e.accountSubject!==t||e.accountPageSubject&&e.accountPageSubject!==t)&&mr(e),e.accountSubject=t,e.accountEpoch??=crypto.randomUUID(),t&&delete e.accountPageSubject}function Jt(e){mr(e),e.connection="pending",e.warning="\u8D26\u53F7\u5DF2\u53D8\u5316\uFF0C\u8BF7\u540C\u6B65\u5F53\u524D\u8D26\u53F7\u7684\u670D\u52A1\u76EE\u5F55"}function jc(e,t,n){return!t||t!==(e.accountSubject||e.accountPageSubject)?!1:e.connection!=="online"?!0:n?e.accountSubject==="":e.accountSubject===t}async function Uc(e,t,n=!1){if(e&&!/^[a-f0-9]{64}$/.test(e))throw Zi();await Nn(r=>{if(r.accountEpoch!==t||jc(r,e,n))return;(r.accountSubject||r.accountPageSubject||e&&r.connection==="online")&&Jt(r),!r.accountSubject&&e&&(r.accountPageSubject=e)})}async function xs(e){let t=await X();if(t.accountEpoch!==e||!t.accountSubject)return;let n=await Kr().catch(()=>{});await Nn(r=>{Me(t,r)&&(n!==t.accountSubject?Jt(r):r.accountEpoch=crypto.randomUUID())})}async function _(e,t){let n=()=>{e!==void 0&&Se(e)};n();let r=await X();if(n(),r.connection!=="online"||t&&!B(r,t))throw Zi();let i;try{i=await Kr(e)}catch(a){throw n(),a instanceof h&&[401,403].includes(a.code)&&r.accountSubject&&await Nn(c=>{n(),Me(c,r)&&Jt(c)}),a}if(n(),i!==(r.accountSubject||""))throw await Nn(a=>{n(),Me(a,r)&&Jt(a)}),Zi();if(!i)throw new h("\u65E0\u6CD5\u786E\u8BA4\u767B\u5F55\u8D26\u53F7\uFF0C\u4EC5\u53EF\u53EA\u8BFB\u67E5\u770B\uFF0C\u8BF7\u5728\u539F\u751F\u9875\u9762\u8FD0\u884C",403);let o={subject:i,epoch:r.accountEpoch??""},s=await X();if(n(),!Me(r,s)||!B(s,o))throw Zi();return o}async function Gl(e,t,n){await Nn(r=>{B(r,e)&&((r.revokedServices??={})[t]=crypto.randomUUID())}),await _(n,e)}async function je(e,t){let n=await X();if(!B(n,e))throw Zi();let r=n.revokedServices?.[t];return z([e.subject,e.epoch,"direct",...r?[t,r]:[]])}async function gr(e,t,n){try{let r=await _(void 0,n);return await re(e,t,r)}catch{return!1}}var pi,fi=new Set;function $c(e){for(let t of fi)t(e)}function Ps(){let e=pi;if(!e?.counts)return $c();!fi.size||e.checking||(e.checking=!0,X().then(t=>{e.checking=!1,e===pi&&$c(Me(t,e.session)?e.counts:void 0)},()=>{e.checking=!1,e===pi&&$c()}))}function Yl(e){let t={session:e};return pi=t,Ps(),n=>{pi===t&&(n?t.counts=n:pi=void 0,Ps())}}function Vl(e,t){t==="local"&&("ks.connection"in e||"ks.connection.next"in e)&&Ps()}function Ql(e){return fi.size||chrome.storage.onChanged?.addListener(Vl),fi.add(e),Ps(),()=>{fi.delete(e),fi.size||chrome.storage.onChanged?.removeListener?.(Vl)}}async function Kc(){let e=await chrome.windows.getLastFocused({windowTypes:["normal"]}).catch(()=>{});return e?.type==="normal"?e:void 0}async function Xl(e,t=!0){if(e!==xe&&!e.startsWith(xe+"/"))throw new h("\u8BF7\u4F7F\u7528\u5DF2\u914D\u7F6E\u7684 KubeSphere \u63A7\u5236\u53F0\u5730\u5740",400);let n=await Kc();if(n?.id===void 0){if(!t)throw new h("\u8BF7\u5148\u6253\u5F00\u666E\u901A Chrome \u7A97\u53E3\uFF0C\u518D\u6838\u5BF9\u6D41\u6C34\u7EBF\u8FD0\u884C\u6743\u9650",403);let o=(await chrome.windows.create({type:"normal",focused:!0,url:e}))?.tabs?.[0];if(!o)throw new h("\u65E0\u6CD5\u83B7\u53D6\u65B0\u6253\u5F00\u7684 KubeSphere \u63A7\u5236\u53F0\u6807\u7B7E\u9875");return o}let r=await chrome.tabs.create({windowId:n.id,url:e,active:t});return t&&!n.focused&&await chrome.windows.update(n.id,{focused:!0,...n.state==="minimized"&&{state:"normal"}}),r}function Ts(e){if(!e?.startsWith(xe+"/"))return!1;let{pathname:t,hash:n}=new URL(e);return/^\/login\/?$/i.test(t)||/^#\/login(?:[/?]|$)/i.test(n)}async function Bc(){let e=await Kc();return e?.id===void 0||e.state==="minimized"?void 0:(await chrome.tabs.query({active:!0,windowId:e.id,url:xe+"/*"})).find(n=>Ts(n.url))}var _c;function ef(){return _c??=vh().finally(()=>{_c=void 0}),_c}function Zl(e){return Di(e,{action:"ks-login-ready"},1e3).catch(()=>!1)}async function vh(){let e=await Bc(),t=e?.id;if(e&&t!==void 0&&await Zl(t)?await chrome.windows.update(e.windowId,{focused:!0}):t=(await Xl(xe+"/")).id,t===void 0)throw new h("\u65E0\u6CD5\u6253\u5F00 KubeSphere \u767B\u5F55\u9875\uFF0C\u8BF7\u4ECE\u63A7\u5236\u53F0\u767B\u5F55");let n=Date.now()+I.loginEntryWait;for(;Date.now()<n;){let r=await chrome.tabs.get(t).catch(()=>{});if(!r||!r.active)return"closed";if(r.status==="complete"&&!r.pendingUrl&&r.url?.startsWith(xe+"/")&&await Zl(t)){if(!Ts(r.url)&&new URL(r.url).pathname!=="/")return"console";let i=await Di(t,{action:"ks-dingtalk"},2e3).catch(()=>{});if(i!=="waiting")return i??"manual"}await new Promise(i=>setTimeout(i,250))}return"manual"}var Fc=new Map,tf=200;function of(e){let t=Date.now(),n=o=>Number.isSafeInteger(o)&&o>t-se.historyMs&&o<=t,r=e.keepAliveResult;r&&!n(r.at)&&delete e.keepAliveResult;let i=e.keepAliveRetry;if(i&&(!e.keepAlive.enabled||!n(i.startedAt)||!Number.isSafeInteger(i.nextAt)||i.nextAt<i.startedAt||i.nextAt>t+Math.max(...se.retryDelaysMs)||!Array.isArray(i.responses)||!i.responses.length||i.responses.length>se.retryDelaysMs.length||!i.responses.every(o=>typeof o=="string")||!["timer","startup","wake"].includes(i.source))&&delete e.keepAliveRetry,Array.isArray(e.keepAliveHistory)?e.keepAliveHistory=e.keepAliveHistory.filter(o=>n(o?.at)):e.keepAliveHistory=r&&n(r.at)?[{source:"legacy",at:r.at,status:r.status}]:[],e.connection==="recovering"){let o=he(e);(!e.keepAlive.enabled||!o?.nextAt||!bh(o))&&Dn(e,"\u4F1A\u8BDD\u590D\u6838\u5DF2\u4E2D\u65AD\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5\u6216\u767B\u5F55 KubeSphere")}}function bh(e){let t=e.nextAt;return!t||!Number.isSafeInteger(t)||t<=e.at?!1:se.recoveryOffsetsMs.some(r=>e.at+r===t)?!0:[e.networkRetries,e.directoryRetries].some(r=>r&&Number.isInteger(r)&&r>0&&r<=se.retryDelaysMs.length)&&t<=Date.now()+Math.max(...se.retryDelaysMs)}function he(e){if(e.connection==="recovering")return e.keepAliveHistory?.find(t=>t.status==="recovering")}function qc(e,t,n,r){delete t.nextAt,t.status=n,t.reason=r,t.durationMs=Math.max(0,Date.now()-t.at),n==="recovered"&&(t.recoveredAt=e.lastSync),e.keepAliveResult?.status==="recovering"&&e.keepAliveResult.at===t.at&&(e.keepAliveResult={at:Date.now(),status:n})}function Dn(e,t){let n=he(e);n&&qc(e,n,"login",t),e.connection="login",e.warning="\u8BF7\u767B\u5F55 KubeSphere\uFF0C\u767B\u5F55\u540E\u5C06\u81EA\u52A8\u540C\u6B65\u670D\u52A1\u3002"}function eo(e,t){let n=he(e);if(!n)return;if(t!=="denied"){let s=t==="network"?"networkRetries":"directoryRetries",a=n[s]??0,c=se.retryDelaysMs[a];if(c!==void 0){n[s]=a+1,n.nextAt=Date.now()+c,n.reason=t==="network"?"\u65E0\u6CD5\u6838\u5B9E\u767B\u5F55\u72B6\u6001\uFF0C\u7A0D\u540E\u518D\u8BD5":"\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\u9879\u76EE\u76EE\u5F55\uFF0C\u7A0D\u540E\u518D\u8BD5";return}}let r=t==="denied",i=r?"\u767B\u5F55\u6709\u6548\uFF0C\u5F53\u524D\u8D26\u53F7\u6CA1\u6709\u5DF2\u914D\u7F6E\u9879\u76EE\u7684\u76EE\u5F55\u6743\u9650\u3002":"\u7F51\u7EDC\u6216\u76EE\u5F55\u8BFB\u53D6\u5F02\u5E38\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0\u3002",o=r?"denied":"error";qc(e,n,o,i),e.warning=i,e.connection=o}function sf(e,t,n){if(e.connection!=="recovering")return"stale";let r=he(e);if(!r||r.at!==t)return"stale";let i=(r.retryCount??0)+1,o=[...r.responses??[r.response??"\u672A\u627E\u5230\u4F1A\u8BDD\u4EE4\u724C"],n.response];if(r.retryCount=i,r.responses=o,n.valid)return"ok";if(n.failure==="revoked"){let s=se.recoveryOffsetsMs.find((a,c)=>c>=i&&r.at+a>Date.now());return s!==void 0?(r.nextAt=r.at+s,r.reason="\u670D\u52A1\u7AEF\u6682\u65F6\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u6B63\u5728\u7B49\u5F85\u63A7\u5236\u53F0\u6062\u590D","retry"):(Dn(e,n.reason),"expired")}return n.expired?(Dn(e,n.reason),"expired"):(eo(e,"network"),"retry")}function af(e){let t=he(e);if(t)qc(e,t,"recovered","\u6B64\u524D\u670D\u52A1\u7AEF\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u73B0\u5DF2\u91CD\u65B0\u540C\u6B65\u670D\u52A1");else if(e.connection==="login"||e.connection==="error"){let n=e.connection==="login"?"login":"uncertain",r=e.keepAliveHistory?.find(i=>i.status===n);r&&!r.recoveredAt&&r.at<=e.lastSync&&(r.recoveredAt=e.lastSync),e.keepAliveResult?.status===n&&(e.keepAliveResult={at:e.lastSync,status:"recovered"})}}function Ln(e,t){if(he(e)||(t.status==="recovering"&&(e.keepAlive.enabled&&e.connection!=="login"?(delete e.keepAliveRetry,e.connection="recovering",e.warning="\u6B63\u5728\u590D\u6838 KubeSphere \u4F1A\u8BDD\uFF0C\u6682\u65F6\u65E0\u6CD5\u63D0\u4EA4\u90E8\u7F72\u6216\u6253\u5305\u3002\u5DF2\u63D0\u4EA4\u7684\u4EFB\u52A1\u4F1A\u4FDD\u7559\u3002",t.nextAt=t.at+se.recoveryOffsetsMs[0],t.responses??=[t.response??"\u672A\u627E\u5230\u4F1A\u8BDD\u4EE4\u724C"],t.retryCount??=0,t.reason="\u670D\u52A1\u7AEF\u6682\u65F6\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u6B63\u5728\u7B49\u5F85\u63A7\u5236\u53F0\u6062\u590D"):t.status="login"),t.status==="login"&&Dn(e,t.reason??"\u767B\u5F55\u5DF2\u5931\u6548"),!e.keepAlive.enabled))return;let n=e.keepAliveHistory??=[];if(!(t.status!=="recovering"&&n.some(r=>!r.recoveredAt&&t.at-r.at<6e4&&r.source===t.source&&r.status===t.status&&r.response===t.response&&r.reason===t.reason))&&(n.unshift(t),n.length>tf)){let r=n.slice(0,tf),i=n.find(o=>o.status==="recovering");i&&!r.includes(i)&&(r[r.length-1]=i),e.keepAliveHistory=r}}function nf(e){switch(e.issue){case"redirect":return"\u91CD\u5B9A\u5411";case"html":return"\u8FD4\u56DE\u7F51\u9875";case"invalid":return"\u683C\u5F0F\u5F02\u5E38";case"network":return"\u7F51\u7EDC\u5F02\u5E38";case"timeout":return"\u8D85\u65F6"}return!Number.isInteger(e.status)||e.status<100||e.status>599?"\u65E0\u6709\u6548\u72B6\u6001\u7801":(e.issue==="business"?"\u63A5\u53E3 ":"HTTP ")+e.status}function zc(e){return e.issue==="redirect"||e.issue==="html"}function rf(e){switch(e){case"expired":return"JWT \u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere";case"revoked":return"\u670D\u52A1\u7AEF\u5DF2\u627E\u4E0D\u5230\u4F1A\u8BDD\u4EE4\u724C\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere";case"grant":return"\u670D\u52A1\u7AEF\u62D2\u7EDD\u7EED\u7B7E\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55 KubeSphere"}}async function Sh(e){let t=await Ho("/oauth/userinfo"),n=nf(t),r=t.status>=200&&t.status<300,i=r?await jt(t.data):void 0,o=!!i;if(e&&(zc(t)||t.status===404||r&&!o)){let c=await Zd(e),u=!!c.authFailure||c.status===401&&!zc(c),d=c.authFailure?rf(c.authFailure):c.valid?"\u5DF2\u901A\u8FC7\u9879\u76EE\u63A5\u53E3\u786E\u8BA4\u767B\u5F55\u72B6\u6001":u?"\u9879\u76EE\u63A5\u53E3\u786E\u8BA4\u9700\u8981\u767B\u5F55":"\u9879\u76EE\u63A5\u53E3\u672A\u80FD\u786E\u8BA4\u767B\u5F55\u72B6\u6001";return{valid:c.valid,expired:u,failure:c.authFailure,denied:c.status===403,response:n+" \u2192 \u9879\u76EE "+nf(c),reason:d}}let s=!!t.authFailure||t.status===401&&!zc(t),a="\u8EAB\u4EFD\u63A5\u53E3\u672A\u80FD\u786E\u8BA4\u767B\u5F55\u72B6\u6001";return o?a="\u8EAB\u4EFD\u590D\u6838\u901A\u8FC7":t.authFailure?a=rf(t.authFailure):s?a="\u8EAB\u4EFD\u63A5\u53E3\u786E\u8BA4\u9700\u8981\u767B\u5F55":r&&(a="\u8EAB\u4EFD\u54CD\u5E94\u7F3A\u5C11\u6709\u6548\u7528\u6237\u6807\u8BC6"),{subject:i,valid:o,expired:s,failure:t.authFailure,denied:t.status===403,response:n,reason:a}}function Is(e,t){let n=JSON.stringify([e?.cluster,e?.projectId,t]),r=Fc.get(n);if(r)return r;let i=Sh(e).finally(()=>Fc.delete(n));return Fc.set(n,i),i}async function As(e,t,n){let r=await Is(t,n),i=e==="console",o=i&&r.denied;return{event:{at:Date.now(),source:e,status:o?"login":kh(r),response:r.response,reason:o?"\u63A7\u5236\u53F0\u663E\u793A\u767B\u5F55\u9875\uFF0C\u8EAB\u4EFD\u63A5\u53E3\u62D2\u7EDD\u8BBF\u95EE":(i?"\u68C0\u6D4B\u5230\u767B\u5F55\u9875\uFF0C":"\u8BF7\u6C42\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C")+r.reason},identity:r}}function kh(e){return e.valid?"ok":e.failure==="revoked"?"recovering":e.expired?"login":"error"}async function*Mn(e,t,n){let r=new Set,i=new Set,o,s=0,a=!1,c=()=>new h("\u5B9E\u4F8B\u5206\u9875\u91CD\u590D\u3001\u53D8\u5316\u6216\u4E0D\u5B8C\u6574\uFF0C\u65E0\u6CD5\u786E\u8BA4\u5168\u90E8\u526F\u672C",422);for(let u=1;u<=500;u++){if(Date.now()>=t)throw new h("\u6838\u5BF9\u5B9E\u4F8B\u8D85\u65F6",408);let d=w(await _e({path:e+"&page="+u+"&limit="+I.pageSize,deadline:t},void 0,n)),l=d.items,p=d.totalItems,f=typeof p=="string"&&/^\d+$/.test(p)?Number(p):p;if(!Array.isArray(l)||l.length>I.pageSize||f!=null&&(typeof f!="number"||!Number.isSafeInteger(f)||f<0))throw c();if(u===1)o=f??void 0,s=l.length;else if((f??void 0)!==o||l.length>s||a&&l.length)throw c();if(o!==void 0&&l.length!==Math.min(s,o-i.size))throw c();if(!l.length){if(o!==void 0&&i.size!==o)throw c();return}a=l.length<s;for(let m of l){let g=w(m),y=w(g.metadata),v=N(y.uid),b=N(y.name);if(!v||!b||i.has(v)||r.has(b))throw c();i.add(v),r.add(b),yield g}if(o===i.size)return}throw c()}var Hc=e=>Array.isArray(e)?e.map(w):[],Rh={PodScheduled:"\u5B9E\u4F8B\u8FD8\u672A\u5206\u914D\u8282\u70B9",PodReadyToStartContainers:"\u5BB9\u5668\u8FD0\u884C\u73AF\u5883\u672A\u5C31\u7EEA",Initialized:"\u521D\u59CB\u5316\u672A\u5B8C\u6210",ContainersReady:"\u5BB9\u5668\u672A\u5C31\u7EEA"};function Ce(e,t=!1){return{readiness:"unknown",reason:e,transient:t}}function Wc(e){return{readiness:"conflict",reason:e,transient:!1}}function Gt(e){return{readiness:"conflict",reason:"\u5C31\u7EEA\u6761\u4EF6\u4E0E\u5BB9\u5668\u72B6\u6001\u77DB\u76FE\uFF0C"+e,transient:!0}}function xh(e,t,n){let r=w(e.state);if(t&&!n){if(r.waiting!=null||r.running!=null)return Gt("\u521D\u59CB\u5316\u5BB9\u5668\u5C1A\u672A\u5B8C\u6210");let o=w(r.terminated).exitCode;return Number.isSafeInteger(o)?o!==0?Gt("\u521D\u59CB\u5316\u5BB9\u5668\u6267\u884C\u5931\u8D25"):void 0:Ce("\u521D\u59CB\u5316\u5BB9\u5668\u7F3A\u5C11\u9000\u51FA\u7801")}let i=t?"\u8F85\u52A9\u5BB9\u5668":"\u4E1A\u52A1\u5BB9\u5668";if(r.terminated!=null)return Gt(i+"\u5DF2\u9000\u51FA");if(r.waiting!=null)return Gt(i+(w(r.waiting).reason==="CrashLoopBackOff"?"\u53CD\u590D\u91CD\u542F":"\u6B63\u5728\u7B49\u5F85"));if(e.started===!1||e.ready===!1)return Gt(i+"\u672A\u5C31\u7EEA");if(e.started!==void 0&&e.started!==!0||e.ready!==!0||r.running!==w(r.running))return Ce(i+"\u7F3A\u5C11\u8FD0\u884C\u6216\u5C31\u7EEA\u4FE1\u606F")}function cf(e,t,n,r,i){let o=n?e.initContainers:e.containers,s=Hc(o);if(o!==void 0&&(!Array.isArray(o)||!n&&!s.length))return Ce("\u5BB9\u5668\u58F0\u660E\u4E0D\u5B8C\u6574");let a=new Map(s.map(u=>[u.name,u.restartPolicy]));if(a.size!==s.length||s.some(u=>!A(u.name)))return Ce("\u5BB9\u5668\u540D\u79F0\u65E0\u6548\u6216\u91CD\u590D");if(i)if(n)for(let u of i.initContainers){if(a.has(u.name)&&a.get(u.name)!==u.restartPolicy)return Ce("\u521D\u59CB\u5316\u5BB9\u5668\u91CD\u542F\u7B56\u7565\u4E0D\u4E00\u81F4");a.set(u.name,u.restartPolicy)}else for(let u of i.containers)a.set(u,void 0);let c=n?t.initContainerStatuses:t.containerStatuses;if(!(c===void 0&&(n?!a.size:!i))){if(!Array.isArray(c))return Ce("\u5BB9\u5668\u72B6\u6001\u4E0D\u5B8C\u6574");for(let u of Hc(c)){if(!A(u.name))return Ce("\u5BB9\u5668\u540D\u79F0\u65E0\u6548");if(r.has(u.name))return i?Wc("\u5BB9\u5668\u72B6\u6001\u91CD\u590D"):Ce("\u5BB9\u5668\u72B6\u6001\u91CD\u590D");if((n||o!==void 0)&&!a.has(u.name))return Ce("\u5BB9\u5668\u72B6\u6001\u65E0\u6CD5\u552F\u4E00\u5BF9\u5E94\u58F0\u660E");r.add(u.name);let d=a.get(u.name);if(n&&d!==void 0&&d!=="Always")return Ce("\u521D\u59CB\u5316\u5BB9\u5668\u91CD\u542F\u7B56\u7565\u672A\u77E5");a.delete(u.name);let l=xh(u,n,d==="Always");if(l)return l}if(a.size||!n&&!c.length)return Ce("\u5BB9\u5668\u72B6\u6001\u4E0D\u5B8C\u6574")}}function Es(e,t){let n=w(e.metadata);if(n.deletionTimestamp!=null)return{readiness:"deleting"};let r=w(e.status),i=Hc(r.conditions),o=i.filter(l=>l.type==="Ready");if(o.length>1)return Wc("Ready \u6761\u4EF6\u91CD\u590D");let s=[n.generation,r.observedGeneration,o[0]?.observedGeneration],a=Object.entries(Rh).map(([l,p])=>({reason:p,matches:i.filter(f=>f.type===l)}));for(let{matches:l}of a){if(l.length>1)return Wc("\u5B9E\u4F8B\u6761\u4EF6\u91CD\u590D");s.push(l[0]?.observedGeneration)}let c=s.filter(l=>l!==void 0);if(c.some(l=>typeof l!="number"||!Number.isSafeInteger(l)||l<=0||l!==c[0]))return Ce("\u5B9E\u4F8B\u914D\u7F6E\u4E0E\u5C31\u7EEA\u72B6\u6001\u7684\u4EE3\u6B21\u4E0D\u7B26",!0);if(o[0]?.status==="False")return{readiness:"unready"};if(o[0]?.status!=="True")return Ce(o.length?"Ready \u6761\u4EF6\u672A\u77E5":"\u7F3A\u5C11 Ready \u6761\u4EF6\uFF0C\u5B9E\u4F8B\u72B6\u6001\u672A\u77E5",!!o.length);if(r.phase==="Failed")return Gt("\u5B9E\u4F8B\u8FD0\u884C\u5931\u8D25");if(r.phase==="Succeeded")return Gt("\u5B9E\u4F8B\u5DF2\u7ED3\u675F");if(r.phase==="Pending")return Gt("\u5B9E\u4F8B\u5C1A\u672A\u8FD0\u884C");if((t||r.phase!==void 0)&&r.phase!=="Running")return Ce("\u5B9E\u4F8B\u8FD0\u884C\u9636\u6BB5\u672A\u77E5",!0);for(let{matches:l,reason:p}of a)if(l.length){if(l[0]?.status==="False")return Gt(p);if(l[0]?.status!=="True")return Ce("\u5B9E\u4F8B\u542F\u52A8\u6216\u5BB9\u5668\u5C31\u7EEA\u6761\u4EF6\u672A\u77E5",!0)}let u=w(e.spec);if(e.spec!==void 0&&e.spec!==u)return Ce("\u5BB9\u5668\u58F0\u660E\u4E0D\u5B8C\u6574");let d=new Set;return cf(u,r,!1,d,t)??cf(u,r,!0,d,t)??{readiness:"ready"}}function uf(e,t){let n=Array.isArray(e.conditions)?e.conditions.map(w):[];return Number.isSafeInteger(t)&&t>0&&e.replicas===t&&e.updatedReplicas===t&&e.readyReplicas===t&&e.availableReplicas===t&&(e.terminatingReplicas??0)===0&&(e.unavailableReplicas??0)===0&&!n.some(r=>r.type==="ReplicaFailure"&&r.status==="True"||(r.type==="Available"||r.type==="Progressing")&&r.status==="False")}var jn=[ye,$,q];function df(e){if(!jn.includes(e))throw new h("\u53EA\u652F\u6301\u67E5\u770B\u5DF2\u914D\u7F6E\u96C6\u7FA4\u7684\u90E8\u7F72",400)}function Ph(e){return df(e),"/kapis/clusters/"+e+"/resources.kubesphere.io/v1alpha3/"}function lf(e){return A(e)&&e.length<=63&&!e.includes(".")}function Jc(e){if(e.kind!=="deployments"||!lf(e.namespace)||!A(e.name))throw new h("\u90E8\u7F72\u540D\u79F0\u3001\u7C7B\u578B\u6216\u547D\u540D\u7A7A\u95F4\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u5DE5\u4F5C\u8D1F\u8F7D",400);return Ph(e.cluster)+"namespaces/"+e.namespace+"/"}function Vt(e){return typeof e=="number"&&Number.isSafeInteger(e)&&e>=0?e:void 0}function Yt(e){return Array.isArray(e)?e.map(w):[]}function Cs(e){let{name:t,image:n}=e;if(A(t)&&typeof n=="string"&&/^[a-z0-9._:/-]+(?:@sha\d+:[a-f0-9]+)?$/i.test(n))return{container:t,image:n}}function Gc(e){let t=N(w(e.annotations)["kubectl.kubernetes.io/restartedAt"]);if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)$/.test(t))return;let n=Date.parse(t);if(Number.isFinite(n))return n}function ff(e,t){let n=w(e.metadata),{namespace:r,name:i}=n;if(!lf(r)||!A(i)||e.kind!==void 0&&e.kind!=="Deployment"||n.clusterName&&n.clusterName!==t)throw new h("\u63A7\u5236\u53F0\u8FD4\u56DE\u7684\u90E8\u7F72\u6807\u8BC6\u65E0\u6548\uFF0C\u8BF7\u6838\u5BF9\u96C6\u7FA4\u548C\u547D\u540D\u7A7A\u95F4",502);let o=w(e.spec),s=w(e.status),a=Yt(w(w(o.template).spec).containers),c=Vt(o.replicas),u={cluster:t,namespace:r,name:i,kind:"deployments",uid:N(n.uid),desired:c,images:a.flatMap(x=>Cs(x)??[]),invalidTemplate:a.some(x=>!Cs(x))||new Set(a.map(x=>x.name)).size!==a.length,phase:o.paused===!0?"paused":"unknown",shortage:!1,observedAt:Date.now()},d=Vt(n.generation),l=Vt(s.observedGeneration);if(!d||l===void 0||l>d||n.deletionTimestamp!=null)return u;if(u.generation=d,l<d)return o.paused!==!0&&(u.phase="waiting"),u;let p=Vt(s.replicas);u.ready=Vt(s.readyReplicas),u.available=Vt(s.availableReplicas),u.updated=Vt(s.updatedReplicas);let{ready:f,available:m,updated:g}=u,y=Yt(s.conditions);if(s.conditions!==void 0&&!Array.isArray(s.conditions))return u;for(let x of["Available","Progressing","ReplicaFailure"]){let O=y.filter(K=>K.type===x),L=O[0];if(O.length>1||L&&L.status!=="True"&&L.status!=="False")return u;if(L?.observedGeneration!==void 0&&L.observedGeneration!==d)return o.paused!==!0&&(Vt(L.observedGeneration)??d)<d&&(u.phase="waiting"),u}let v=y.find(x=>x.type==="Progressing"),b=y.find(x=>x.type==="Available"&&x.status==="False"),S=y.find(x=>x.type==="ReplicaFailure"&&x.status==="True"),k=v?.status==="False"&&v.reason==="ProgressDeadlineExceeded",R=N((k?v:b??S??v)?.reason);if(/^[a-z][a-z0-9_-]*$/i.test(R)&&(u.reason=R),c===void 0||(u.shortage=c>0&&(!!b||m!==void 0&&m<c),o.paused===!0))return u;let P=Vt(s.terminatingReplicas);return c===0?p===0&&!P&&!f&&!m&&!g?u.phase="scaled":(p||P)&&(u.phase="updating"):k?u.phase="timeout":v?.status!=="False"&&!S&&(uf(s,c)?u.phase="running":(g!==void 0&&g<c||p!==void 0&&p>c||P||v?.status==="True"&&(f!==void 0&&f<c||m!==void 0&&m<c||["NewReplicaSetCreated","FoundNewReplicaSet","ReplicaSetUpdated"].includes(N(v.reason))))&&(u.phase="updating")),u}async function pf(e,t,n){return df(e),rs(e,"deployments",r=>ff(w(r),e),t,void 0,void 0,n)}async function to(e,t,n){return(await Vc(e,t,n)).deployment}async function Vc(e,t,n){let r=w(await _e({path:Jc(e)+"deployments/"+e.name,deadline:t},void 0,n)),i=ff(r,e.cluster);if(i.namespace!==e.namespace||i.name!==e.name)throw new h("\u8FD4\u56DE\u7684\u90E8\u7F72\u4E0E\u6240\u9009\u5DE5\u4F5C\u8D1F\u8F7D\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65",409);if("uid"in e&&e.uid&&i.uid!==e.uid)throw new h("\u5DE5\u4F5C\u8D1F\u8F7D\u6807\u8BC6\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u540E\u6838\u5B9E\u5173\u8054",409);let o=w(w(r.spec).template),s=Gc(w(o.metadata)),a=w(o.spec).initContainers,c=Yt(a).map(({name:l,restartPolicy:p,image:f})=>({name:l,restartPolicy:p,image:f})),u=i.images.map(l=>l.container),d=[...u,...c.map(l=>l.name)];return(a!==void 0&&!Array.isArray(a)||!d.every(A)||new Set(d).size!==d.length)&&(i.invalidTemplate=!0),{deployment:i,restartedAt:s,template:{containers:u,initContainers:c}}}function Os(e,t){let n=Yt(e.ownerReferences).filter(i=>i.controller===!0),r=n[0];if(n.length===1&&r?.kind===t&&A(r.name)&&N(r.uid)&&(r.apiVersion===void 0||r.apiVersion==="apps/v1")&&(r.namespace===void 0||r.namespace===e.namespace))return{name:r.name,uid:N(r.uid)}}function Ns(e,t,n){let r=w(e.metadata);if(!(e.kind!==void 0&&e.kind!==n||r.clusterName&&r.clusterName!==t.cluster||r.namespace!==t.namespace||!A(r.name)||!N(r.uid)))return{meta:r,name:r.name,uid:N(r.uid)}}async function mf(e,t){let n=Jc(e);if(!e.uid)throw new h("\u7F3A\u5C11\u90E8\u7F72\u6807\u8BC6\uFF0C\u65E0\u6CD5\u786E\u8BA4\u5B9E\u4F8B\u5F52\u5C5E",422);let r=t?.deadline??Date.now()+I.evidenceTimeout,i="\u526F\u672C\u7EC4",o=new Map,s=new Map;try{for await(let a of Mn(n+"replicasets?sortBy=createTime",r,t)){let c=Ns(a,e,"ReplicaSet");if(!c)throw new h("\u526F\u672C\u7EC4\u5F52\u5C5E\u4E0D\u5B8C\u6574",422);let u=Os(c.meta,"Deployment");u?.uid===e.uid&&u.name===e.name&&o.set(c.uid,c.name)}if(!o.size)return[];i="\u5B9E\u4F8B";for await(let a of Mn(n+"pods?sortBy=createTime",r,t)){let c=Ns(a,e,"Pod");if(!c)throw new h("\u5B9E\u4F8B\u5F52\u5C5E\u4E0D\u5B8C\u6574",422);if(c.meta.deletionTimestamp)continue;let u=Os(c.meta,"ReplicaSet"),d=w(a.status);if(!u||o.get(u.uid)!==u.name||d.phase!=="Running")continue;let l=!1;for(let p of Yt(d.containerStatuses)){let f=w(p.state).running,m=Cs(p);if(!m||!f||typeof f!="object"||Array.isArray(f))continue;l=!0;let g=N(p.imageID).match(/@(sha256:[0-9a-f]{64})$/i)?.[1],y=m.image.split("@")[1],v={...m,count:1};g&&y&&y!==g?(v.conflict=!0,v.reportedImage=m.image,v.runtimeDigest=g,v.image="\u955C\u50CF\u6458\u8981\u5F85\u6838\u9A8C"):g&&!y&&(v.image+="@"+g);let b=JSON.stringify(v),S=s.get(b);S?S.count++:s.set(b,v)}if(!l)throw new h("\u8FD0\u884C\u4E2D\u7684\u5B9E\u4F8B\u672A\u63D0\u4F9B\u5BB9\u5668\u955C\u50CF\u8BC1\u636E",422)}return[...s.values()]}catch(a){let c=a instanceof h?a.code:0;throw c===403?new h("\u5F53\u524D\u8D26\u53F7\u65E0\u6743\u8BFB\u53D6"+i+"\uFF0C\u65E0\u6CD5\u6838\u5BF9\u8FD0\u884C\u955C\u50CF",c):c===404?new h("\u672A\u627E\u5230"+i+"\u8D44\u6E90\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u5DE5\u4F5C\u8D1F\u8F7D",c):!c&&a instanceof h?a:!c||c>=500?new h(Mt.network,c):c===408||c===429?new h(i+"\u6682\u65F6\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5",c):a}}function Th(e,t,n,r){let i=Yt(w(e.status).containerStatuses).find(c=>c.name===t);if(!i)return"missing";let o=w(e.spec),s=Cs(i),a=N(i.imageID).replace(/^[a-z-]+:\/\//i,"");if(!s||!a)return"missing";if(!n(s.image)||!r.includes(a))return"conflict";if(o.containers!==void 0){let c=Yt(o.containers).filter(u=>u.name===t);if(c.length!==1||!n(N(c[0].image)))return"conflict"}return"ready"}async function gf(e,t,n){if(!e.uid||/[\s\x00-\x1f]/.test(e.uid))return"missing";let r=await Vc(e,t,n),i=r.deployment;return!i.uid||!i.generation||!i.desired||!i.images.length||i.invalidTemplate?"missing":i.phase==="waiting"||i.phase==="updating"?"rolling":i.phase!=="running"?"missing":r}async function Ds(e,{ref:t,digest:n},r,i=Date.now()+I.evidenceTimeout,o){let s=await gf(e,i,o);if(typeof s=="string")return s;let a=s.deployment;if(!/^sha256:[a-f0-9]{64}$/.test(n))return"missing";let c=r??(a.images.length===1?a.images[0]?.container:void 0);if(!c)return"missing";let d=[t.slice(0,t.lastIndexOf(":"))+"@"+n,t+"@"+n],l=f=>f===t||d.includes(f),p=a.images.find(f=>f.container===c);return!p||!l(p.image)?"conflict":yf(s,i,o,f=>Th(f,c,l,d))}async function hf(e,t,n,r,i){let o=await gf(e,r,i);if(typeof o=="string")return o;let{restartedAt:s}=o;return!s||!Number.isSafeInteger(t)||!Number.isSafeInteger(n)||s<t||s>n||n>Date.now()?"missing":yf(o,r,i,(a,c)=>{let u=w(a.metadata),d=Date.parse(N(u.creationTimestamp));return c===s&&Gc(u)===s&&d>=s&&d<=Date.now()?"ready":"missing"},s)}async function yf(e,t,n,r,i){let{deployment:o,template:s}=e,a=!1,c=new Map,u=Jc(o),d=new Map,l=new Set;for await(let y of Mn(u+"replicasets?sortBy=createTime",t,n)){let v=Ns(y,o,"ReplicaSet");if(!v)return"missing";let b=Os(v.meta,"Deployment");if(b?.uid===o.uid&&b.name===o.name)v.meta.deletionTimestamp!=null&&(a=!0),d.set(v.uid,v.name),i&&c.set(v.uid,Gc(w(w(w(y.spec).template).metadata))),l.add(v.name);else if(Yt(v.meta.ownerReferences).some(S=>S.uid===o.uid||S.kind==="Deployment"&&S.name===o.name))return"conflict"}if(!d.size)return"missing";let p=0;for await(let y of Mn(u+"pods?sortBy=createTime",t,n)){let v=Ns(y,o,"Pod");if(!v)return"missing";let b=Os(v.meta,"ReplicaSet");if(!b||d.get(b.uid)!==b.name){if(Yt(v.meta.ownerReferences).some(R=>d.has(N(R.uid))||R.kind==="ReplicaSet"&&l.has(N(R.name))))return"conflict";continue}if(v.meta.deletionTimestamp!=null){a=!0;continue}p++;let S=r(y,c.get(b.uid));if(S!=="ready")return S;let k=Es(y,s);if("transient"in k&&!k.transient)return k.readiness==="conflict"?"conflict":"missing";k.readiness!=="ready"&&(a=!0)}if(a)return"rolling";if(p!==o.desired)return"missing";let{deployment:f,restartedAt:m,template:g}=await Vc(o,t,n);if(f.generation!==o.generation||f.desired!==o.desired||f.phase==="waiting"||f.phase==="updating")return"rolling";if(f.phase!=="running"||f.invalidTemplate)return"missing";if(Date.now()>=t)throw new h("\u6838\u5BF9\u5B9E\u4F8B\u8D85\u65F6",408);return i&&m!==i||JSON.stringify(f.images)!==JSON.stringify(o.images)||JSON.stringify(g.initContainers)!==JSON.stringify(s.initContainers)?"conflict":"ready"}var vt=()=>new h("\u6765\u6E90\u3001\u8D1F\u8F7D\u6807\u8BC6\u6216\u5BB9\u5668\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u65B0\u786E\u8BA4",409),Ue=()=>new h("\u5B9E\u4F8B\u5F52\u5C5E\u6216\u8FD0\u884C\u6458\u8981\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u7A0D\u540E\u590D\u67E5",422),Ls=e=>Array.isArray(e)?e.map(w):[];async function Ih(e,t,n){let r=Dr(e),i=new Set,o=!1;for(let s=1;s<=500;s++){let a=w(await _e({path:r+"?page="+s+"&limit="+I.pageSize,deadline:n.deadline},void 0,n));if(!Array.isArray(a.items))throw vt();for(let c of Ls(a.items)){let u=w(c.metadata),d=u.name;if(!A(d)||i.has(d))throw vt();if(i.add(d),d!==e.projectId)continue;let l=w(u.labels)["kubesphere.io/workspace"],p=N(u.generateName).replace(/-$/,"")||d;if(l!==void 0&&l!==e.workspace||p!==t.namespace||e.pipeline!==t.name)throw vt();o=!0}if(!a.items.length||i.size===Number(a.totalItems)){if(!o||a.totalItems!=null&&i.size!==Number(a.totalItems))throw vt();return}}throw vt()}async function Ah(e,t,n,r){let{deadline:i}=n;if(t.cluster===ye)await Ih(e,t,n);else{let o=await bt(),s=o.services.filter(c=>c.id===e.id),a=s[0];if(s.length!==1||!a||!Ci(e,a))throw vt();if(t.cluster===$){let c=o.services.filter(u=>u.workload&&H(u.workload)===H(t));if(c.length!==1||c[0]!==a||a.workloadMode==="none"||a.workload?.uid&&a.workload.uid!==t.uid)throw vt()}else if(t.cluster===q){let c=r?await is(i):[t];if(![...ss(c,o.services)].some(([u,d])=>u.uid===t.uid&&H(u)===H(t)&&d===a))throw vt()}}await cr({...e,project:"",alias:"",favorite:!1,lastUsed:0},i)}function wf(e,t,n){let r=w(e.metadata);if(r.namespace!==n.namespace||r.clusterName&&r.clusterName!==n.cluster||!A(r.name)||e.kind!==void 0&&e.kind!==t)throw Ue();let i=Ls(r.ownerReferences).filter(o=>o.controller===!0);if(i.length>1)throw Ue();return i[0]}function Eh(e,t,n){let r=w(e.status),i=Ls(r.containerStatuses).filter(l=>l.name===t.container),o=i[0],s=w(o?.state).running;if(i.length!==1||!o||!s||w(s)!==s||w(o.state).waiting||w(o.state).terminated)throw Ue();let a=N(o.imageID).replace(/^[a-z-]+:\/\//i,""),c=a.match(/@(sha256:[a-f0-9]{64})$/)?.[1];if(!c)throw Ue();let u=Je(n)??Je(n.split("@")[0]);if(!u?.includes("/")||a!==u+"@"+c&&a!==n.split("@")[0]+"@"+c)throw Ue();let d=Ls(w(e.spec).containers).filter(l=>l.name===t.container);if(w(e.spec).containers!==void 0&&d.length!==1)throw Ue();for(let l of[n,N(o.image),...d.map(p=>N(p.image))])if(l!==n&&l!==a&&l!==u+"@"+c||l.includes("@")&&l.split("@")[1]!==c)throw Ue();return c}async function Ch(e,t,n,r){let{deadline:i}=n,{generation:o,ready:s,desired:a,available:c}=t;if(!o||!a||s===void 0||c===void 0||t.phase==="waiting"||t.phase==="updating"||s>a||c>s||s===a&&c===a&&t.phase!=="running")throw Ue();let u="/kapis/clusters/"+e.cluster+"/resources.kubesphere.io/v1alpha3/namespaces/"+e.namespace+"/",d=t.images.find(g=>g.container===e.container).image,l=new Map;for await(let g of Mn(u+"replicasets?sortBy=createTime",i,n)){let y=wf(g,"ReplicaSet",e);if(!(y?.kind!=="Deployment"||y.uid!==e.uid&&y.name!==e.name)){if(y.uid!==e.uid||y.name!==e.name)throw Ue();l.set(N(w(g.metadata).uid),N(w(g.metadata).name))}}if(!l.size)throw Ue();await r();let p=0,f=new Set;for await(let g of Mn(u+"pods?sortBy=createTime",i,n)){let y=wf(g,"Pod",e);if(!(y?.kind!=="ReplicaSet"||!l.has(N(y.uid)))){if(l.get(N(y.uid))!==y.name||w(g.metadata).deletionTimestamp)throw Ue();w(g.status).phase==="Running"&&(f.add(Eh(g,e,d)),p++)}}if(f.size!==1||p<s||p>a)throw Ue();await r();let m=await to(e,i,n);if(m.generation!==o||m.ready!==s||m.available!==c||m.desired!==a||m.invalidTemplate||m.phase!==t.phase||JSON.stringify(m.images)!==JSON.stringify(t.images))throw Ue();return{at:Date.now(),digest:[...f][0],ready:s,available:c,desired:a}}function Yc(e,t,n,r,i=!1){let o=Math.min(Date.now()+I.evidenceTimeout,r);return Yr(async()=>{let s=await Qt(),a={deadline:o,async verify(){if(Date.now()>=o)throw new h("\u590D\u67E5\u5DF2\u8D85\u65F6",408);if(!Me(s,await Qt()))throw vt()}};async function c(){await a.verify(),await _(o,n)}await c(),await Ah(e,t,a,i),await c();let u=await to(t,o,a);if(u.invalidTemplate||u.images.filter(d=>d.container===t.container).length!==1)throw vt();await c();try{let d=await Ch(t,u,a,c);return await a.verify(),d}catch(d){if(i&&d instanceof h&&d.code===422)return;throw d}})}function Qc(e,t,n="evidence"){if(e.checked=Date.now(),!t)return e.issue=n,delete e.lowSince,[];let r=[];e.last&&e.last.digest!==t.digest&&(r.push("changed"),delete e.lowSince),e.first??=t,e.last=t,delete e.issue,t.ready<t.desired||t.available<t.desired?(e.lowSince??=t.at,!e.short&&t.at-e.lowSince>=6e4&&(e.short=!0,r.push("short"))):(e.short&&r.push("recovered"),delete e.lowSince,delete e.short);let i=[];for(let o of r){let s=o+":"+t.digest;e.seen.includes(s)||(e.seen.push(s),i.push(o),e.events.unshift({...t,event:o}))}return e.events.length=Math.min(e.events.length,12),i}var js="ks-watch-expire",hr="ks-watch-",no=()=>new h("\u5173\u6CE8\u5DF2\u505C\u6B62\u3001\u5DF2\u5230\u671F\u6216\u5DF2\u7531\u5176\u4ED6\u7A97\u53E3\u66F4\u65B0\uFF0C\u8BF7\u5237\u65B0\u6E05\u5355",409),Us=async e=>{try{await chrome.notifications.clear(hr+e)}catch{}},Ge=(e,t)=>e.subject===t.subject&&e.expires>Date.now();async function mi(e){if(!B(await X(),e))throw new h("\u767B\u5F55\u8D26\u53F7\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6838\u5B9E",409)}function Oh(e){return rd(e,!0)&&typeof e.subject=="string"&&/^[a-f0-9]{64}$/.test(e.subject)&&Array.isArray(e.seen)&&e.seen.every(t=>typeof t=="string"&&/^(changed|short|recovered):sha256:[a-f0-9]{64}$/.test(t))}async function $s(){let e=(await chrome.storage.local.get(lt))[lt];if(e===void 0)return[];if(!Array.isArray(e)||!e.every(Oh)||new Set(e.map(t=>t.id)).size!==e.length)throw new h("\u9650\u65F6\u5173\u6CE8\u8BB0\u5F55\u635F\u574F\uFF0C\u5DF2\u505C\u6B62\u590D\u67E5",422);return e}async function vf(e){e.length?await chrome.alarms?.create?.(js,{when:Math.min(...e.map(t=>t.expires))}):await chrome.alarms?.clear?.(js)}var bf=Promise.resolve();function Un(e,t=!1){let n=bf.then(async()=>{let r=await $s(),i=JSON.stringify(r),o=r.filter(c=>c.expires>Date.now()),s=await e(o),a=o.filter(c=>c.expires>Date.now());if(i!==JSON.stringify(a)){if(a.length){let c={[lt]:a};await ur(c),await chrome.storage.local.set(c)}else await chrome.storage.local.remove(lt);await Promise.all(r.filter(c=>!a.includes(c)).map(c=>Us(c.id))),await vf(a)}else t&&await vf(a);return s});return bf=n.then(()=>{},()=>{}),n}function yr(e,t=Date.now()+I.timeout){return Yr(()=>_(t,e))}async function Sf(e,t){return await Un(async r=>r.some(i=>Ge(i,e)))?(await yr(e,t),Un(async r=>(await mi(e),r.filter(i=>Ge(i,e)).map(({subject:i,seen:o,...s})=>s)))):(await mi(e),[])}async function ro(){return!chrome.notifications.getPermissionLevel||await chrome.notifications.getPermissionLevel()==="granted"}async function Nh(e,t,n,r){async function i(){return await yr(n,r),(await $s()).some(o=>o.id===e.id&&o.revision===e.revision&&o.checked===e.checked&&Ge(o,n)&&o.desktop&&!o.issue)}try{if(!await ro()||!await i()||(await chrome.notifications.create(hr+e.id,{type:"basic",iconUrl:chrome.runtime.getURL("icons/icon128.png"),title:"\u8054\u8C03\u5173\u6CE8 \xB7 "+t.map(o=>Ma[o]).join("\u3001"),message:"\u6253\u5F00\u300C\u6211\u7684\u6536\u85CF\u300D\u67E5\u770B\u5DF2\u6838\u5B9E\u7684\u53D8\u5316\u3002\u66F4\u591A\u8BE6\u60C5\u4EE5\u6700\u8FD1\u590D\u67E5\u4E3A\u51C6\u3002"}),!await i()))throw no()}catch{await Us(e.id),await Un(async o=>{let s=o.find(a=>a.id===e.id&&a.revision===e.revision&&a.checked===e.checked);s&&(s.notificationFailed=!0)})}}async function Dh(e,t,n){let r,i;try{r=await Yc(e.source,e.target,t,Math.min(e.expires,n-5e3))}catch(s){let a=s instanceof h?s.code:0;i=a===403?"denied":a===408?"timeout":a===422?"evidence":a===409||a===404?"changed":"unavailable"}if(!Ge(e,t))return;await yr(t,n);let o=await Un(async s=>{await mi(t);let a=s.find(u=>u.id===e.id&&u.revision===e.revision&&Ge(u,t));if(!a||a.checked!==e.checked)return;let c=Qc(a,r,i);return c.length&&delete a.notificationFailed,{live:a,events:c}});o&&(r?o.live.desktop&&o.events.length&&await Nh(o.live,o.events,t,n):await Us(e.id))}var Xc=new Map;function kf(e,t,n=Date.now()+I.evidenceTimeout){let r=JSON.stringify([e.id,e.revision,t.epoch]),i=Xc.get(r);return i||(i=Dh(e,t,n).finally(()=>Xc.delete(r)),Xc.set(r,i)),i}async function Rf(e,t){let n=Date.now()+I.evidenceTimeout;if(e.action==="list")return Sf(t,n);if(await yr(t,n),e.action==="start"){let{source:r,target:i,desktop:o,minutes:s}=e,a=Date.now()+s*6e4,c=await Yc(r,i,t,Math.min(a,n-5e3),!0);await yr(t,n);let u=o&&!await ro().catch(()=>!1);await Un(async d=>{if(await mi(t),a<=Date.now())throw no();if(d.some(p=>Ge(p,t)&&Ci(p.source,r)&&H(p.target)===H(i)&&p.target.uid===i.uid&&p.target.container===i.container))throw new h("\u5DF2\u5728\u5176\u4ED6\u7A97\u53E3\u5F00\u542F\u5173\u6CE8\uFF0C\u8BF7\u5237\u65B0\u6E05\u5355",409);if(d.filter(p=>Ge(p,t)).length>=20)throw new h("\u540C\u65F6\u6700\u591A\u5173\u6CE8 20 \u9879\uFF0C\u8BF7\u5148\u505C\u6B62\u90E8\u5206\u5173\u6CE8",400);let l={id:crypto.randomUUID(),revision:crypto.randomUUID(),subject:t.subject,source:r,target:i,desktop:o,expires:a,checked:0,events:[],seen:[],notificationFailed:u};Qc(l,c),d.push(l)})}else if(e.action==="refresh"){let r=await Un(async i=>i.find(o=>o.id===e.id&&Ge(o,t)));if(!r)throw no();(!e.automatic||Date.now()-r.checked>=6e4)&&await kf(r,t,n)}else{let r=e.action==="update"&&e.desktop&&!await ro().catch(()=>!1);await Un(async i=>{await mi(t);let o=i.find(s=>s.id===e.id&&Ge(s,t));if(!o||o.revision!==e.revision)throw no();e.action==="stop"?i.splice(i.indexOf(o),1):Object.assign(o,{revision:crypto.randomUUID(),expires:Date.now()+e.minutes*6e4,desktop:e.desktop,notificationFailed:r})}),await Us(e.id)}return Sf(t,n)}async function Ks(){let e=await Un(async r=>r,!0).catch(()=>[]);if(!chrome.notifications?.getAll)return;let t=Object.keys(await chrome.notifications.getAll()).filter(r=>r.startsWith(hr));if(!t.length)return;let n=await ro().catch(()=>!1)&&await yr().catch(()=>{});for(let r of t)(!n||!e.some(i=>hr+i.id===r&&i.desktop&&!i.issue&&Ge(i,n)))&&await chrome.notifications.clear(r)}async function xf(e){if(!Ot(e)||!await ro())return;let t=await yr(),n=(await $s()).find(r=>r.id===e&&Ge(r,t)&&r.desktop&&!r.issue);if(n&&n.events.length&&(await mi(t),Ge(n,t)))return n.id}var Ms=new Map;async function Pf(e,t){if(!e.length||!t.subject)return;let n=(await $s()).filter(r=>Ge(r,t));for(let r of n){let i=e.flatMap(s=>s.tasks.filter(a=>{let c=a.testWorkload??a.releaseTarget??a.service.workload;return c&&Ci(r.source,a.service)&&H(c)===H(r.target)&&(!c.uid||c.uid===r.target.uid)&&!a.manualOnly}));if(!i.length)continue;let o=JSON.stringify(i.map(s=>[s.started,s.phase,s.deployed,s.ready,s.finished,s.stage]));Ms.get(r.id)!==o&&(Ms.set(r.id,o),i.some(s=>(s.finished??0)>=r.checked||Date.now()-r.checked>1e4&&Math.max(s.started,s.lastCheckedAt??0)>r.checked)&&kf(r,t).catch(()=>{}))}for(let r of Ms.keys())n.some(i=>i.id===r)||Ms.delete(r)}var io="ks-follow",oo="ks-manual-notice",wr="ks-keepalive",Xt="ks-run-";async function eu(){if(!chrome.notifications?.getAll)return;let e=Object.keys(await chrome.notifications.getAll()).filter(n=>n.startsWith(Xt));if(!e.length)return;let t=await ks();await Promise.allSettled(e.map(async n=>{let r=n.slice(Xt.length);(r.startsWith("release-")?t?.jobs.has(r.slice(8)):t?.batches.has(r)||t?.batches.has(r.replace(/-\d+$/,"")))||await chrome.notifications.clear(n)}))}var gi,Bs,_s=0;function tu(e){return Number.isFinite(e)?Math.min(se.maxMinutes,Math.max(se.minMinutes,Math.round(e))):se.minutes}function Zc(){gi!==void 0&&(clearTimeout(gi),gi=void 0),Bs=void 0}async function Ve(e){let t=++_s,n=typeof chrome>"u"?void 0:chrome.alarms,r=e.connection==="recovering"?he(e):void 0;if(!e.keepAlive.enabled||!r&&e.connection!=="online"){Zc();try{await n?.clear?.(wr)}catch{}return}if(r?.nextAt){try{if(n?.create){let a=await n.get?.(wr);if(t!==_s)return;(!a||a.periodInMinutes!==I.alarmMinutes)&&await n.create(wr,{periodInMinutes:I.alarmMinutes})}}catch{}if(t!==_s)return;let o=Date.now(),s=r.nextAt>o?r.nextAt-o:se.recoveryOffsetsMs[0];if(gi===void 0||Bs!==r.nextAt){Zc(),Bs=r.nextAt;let a=setTimeout(()=>{gi=void 0,Bs=void 0,so("timer").catch(()=>{})},s);a.unref?.(),gi=a}return}Zc();let i=tu(e.keepAlive.minutes);try{if(n?.create){let o=await n.get?.(wr);if(t!==_s)return;(!o||o.periodInMinutes!==i)&&await n.create(wr,{periodInMinutes:i})}}catch{}}function nu(e,t){if(ne(t)){t.manualOnly&&(t.noticePending=!0);return}t.finished=Math.max(Date.now(),(t.finished??0)+1),e.tasks.some(ne)||(e.finished=Math.max(t.finished,(e.finished??0)+1),(e.tasks.length!==1||!t.manualOnly||t.noticePending)&&(e.noticePending=!0))}async function Lh(e,t){if(!await gr("batch",t.id,e))return!1;let n=t.tasks.filter(d=>ne(d)&&d.manualOnly).length,r=t.tasks.length===1?t.tasks[0]:void 0,i=t.tasks.filter(d=>Le(d)==="success").length,o=r&&Kt(r,t),s=n?"\u9700\u4EBA\u5DE5\u6838\u5BF9":o?.label??Wd(t),a=(t.releaseJobId?"\u4E00\u952E\u9884\u53D1\u5E03":wd(t))+" \xB7 "+s,c=n?"\u6709 "+n+" \u9879\u9700\u4EBA\u5DE5\u6838\u5BF9\uFF0C\u76EE\u6807\u4ECD\u88AB\u5360\u7528\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002":r?o?.note?.includes("\u66F4\u65B0\u6216\u91CD\u53E0")&&o.note.includes("\u672A\u53D1\u9001\u91CD\u8BD5\u8BF7\u6C42")?"\u68C0\u6D4B\u5230\u66F4\u65B0\u6216\u91CD\u53E0\uFF0C\u672A\u53D1\u9001\u91CD\u8BD5\u8BF7\u6C42\u3002":(o?.notAccepted||s)+"\uFF0C\u70B9\u51FB\u67E5\u770B\u539F\u4EFB\u52A1\u3002":"\u5171 "+t.tasks.length+" \u9879\uFF0C\u6210\u529F "+i+" \u9879\uFF0C\u9700\u5173\u6CE8 "+(t.tasks.length-i)+" \u9879\u3002",u=Xt+t.id;try{if(chrome.notifications.getPermissionLevel&&await chrome.notifications.getPermissionLevel()!=="granted")throw new Error;if(await chrome.notifications.create(u,{type:"basic",iconUrl:chrome.runtime.getURL("icons/icon128.png"),title:a,message:c}),!B(await X(),e))throw new Error}catch{return await chrome.notifications.clear(u).catch(()=>{}),!1}return await li(d=>{let l=d.batches.find(p=>p.id===t.id);if(!(!l||l.finished!==t.finished||d.accountSubject!==e.subject||d.accountEpoch!==e.epoch)){delete l.noticePending;for(let[p,f]of l.tasks.entries()){let m=t.tasks[p];m?.noticePending&&m.finished===f.finished&&m.trackingRevision===f.trackingRevision&&m.service.id===f.service.id&&delete f.noticePending}}}),!0}var Tf=Promise.resolve();function ve(){let e=Tf.then(async()=>{let t=await Wt(!0),n={subject:t.accountSubject??"",epoch:t.accountEpoch??""},r=t.batches.flatMap(u=>u.tasks.filter(ne));Pf(t.batches,n).catch(()=>{});let i=!1,o=!1;for(let u of t.batches)u.tasks.some(d=>ne(d)&&!d.manualOnly)||(u.noticePending||u.tasks.some(d=>d.noticePending))&&!await Lh(n,u).catch(()=>!1)&&(u.tasks.some(d=>ne(d)&&d.manualOnly)?o=!0:i=!0);let s=await X(),a=B(s,n),c=a?r.length:0;a&&(r.some(u=>!u.manualOnly)||i)?await chrome.alarms.get(io)||await chrome.alarms.create(io,{periodInMinutes:I.alarmMinutes}):await chrome.alarms?.clear?.(io),a&&o?await chrome.alarms?.get?.(oo)||await chrome.alarms?.create?.(oo,{delayInMinutes:5}):await chrome.alarms?.clear?.(oo),await Promise.allSettled([chrome.action?.setBadgeText?.({text:c?String(c):s.connection==="login"?"!":""}),chrome.action?.setBadgeBackgroundColor?.({color:"#D64613"})])});return Tf=e.catch(()=>{}),e}function Mh(e){return typeof e?.enabled=="boolean"&&Number.isInteger(e.minutes)&&e.minutes>=se.minMinutes&&e.minutes<=se.maxMinutes&&(e.notifyOnExpiry===void 0||typeof e.notifyOnExpiry=="boolean")}async function it(){return en(await Wt(!0))}async function bt(){return en(await Ss())}function Qt(){return X()}async function tn(){let e=await Fl();return en(e),e}var If;function Af(){return If??=Promise.resolve().then(()=>(If=void 0,jh()))}async function jh(){let e=en(await ql()),t=Date.now();if(e.batches=e.batches.filter(n=>n.tasks.some(r=>ne(r)&&r.phase!=="submitting"&&!r.manualOnly&&(!r.nextCheckAt||r.nextCheckAt<=t))),e.batches.length)try{await _(void 0,{subject:e.accountSubject,epoch:e.accountEpoch})}catch{e.batches=[]}return e}function en(e){e.openMode=Yu(e.openMode),e.pipelineChecks=jo(e.pipelineChecks),Array.isArray(e.pinnedProjects)||(e.pinnedProjects=[],e.lastSync=0),e.automaticProjects??=[],e.projects=e.projects.filter(n=>n.cluster===$),e.services=e.services.filter(Lt),e.workloads=e.workloads.filter(n=>n.cluster===$),e.pinnedProjects=e.pinnedProjects.filter(n=>n.startsWith($+":")),e.automaticProjects=e.automaticProjects.filter(n=>n.startsWith($+":"));let t=e.keepAlive;return Mh(t)||(e.keepAlive={...gs.keepAlive,enabled:t===void 0?se.enabled:!1}),e.keepAlive.notifyOnExpiry??=se.notifyOnExpiry,of(e),e.services.some(n=>!n.workload&&!n.workloadMode)&&(e.services=Da(e.services,e.workloads)),e}function Ef(e){return t=>{en(t);let n=t.connection;e(t),n!==t.connection&&["login","denied","recovering"].includes(t.connection)&&mr(t)}}function iu(e){return li(Ef(e))}function Zt(e,t){return Nn(Ef(e),t)}async function Cf(e,t,n){let r=await _(void 0,n);return Zt(i=>{if(!B(i,r))throw new h("\u8D26\u53F7\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u65B0\u6536\u85CF",409);let o=i.services.filter(s=>s.id===e);if(o.length!==1)throw new h("\u672A\u627E\u5230\u552F\u4E00\u7684\u670D\u52A1\uFF0C\u8BF7\u5237\u65B0\u540E\u6838\u5BF9\u9879\u76EE\u548C\u6D41\u6C34\u7EBF",404);o[0].favorite=t},"favorite")}var Of=e=>e.batches.flatMap(t=>t.tasks);async function vr(e){let t=en((await On()).state);if(t.connection==="recovering"&&e!=="sync")return"recovering";let{event:n,identity:r}=await As(e,t.projects[0],t.accountEpoch),i=t;return await Zt(o=>{if(i=o,!!Me(o,t)){if(r.valid&&(r.subject||"")!==(t.accountSubject||"")&&t.connection==="online"){Jt(o);return}Ln(o,n),n.status==="error"&&e==="sync"&&o.connection!=="login"&&!he(o)&&(o.connection==="pending"&&(o.connection="error"),o.warning="\u65E0\u6CD5\u6838\u5B9E\u76EE\u5F55\u8BBF\u95EE\u72B6\u6001\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0\u3002")}}),i.connection==="login"&&t.connection!=="login"&&await ve().catch(()=>{}),await Ve(i),n.status}var Fs=null;function so(e){return Fs||(Fs=Uh(e).finally(()=>{Fs=null})),Fs}async function Uh(e){let{state:t,catalogOwner:n}=await On(),r=t.connection==="recovering",i=en(t);if(r&&i.connection==="login"){await Zt(()=>{}),await ve().catch(()=>{}),await Ve(i);return}if(!i.keepAlive.enabled){await Ve(i);return}if(i.connection==="online"){let o=tu(i.keepAlive.minutes)*6e4,s=Math.max(i.lastSync||0,i.keepAliveResult?.at||0),a=Date.now();if(s>0&&a>=s&&a-s<o){await Ve(i);return}let c=await Is(i.projects[0],i.accountEpoch),u=Date.now(),d=i,l=!1,p=!1;if(await Zt(f=>{if(d=f,!(!f.keepAlive.enabled||!Me(f,i)))if(c.valid)((c.subject||"")!==(f.accountSubject||"")||c.subject&&c.subject!==n)&&(Jt(f),p=!0),f.keepAliveResult={at:u,status:"ok"},Ln(f,{at:u,source:e,status:"ok",response:c.response,reason:c.reason});else if(c.failure==="revoked"){Ln(f,{at:u,source:e,status:"recovering",response:c.response,reason:c.reason});let m=f.connection;m==="recovering"?f.keepAliveResult={at:u,status:"recovering"}:m==="login"&&(f.keepAliveResult={at:u,status:"login"},l=!0)}else if(c.expired)Ln(f,{at:u,source:e,status:"login",response:c.response,reason:c.reason}),f.keepAliveResult={at:u,status:"login"},l=!0;else{c.denied&&(f.connection="denied",f.warning="\u8EAB\u4EFD\u63A5\u53E3\u62D2\u7EDD\u8BBF\u95EE\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55\u6216\u6838\u5BF9\u6743\u9650\u3002",l=!0);let m=c.denied?"denied":"error";f.keepAliveResult={at:u,status:m},Ln(f,{at:u,source:e,status:m,response:c.response,reason:c.reason})}}),p){await hi(),await ve().catch(()=>{});return}l&&await ve().catch(()=>{}),await Ve(d);return}if(i.connection==="recovering"){let o=he(i);if(!o?.nextAt){let u=i;await Zt(d=>{u=d,d.connection==="recovering"&&!he(d)?.nextAt&&Dn(d,"\u4F1A\u8BDD\u590D\u6838\u5DF2\u4E2D\u65AD\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5\u6216\u767B\u5F55 KubeSphere")}),await ve().catch(()=>{}),await Ve(u);return}if(Date.now()<o.nextAt){await Ve(i);return}let s=await Is(i.projects[0],i.accountEpoch),a=i,c={outcome:"stale"};if(await Zt(u=>{a=u,!(!Me(u,i)||he(u)?.nextAt!==o.nextAt)&&(c.outcome=sf(u,o.at,s))}),c.outcome==="ok"){await hi();let u=en((await On()).state);await ve().catch(()=>{}),await Ve(u);return}c.outcome==="expired"&&await ve().catch(()=>{}),await Ve(a);return}await Ve(i)}var $n=null;function ou(){if(!$n){let e=Kh().finally(()=>{$n===e&&($n=null)});$n=e}return $n}async function Nf(e,t){await Bl(e,t),$n=null}async function hi(){return $n&&await $n,ou()}var ru=e=>e.cluster+":"+e.workspace;async function $h(e,t,n,r){let i=[...new Map(e.map(d=>[ru(d),d])).values()],o=new Set,s=await Oe(i,async d=>{try{let{projects:l,skipped:p}=await ts(d,r);return p?n.push(d.workspace+" \u6709 "+p+" \u4E2A\u547D\u540D\u7A7A\u95F4\u7684\u6807\u8BC6\u6216\u5F52\u5C5E\u5F02\u5E38"):o.add(ru(d)),l}catch(l){if(l instanceof h&&l.code===401)throw l;return n.push(d.workspace+" \u547D\u540D\u7A7A\u95F4\u76EE\u5F55\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u4F7F\u7528\u672C\u5730\u5217\u8868\u3002"+We(l)),[]}}),a=new Map(s.flat().map(d=>[Ct(d),d])),c=new Set(t),u=new Map;for(let d of e){let l=Ct(d),p=a.get(l);if(c.has(l)&&o.has(ru(d))&&!p){c.delete(l);continue}u.set(l,p?{...p,project:c.has(l)?p.project:d.project}:d)}for(let[d,l]of a)u.has(d)||(u.set(d,l),c.add(d));return{projects:[...u.values()],automaticProjects:[...c]}}async function Kh(){let{state:e,catalogOwner:t}=await On(),n=en(e),r=[],i=()=>hd().catch(()=>{}),o=await i(),s=o?.subject,a=E=>!Me(E,n)||he(E)?.at!==he(n)?.at||he(E)?.nextAt!==he(n)?.nextAt;if(n.connection==="online"&&o&&(s!==(n.accountSubject||"")||!s&&o.pageSubject!==(n.accountPageSubject||""))){let E;if(await Zt(C=>{a(C)||(Jt(C),E=C)}),!E)return;n=E}if(s===void 0){let{event:E}=await As("sync",n.projects[0],n.accountEpoch),C=n;await Zt(D=>{if(C=D,!a(D)){if(he(D)){E.status==="login"?Dn(D,"\u767B\u5F55\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55"):eo(D,"network");return}Ln(D,E),!(E.status==="login"||E.status==="recovering")&&(D.accountSubject&&mr(D),D.connection="error",D.warning="\u65E0\u6CD5\u6838\u5B9E\u5F53\u524D\u8D26\u53F7\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5\u540E\u5237\u65B0\u76EE\u5F55\u3002")}}),await Ve(C);return}let c=!!s&&s===t,u=c&&n.projects.length?n.projects:Nr,d=c?n.automaticProjects:[],l={deadline:Date.now()+I.catalogTimeout};try{let E=await $h(u,d,r,l);u=E.projects,d=E.automaticProjects}catch(E){if(!(E instanceof h&&E.code===401))throw E;r.push("\u547D\u540D\u7A7A\u95F4\u76EE\u5F55\u8BBF\u95EE\u53D7\u9650\uFF0C\u5DF2\u4F7F\u7528\u672C\u5730\u5217\u8868\u3002")}let p=s||o?.pageSubject,m=p&&(!n.accountSubject||s===n.accountSubject)&&(!n.accountPageSubject||p===n.accountPageSubject)?Yl(n):void 0,{results:g,groups:y,assets:v,login:b,denied:S,success:k,timedOut:R}=await _h(u,r,l,m).finally(()=>m?.()),P=u.length>0&&S===u.length,x=b?"sync":P&&await Bc()?"console":null,O=x&&(await As(x,u[0],n.accountEpoch)).event,L=await i(),K=L?.subject,U;await Zt(E=>{if(U=E,a(E))return;if(O){if(he(E)&&O.status==="login"?Dn(E,"\u767B\u5F55\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55"):Ln(E,O),O.status==="login")return;if(O.status==="recovering"){he(n)&&eo(E,"network");return}}let C=s!==K||o?.pageSubject!==L?.pageSubject;if(he(E)&&(!k||C||O&&O.status!=="ok")){eo(E,P&&K&&!C?"denied":"directory");return}if(C||!L){Jt(E);return}if(!k){if(R&&!b&&!S)throw new h("\u8BFB\u53D6\u670D\u52A1\u76EE\u5F55\u8D85\u65F6\uFF0C\u672A\u80FD\u8BFB\u5B8C\u4EFB\u4F55\u9879\u76EE\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",408);c||mr(E),E.connection=P?"denied":"error",E.warning=P?"\u5F53\u524D\u8D26\u53F7\u6CA1\u6709\u5DF2\u914D\u7F6E\u9879\u76EE\u7684\u76EE\u5F55\u6743\u9650\uFF0C\u8BF7\u6838\u5BF9\u9879\u76EE\u6743\u9650\u3002":[...new Set(r)].join("\u3002");return}c||(E.services=[],E.inactiveServices=[],E.workloads=[],K||mr(E)),E.lastSync=Math.max(Date.now(),E.lastSync+1),af(E),Jl(E,L.subject),L.pageSubject&&(E.accountPageSubject=L.pageSubject),E.connection="online",E.warning=[...new Set(r)].join("\u3002"),E.projects=u,E.automaticProjects=d;let D=new Map(E.projects.map(F=>[Ct(F),F])),Q=new Set(u.map(Ct)),Z=g.flat().filter(F=>D.has(Ct(F))),It=new Map(Z.map(F=>[F.id,F])),Wn=new Set(Z.map(F=>F.id)),st=Na(E.services,E.inactiveServices??[]),W=F=>!Wn.has(F.id)&&(Q.has(Ct(F))||!D.has(Ct(F)));E.inactiveServices=st.filter(W),E.services=Na(st.filter(F=>!W(F)),Z).map(F=>{delete F.hiddenSince;let M=It.get(F.id),j=F.alias===(F.repository.split("/").pop()||F.pipeline),$e=M&&j?M.alias:F.alias;return{...F,...D.get(Ct(F)),alias:$e,...M&&{repository:M.repository,repositoryHost:M.repositoryHost,pipelineUid:M.pipelineUid}}}),E.workloads=y.flatMap(({cluster:F,kind:M},j)=>v[j]??(c?E.workloads.filter($e=>$e.cluster===F&&$e.kind===M):[])),E.services=Da(E.services,E.workloads)},"sync"),U&&await Ve(U)}async function _h(e,t,n,r){let i=[...new Set(e.map(m=>m.cluster))],o=0,s=!1,a=0,c=0;r?.({phase:"projects",done:0,total:e.length});let u=await Oe(e,async m=>{try{Se(n.deadline);let g=await ns(m,n);return c++,r?.({phase:"projects",done:c,total:e.length}),g}catch(g){if(g instanceof h&&(g.code===408||g.code===504))return a++,[];let y=g instanceof h&&g.code===401;return y&&(s=!0),g instanceof h&&g.code===403&&o++,t.push(m.project+" \xB7 "+(y?"\u9879\u76EE\u8BA4\u8BC1\u5931\u8D25":We(g))+"\uFF0C\u6682\u4E0D\u4F7F\u7528\u8BE5\u9879\u76EE\u7F13\u5B58"),[]}});a&&t.push(`${a} \u4E2A\u9879\u76EE\u8BFB\u53D6\u8D85\u65F6\uFF0C\u5DF2\u9690\u85CF\u8FD9\u4E9B\u9879\u76EE\u7684\u670D\u52A1\u3002\u8BF7\u7A0D\u540E\u5237\u65B0\u3002`);let d={deadline:Date.now()+I.timeout},l=i.flatMap(m=>["deployments","statefulsets","daemonsets"].map(g=>({cluster:m,kind:g}))),p=0;c&&r?.({phase:"resources",done:0,total:l.length});let f=c?await Oe(l,async({cluster:m,kind:g})=>{try{let y=await uc(m,g,d);return r?.({phase:"resources",done:++p,total:l.length}),y}catch(y){let v=y instanceof h&&y.code===401;v&&(s=!0),y instanceof h&&(y.code===408||y.code===504)?t.push("\u90E8\u5206\u5DE5\u4F5C\u8D1F\u8F7D\u8BFB\u53D6\u8D85\u65F6\uFF0C\u670D\u52A1\u5173\u8054\u53EF\u80FD\u4E0D\u5B8C\u6574\u3002\u8BF7\u7A0D\u540E\u5237\u65B0\u3002"):g==="deployments"&&t.push(m+" \u5DE5\u4F5C\u8D1F\u8F7D \xB7 "+(v?"\u8BA4\u8BC1\u5931\u8D25":We(y)));return}}):[];return{results:u,groups:l,assets:f,login:s,denied:o,success:c,timedOut:a}}var zs=new Map,jf=0;function Yr(e){return e()}var Df;function br(){return Df??=Promise.resolve().then(()=>(Df=void 0,Qt()))}function qs(e){let{accountSubject:t,accountPageSubject:n,accountEpoch:r,connection:i,lastSync:o,catalogOwner:s}=e;return JSON.stringify([jf,t,n,r,i,o,s])}function Bh({accountSubject:e,accountPageSubject:t,accountEpoch:n,catalogOwner:r}){if(typeof n!="string"||!n.trim()||e&&t&&e!==t)return!1;let i=e;return i!==r?!1:typeof i=="string"&&/^[a-f0-9]{64}$/.test(i)}async function Uf(){let e=await br(),t=qs(e),n="",r=!1;try{({digest:n,fromPage:r}=await gd())}finally{let i=await br(),o=jc(i,n,r);if(t!==qs(i)&&(!o||e.accountEpoch!==i.accountEpoch))throw new h("\u6838\u5BF9\u671F\u95F4\u767B\u5F55\u8D26\u53F7\u6216\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u65B0\u67E5\u770B",409);o||(jf++,await Uc(n,e.accountEpoch,r))}return n}function os(e,t){let{id:n,workspace:r,projectId:i,pipeline:o,workload:s}=e;return[t,e.cluster,r,i,o,e.pipelineUid,n,s&&H(s),w(s).uid]}var ao=new Set;function Lf(e,t){if(t==="local"&&("ks.connection"in e||"ks.connection.next"in e))for(let n of ao)n()}function Mf(e,t){return e.users++,new Promise((n,r)=>{let i=!1;function o(){i||(i=!0,t?.removeEventListener("abort",o),--e.users||e.controller?.abort(),r(new h("\u5DF2\u505C\u6B62\u663E\u793A\u6B64\u67E5\u8BE2",408)))}t?.addEventListener("abort",o,{once:!0}),e.result.then(s=>n(s),r).finally(()=>{t?.removeEventListener("abort",o)})})}async function _t(e,t,n,r,i=Date.now()+I.evidenceTimeout){let o=n??await br();if(Se(i,r),o.connection==="login"||o.connection==="recovering")throw new h("\u8BF7\u5148\u767B\u5F55 KubeSphere \u5E76\u5237\u65B0",401);let s=qs(o),a=e&&Bh(o)?JSON.stringify([s,...e]):void 0,c=a&&zs.get(a);if(c&&!c.controller?.signal.aborted)return Mf(c,r);async function u(){if(s!==qs(await br()))throw new h("\u67E5\u8BE2\u671F\u95F4\u8D26\u53F7\u6216\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u65B0\u67E5\u770B",409)}let d=typeof AbortController=="function"?new AbortController:void 0,l={signal:d?.signal,deadline:i,verify:u},p=()=>{u().catch(()=>d?.abort())};ao.size||chrome.storage.onChanged?.addListener(Lf),ao.add(p);let m={result:(async()=>{Se(i,l.signal);let g=await t({account:o,scope:l});return Se(i,l.signal),g})().finally(async()=>{try{await u()}finally{ao.delete(p),ao.size||chrome.storage.onChanged?.removeListener?.(Lf),a&&zs.get(a)===m&&zs.delete(a),d?.abort()}}),users:0,controller:d};return a&&zs.set(a,m),Mf(m,r)}var Kf=/发布|部署|上线|\b(?:deploy(?:ment)?|rollout|release)\b/i,$f=/(?:构建|编译|上传|推送|打包).*镜像|镜像.*(?:构建|上传|推送)|(?:build|push).*image|docker (?:build|push)/i,Fh=/拉取?代码|检出|装依赖|代码分析|扫描|编译|单元测试|checkout|sonar|semgrep|^build$|^test$/i;function _f(e){if(!Kf.test(e))return;let t=/预生产|预产|\bpre\b/i.test(e),n=/测试|\btest\b/i.test(e),r=/生产|正式|\b(?:prod(?:uction)?|prd)\b/i.test(e.replace(/预生产/g,""));if(Number(t)+Number(n)+Number(r)===1)return t?$:n?q:ye}function Bf(e){let t=e.values.BRANCH?.trim().replace(/^refs\/heads\//,"");if(t&&!e.invalidParameters&&!$t(t))return t}function co(e,t){let n=t===$?"INSTALLPRE":t===q?"INSTALLTEST":"";return!!n&&!e.invalidParameters&&et.test(e.values[n]??"")}function su(e){if(e instanceof h&&e.code===401)throw e}async function Ff(e,t,n,r){if(t.values.BRANCH||t.invalidParameters)return t;let i=await Be(e,t.runName,n,!1,r).catch(su);return i?t.invalidEvidence||!ie(t,i)||t.values.IDT_REQUEST_ID&&t.values.IDT_REQUEST_ID!==i.values.IDT_REQUEST_ID||Object.entries(t.values).some(([o,s])=>s&&o in i.values&&i.values[o]!==s)?{...t,invalidEvidence:!0,phase:"unverified"}:{...i,number:t.number||i.number,created:t.created||i.created,values:{...t.values,...i.values}}:t}function zh(e,t){let n=t.filter(i=>Kf.test(i.name)),r=n.length>0&&n.every(gt);if(!e.invalidEvidence&&!e.invalidParameters){let i=[$,q,ye].filter(s=>{let a=n.filter(c=>_f(c.name)===s);return a.length>0&&a.every(hn)&&!co(e,s)});if(i.length)return{published:i};if(e.phase!=="success")return;let o=t.filter(s=>!gt(s));if((!n.length||r)&&o.some(({name:s})=>$f.test(s))&&o.every(s=>hn(s)&&($f.test(s.name)||Fh.test(s.name))))return"image"}if(r)return"skipped"}async function qh(e,t,n,r,i,o){let s=0,a=[],c=0;function u(l){c=Math.max(c,!l.invalidEvidence&&l.completedAt||1/0)}for(let l of t){let p=l.runName===r.runName;if(l.invalidEvidence||l.invalidParameters){u(l);continue}if(!p&&co(l,n))continue;if(++s>I.branchStageLimit||Date.now()>=i){u(l);continue}let f=await ht(e,l.runName,i,!1,o).catch(su);if(!f?.length||!yn(l,f)){co(l,n)||u(l);continue}p&&(l.phase==="failed"&&Yd(f)&&(r.cancelled=!0),r.outcome=zh(l,f));let m=f.filter(S=>_f(S.name)===n);if(!m.length||m.every(gt))continue;if(!m.every(hn)||co(l,n)){u(l);continue}let g=p||l.values.BRANCH?l:await Ff(e,l,i,o),y=Bf(g);if(!y||g.invalidEvidence||co(g,n)||!yn(g,f)){u(g);continue}let v=m.every(S=>S.completedAt)?Math.max(...m.map(S=>S.completedAt)):void 0,b=v??g.completedAt??g.created;if(!b){u(g);continue}a.push({branch:y,cluster:n,runName:g.runName,number:g.number,created:g.created,at:b,timeSource:v?"stage":g.completedAt?"run":"created",runPhase:g.phase})}a.sort((l,p)=>p.at-l.at);let d=a[0];if(c&&(!d||c>=d.at)||d&&d.at===a[1]?.at){r.deploymentUnverified=!0;return}return d}async function Hh(e,t,n,r){let i=t[0],o=Math.min(n.deadline,Date.now()+I.branchLookupTimeout),s=await Ff(e,i,o,n),a={...ge(s),branch:Bf(s)};return s.cancelled&&(a.cancelled=!0),r&&(t[0]=s,a.deployment=await qh(e,t,r,a,o,n).catch(su)),a}function yi(e,t,n,r){let i=t?I.branchHistoryLimit:1;return _t(["latest",...os(e,t??""),i],async({account:o,scope:s})=>{let a=[...await wn(e,i,t,o,s.signal,s.deadline)];return a.length?(a.sort((c,u)=>u.created-c.created),Hh(e,a,s,t)):null},n,r)}function au(e){if(!jn.includes(e))throw new h("\u8BF7\u9009\u62E9\u5DF2\u914D\u7F6E\u7684\u96C6\u7FA4\u67E5\u770B\u5DE5\u4F5C\u8D1F\u8F7D",400)}function zf(e){if(e===ye)return Uo;if(e===$)return Nr[0].workspace;throw new h("\u6D4B\u8BD5\u73AF\u5883\u4F7F\u7528\u9884\u751F\u4EA7\u5171\u4EAB\u6D41\u6C34\u7EBF\uFF0C\u8BF7\u4ECE\u9884\u751F\u4EA7\u96C6\u7FA4\u8BFB\u53D6\u8FD0\u884C\u8BB0\u5F55",400)}async function Wh(e,t){let{projects:n,skipped:r}=await ts({cluster:e,workspace:zf(e)},t),i=r?["\u90E8\u5206\u9879\u76EE\u6807\u8BC6\u4E0D\u53EF\u7528"]:[],o=0,s=await Oe(n,async a=>{try{let c=await ns(a,t);return o++,c}catch(c){if(Se(t.deadline,t.signal),c instanceof h&&[401,409].includes(c.code))throw c;return i.push(a.project+(c instanceof h&&c.code===403?" \u65E0\u6D41\u6C34\u7EBF\u67E5\u770B\u6743\u9650":" \u6D41\u6C34\u7EBF\u8BFB\u53D6\u5931\u8D25")),[]}});return{projects:n,readProjects:o,services:s.flat(),warnings:i}}async function Hs(e,t,n){switch(e.action){case"identity":return Uf();case"deployments":case"pipelines":{let{action:r,cluster:i}=e;return au(i),r==="deployments"?_t([r,i],({scope:o})=>pf(i,void 0,o),n,t):_t([r,i],({scope:o})=>Wh(i,o),n,t)}case"detail":case"images":{let r=e.deployment;if(au(r.cluster),Lr(r),r.kind!=="deployments")throw new h("\u4EC5\u652F\u6301\u67E5\u770B\u90E8\u7F72\u7C7B\u578B\u7684\u5DE5\u4F5C\u8D1F\u8F7D",400);let i=typeof r.uid=="string"&&r.uid.trim()?[e.action,H(r),r.uid,r.generation]:void 0;return e.action==="detail"?_t(i,({scope:o})=>to(r,o.deadline,o),n,t):_t(i,({scope:o})=>mf(r,o),n,t)}case"latest":case"history":{let r=e.pipeline;if(au(r.cluster),Ei(r),r.workspace!==zf(r.cluster)||dt(r,r.pipeline)!==r.id)throw new h("\u6D41\u6C34\u7EBF\u6240\u5C5E\u96C6\u7FA4\u6216\u9879\u76EE\u4E0D\u5339\u914D",400);let i=e.shared&&r.cluster===$?q:r.cluster;if(e.action==="latest"){let s=await yi(r,i,n,t);return s?[s]:[]}let o=await wn(r,void 0,i,n,t);return Promise.all(o.map(async s=>{let a=s.values.IDT_REQUEST_ID,c=ge(s);return a&&!s.invalidParameters&&!s.invalidEvidence&&(c.requestKey=await z(a)),c}))}default:throw new h("\u672A\u77E5\u7684\u5DE5\u4F5C\u8D1F\u8F7D\u67E5\u8BE2",400)}}var uo=e=>Object.entries(e).filter(([t])=>t!=="IDT_REQUEST_ID").sort(([t],[n])=>t.localeCompare(n)),nn=(e,t,n)=>z(n?[uo(e),t,n]:[uo(e),t]),Jh=e=>Object.fromEntries(e.map(t=>[t.name,String(t.value)]));async function wi(e,t,n,r,i=Date.now()+I.prepareTimeout){let{service:o,mode:s}=e;ke(o);let a=e.branch.trim(),c=t.params,u=n&&Kd(c,n);if(u?.error)throw new h(u.error,422);let d={...u?.checks??e.checks};if(e.verifyOnly&&(e.requirePin||!e.expectedCommit||e.pinAfterMerge||s!=="deploy"||!e.options?.pre||e.options.test))throw new h("\u4EC5\u4E00\u952E\u9884\u751F\u4EA7\u5141\u8BB8\u5728\u8FD0\u884C\u540E\u6838\u5BF9\u5408\u5E76\u63D0\u4EA4",409);let l=_d(c,t.file,s,a,t.mandatory,d,e.options,{...e,requirePin:e.expectedCommit!==void 0&&!e.verifyOnly||e.requirePin});for(let L of l.params)(L.name==="check-code"&&e.options?.sonar!==void 0||L.name==="semgrep-check"&&e.options?.semgrep!==void 0)&&(d[L.name]=L.value);let p=Jh(l.params);if(s==="package"&&a!=="release")throw new h("\u751F\u4EA7\u6253\u5305\u53EA\u5141\u8BB8 release \u5206\u652F",400);let f=l.error?void 0:await sl(e,l,t.file,r??{services:[],workloads:[]},i),{supportsPin:m,versionPinned:g,versionMode:y,mandatoryScans:v,armRequested:b,armRepository:S}=l;if(e.verifyOnly&&m)throw new h("\u9501\u7248\u6A21\u677F\u7981\u6B62\u964D\u7EA7\u4E3A\u8FD0\u884C\u540E\u6838\u5BF9",409);let k=!m&&!!(e.pinAfterMerge||e.verifyOnly),R={...f,verifyOnly:k,supportsPin:m,mandatoryScans:v,armRequested:b,armRepository:S},P=await z([tt(o),s,t.uid,c,t.mandatory,R]),x=await nn(p,t.file,P),O=g?await nn({...p,EXPECTED_COMMIT:""},t.file,P):x;return{branch:a,checks:d,template:l,values:p,configuration:P,signature:x,versionPinned:g,policySignature:O,execution:{...R,versionPinned:g,versionMode:y,policySignature:O}}}async function qf(e,t){let{accountEpoch:n}=await Qt();try{return await _(e,t)}catch(r){throw(!(r instanceof h)||![401,403,409].includes(r.code))&&await xs(n),r}}async function vi(e,t,{recheck:n=!1,retry:r,expected:i,catalog:o,deadline:s}={}){let{service:a}=e;ke(a);let c=Math.min(Date.now()+I.prepareTimeout,r?.deadline??1/0,s??1/0),u=await qf(c,i),d=o??await bt(),l=d.services.filter(j=>j.id===a.id);if(l.length!==1||!kn(a,l[0]))throw new h("\u670D\u52A1\u5173\u8054\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65",409);let p=await je(u,a.id);if(r&&r.accountKey!==p)throw new h("\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",409);let f=()=>xs(u.epoch),m=async j=>{throw j instanceof h&&(j.code===401&&await f(),j.code===403&&await Gl(u,a.id,c)),j},g=!!r||!!(e.requestId&&e.expectedCommit&&e.options?.pre),[y,v]=await Promise.all([cr(a,c,!0),e.mode==="package"||g?void 0:n?[]:Ki(a,c)]).catch(m),{branch:b,checks:S,template:k,values:R,configuration:P,signature:x,execution:O}=await wi(e,y,t,d,c).catch(m),L=y.params,K=JSON.stringify(uo(R)),U=j=>!j.invalidEvidence&&!j.invalidParameters&&j.jenkinsfile===y.file&&JSON.stringify(uo(j.values))===K;if(r&&(k.error||x!==r.task.signature||P!==r.task.configuration))throw new h(k.error||"\u539F\u90E8\u7F72\u914D\u7F6E\u6216\u53C2\u6570\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",409);let E=g&&wl(r,e,y.file,R,U),C=v??await Ki(a,c,E?{observe:E.observe}:{packageMatch:U}).catch(m),D=E?await E.verify(j=>ht(a,j,c,!0)).catch(m):void 0,Q=C.filter(j=>j.possiblyActive||De(j.phase)),Z=!e.expectedCommit&&Q.length===1&&U(Q[0])?Q[0]:void 0,It=Q.length&&!Z?"\u6B64\u6D41\u6C34\u7EBF\u6709\u5176\u4ED6\u5728\u9014\u8FD0\u884C\u6216\u53C2\u6570\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u8BB0\u5F55":void 0,st=L.find(j=>j.name==="BRANCH")?.choices??[],W={...e,checks:S,branch:b,branches:st,...O,submissionVersion:we(d,a.id),targetRevision:Pe(d,O),requirePin:e.expectedCommit!==void 0&&!e.verifyOnly||e.requirePin,targetContainer:O.releaseTarget?.container,controls:Ud(k.error?L:k.params,e.options??Ut(e.mode),S,y.mandatory,k),params:k.params.map(j=>j.name==="GITURL"?{name:j.name,kind:j.kind,value:a.repository}:/^(CMD|DOCKERFILE)/.test(j.name)?{name:j.name,kind:j.kind,value:"\u6CBF\u7528\u6D41\u6C34\u7EBF\u914D\u7F6E\uFF08\u5185\u5BB9\u9690\u85CF\uFF09"}:j),error:k.error??(k.prePolicy==="conditional"?"\u65E0\u6CD5\u786E\u8BA4\u9884\u751F\u4EA7\u5F00\u5173\u662F\u5426\u5F00\u542F\uFF0C\u8BF7\u901A\u8FC7\u539F\u751F\u9875\u9762\u6838\u5B9E\u53D1\u5E03\u76EE\u6807":It),configuration:P,prePolicy:k.prePolicy,blockReason:k.blockReason,deployStages:k.deployStages,buildStages:k.buildStages,skippedStages:k.skippedStages,dependencyStages:k.dependencyStages,scanStages:k.scanStages,signature:x,last:C[0]?ge(C[0]):void 0,duplicate:Z?ge(Z):void 0},F=(j,$e,At=c)=>{let qe=Math.min(c,At),Jn=async()=>{await qf(qe,u);let te=await je(u,a.id);if(te!==p||j!==void 0&&j!==te||W.accountKey&&W.accountKey!==te)throw new h("\u767B\u5F55\u8D26\u53F7\u3001\u4F1A\u8BDD\u6216\u8FD0\u884C\u6743\u9650\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",409);W.accountKey=te},Ca=async()=>{await Jn();let te=await cr(a,qe,!0),Te=await bt(),Ai=Te.services.filter(ee=>ee.id===a.id);if(Ai.length!==1||!kn(a,Ai[0]))throw new h("\u670D\u52A1\u5173\u8054\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65",409);let Or=await wi(e,te,t,Te,qe);if(Or.template.error||Or.signature!==x)throw new h("\u53D1\u9001\u524D\u53D1\u5E03\u76EE\u6807\u6216\u6D41\u6C34\u7EBF\u914D\u7F6E\u53D1\u751F\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);await Wa(a,Jn,te.allowed,qe,u.subject,f)},Gn=async te=>{await Jn(),$e&&await $e(te,Ca)};return W.error?Promise.reject(new h(W.error,409)):Wa(a,Gn,y.allowed,qe,u.subject,f).catch(m)},M=e.mode==="package"?C.filter(j=>j.phase==="success"&&U(j)).sort((j,$e)=>$e.created-j.created)[0]:void 0;return{preview:W,template:k,preHistory:D,previous:C.map(j=>j.runName),candidate:M?.runName,candidateRun:M&&ge(M),host:y.repositoryHost,authorize:F}}function lo(e,t){return!e.previous.includes(t.runName)&&t.created>=e.started-5e3&&t.created<=e.started+I.reconcileWindow}async function Ws(e,t,n=!1){let r=t.filter(o=>{if(e.run&&!ie(e.run,o))return!1;if(e.reused)return n&&!!e.run;if(!lo(e,o))return!1;let s=o.values.IDT_REQUEST_ID;return s===void 0?n&&!e.requestTagged:!!e.requestId&&s===e.requestId});if(r.length!==1)return;let i=r[0];if(!(i.invalidEvidence||i.invalidParameters||!i.jenkinsfile||!Object.keys(i.values).length)&&await nn(i.values,i.jenkinsfile,e.configuration)===e.signature)return i}var rn=class extends h{};async function Sr(e,t,n){let r=()=>new rn("\u6784\u5EFA\u7F16\u53F7\u91CD\u590D\u6216\u65E0\u6CD5\u552F\u4E00\u5BF9\u5E94\u539F\u8FD0\u884C\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u5386\u53F2",409);if(!t.number||t.invalidEvidence||!t.uid&&(t.missingCreation||!t.created))throw r();let i=!1;try{for await(let{records:o}of lc(e,n.deadline,!1,n))for(let s of o){if(!s.number)throw new rn("\u5386\u53F2\u8BB0\u5F55\u7F3A\u5C11\u6709\u6548\u6784\u5EFA\u7F16\u53F7\uFF0C\u65E0\u6CD5\u786E\u8BA4\u65E5\u5FD7\u5F52\u5C5E",422);if(!(s.number!==t.number&&s.runName!==t.runName&&(!t.uid||s.uid!==t.uid))){if(i||s.invalidEvidence||s.invalidParameters||!ie(t,s)||!ie(s,t))throw r();i=!0}}}catch(o){throw n.checkOwner(),o instanceof h&&!(o instanceof Vr)?o:new rn("\u8FD0\u884C\u5217\u8868\u5206\u9875\u6216\u6807\u8BC6\u4E0D\u5B8C\u6574\uFF0C\u65E0\u6CD5\u6838\u5B9E\u6784\u5EFA\u7F16\u53F7\u5F52\u5C5E",422)}if(!i)throw r()}async function Js(e){let t=Date.now()+I.evidenceTimeout;return fo(await _(t,e),t,!0)}function fo(e,t,n=!1){let r;function i(c){if(r)throw r.error;if(n&&Date.now()>=t)throw new h("\u672C\u6B21\u6838\u9A8C\u5DF2\u8D85\u65F6\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u539F\u8FD0\u884C",408);if(c&&!B(c,e))throw new h("\u6838\u9A8C\u671F\u95F4\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65",409)}async function o(c){i();try{await c()}catch(u){throw r??={error:u},r.error}i()}function s(c=t){return o(async()=>{await _(Math.min(t,c),e)})}function a(c,u){return o(async()=>{if(u)throw new h("\u6838\u9A8C\u8BF7\u6C42\u8D85\u65F6\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u539F\u8FD0\u884C",408);Se(c),i(await X()),Se(c)})}return{deadline:t,account:e,verify:s,checkOwner:i,checkResponse:n?a:void 0,get failed(){return!!r}}}async function kr(e,t){let{deadline:n}=e,r=await X(),i={subject:r.accountSubject??"",epoch:r.accountEpoch??""};if(e.accountKey!==await je(i,e.task.service.id)||!await re("job",e.jobId,i)||!await re("batch",e.batchId,i)||t&&!await re("batch",t,i))throw new h("\u539F\u4EFB\u52A1\u4E0E\u5F53\u524D\u767B\u5F55\u4F1A\u8BDD\u4E0D\u7B26\uFF0C\u672A\u53D1\u9001\u91CD\u8BD5\u8BF7\u6C42",409);if(await _(n,i),Date.now()>=n)throw new h("\u590D\u6838\u539F\u8FD0\u884C\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u91CD\u8BD5\u8BF7\u6C42",408);return i}async function Gs(e,t,n){let{task:r,originalDigest:i,deadline:o}=e,{run:s,service:a}=r;if(!s)return;if(!i||!r.deployStages?.length||["deployStages","skippedStages","dependencyStages"].some(v=>JSON.stringify(r[v]??[])!==JSON.stringify(t[v]??[])))throw new ae("\u65E0\u6CD5\u6838\u5B9E\u539F\u90E8\u7F72\u9636\u6BB5\u548C\u6D41\u6C34\u7EBF\u5B9A\u4E49");let c=await kr(e,n),u=async v=>{throw!(v instanceof h)||v.code!==403?v:(await _(o,c),new h("\u5E73\u53F0\u62D2\u7EDD\u8BFB\u53D6\u539F\u8FD0\u884C\u6216\u9636\u6BB5\uFF08403\uFF09\uFF0C\u672A\u53D1\u9001\u91CD\u8BD5\u8BF7\u6C42\uFF0C\u8BF7\u6062\u590D\u8BFB\u53D6\u6743\u9650\u540E\u6838\u5BF9\u539F\u4EFB\u52A1",409))},d=async()=>{let v=await Be(a,s.runName,o,!0).catch(u);if(await kr(e,n),!ie(s,v)||!Vo(s,v)||i!==await ji(v))throw new ae("\u539F\u8FD0\u884C\u8BE6\u60C5\u4E0E\u5DF2\u6838\u5B9E\u7684\u5931\u8D25\u8BB0\u5F55\u3001\u8BF7\u6C42\u7F16\u53F7\u6216\u53C2\u6570\u4E0D\u4E00\u81F4");return v};await d();let l=await ht(a,s.runName,o,!0).catch(u);await kr(e,n);let p=await d(),f=yn(p,l)?Xo(r,l):void 0,m=f===!1&&r.stage&&ar(r,p,l).stage!==r.stage,g=m?void 0:f;if(g===!1)return;let y=g?"\u539F\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u4F46\u9884\u751F\u4EA7\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F":m?"\u539F\u8FD0\u884C\u7684\u5931\u8D25\u9636\u6BB5\u5DF2\u53D8\u5316\u6216\u7F3A\u5931":"\u539F\u8FD0\u884C\u53D1\u5E03\u9636\u6BB5\u7F3A\u5931\u3001\u91CD\u590D\u6216\u65E0\u6CD5\u786E\u8BA4\u5747\u5DF2\u8DF3\u8FC7";throw await li(v=>{if(v.accountSubject!==c.subject||v.accountEpoch!==c.epoch)throw new h("\u767B\u5F55\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u539F\u4EFB\u52A1",409);let b=Rn(e,v.batches,n);b.trackingRevision=(b.trackingRevision??0)+1,b.retrySafe=!1,b.note=y+"\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C\u548C\u5B9E\u9645\u7248\u672C",g?b.deployed=!0:(delete b.deployed,b.phase="unverified")}),new ae(y)}var Gh=/^\[?(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?(?:Z| ?[+-]\d\d:?\d\d)?\]?\s+/,Vh=/^(?:Cloning repository|Fetching upstream changes from)\s+(\S+)/,Yh=/^Checking out Revision ([0-9a-f]{40}|[0-9a-f]{64}) \(([^)]+)\)/i,Qh=/^\[Pipeline\]\s+\{\s+\((?:编译|构建|打包|build\b|compile\b|package\b)/i,Xh=/^(?:\++\s+)?(?:(?:docker(?: image| buildx)?|buildah|podman) (?:bud|build|push)|(?:npm|pnpm|yarn) (?:run )?build|(?:\.\/)?(?:mvnw?|gradlew?)|go build|make|cargo build)\b/,Zh=/^The push refers to repository \[/,ey=/^[0-9a-f]{7,64}$/i,Hf=e=>e==="/"?e:e.replace(/^\.\//,"").replace(/\/$/,"")||".";function Vs(e){return e.split(/[\n\r]/).map(t=>t.replace(/\x1b\[[0-9;]*m/g,"").trim().replace(Gh,""))}function Wf(e,t,n,r,i=!1){let o=t.replace(/\.git$/i,"");if(!o||!r)return null;let s=R=>{let P=Ze(R);return P?.path===o&&P.host===r},a=!1,c=!1,u=!1,d=!1,l,p="",f=null,m=!1,g,y,v=!1,b="";function S(R){let P=R.toLowerCase();return b&&P!==b&&(nr.test(P)&&nr.test(b)||!P.startsWith(b)&&!b.startsWith(P))&&(v=!0),P.length>b.length&&(b=P),P}function k(){(b||a&&u)&&(v=!0),f=null,y=void 0,u=c=d=!1}for(let R of e){if(!R)continue;if(l&&(l==="short"?ey.test(R)&&S(R):nr.test(R)?f=S(R):l==="full"&&k(),l=void 0),i&&R.startsWith("IDT-CHECKOUT ")){if(!a||!f||R!==`IDT-CHECKOUT ${n} ${f}`)return null;m=!1;continue}if(Qh.test(R)||Xh.test(R)||Zh.test(R)){if(v||m||!f||g&&g!==f)return null;g=f}/^(?:\[Pipeline\]|Loading library |Cloning the remote Git repository)/.test(R)&&(c=!1);let P=Vh.exec(R)?.[1],x=/^(?:来自|From)\s+(\S+)/.exec(R)?.[1];if(P||x){a=s(P??x),a||k(),c=!!P&&a;continue}if(R.startsWith("Checking out Revision ")){let E=Yh.exec(R),C=i&&E&&E[1]===E[2];E&&c&&(C||ft(E[2],n))?(m=!!C,f=S(E[1]),u=!1):k();continue}let O=/^HEAD is now at ([0-9a-f]{7,64})\b/i.exec(R);O&&a&&(u||b)&&S(O[1]);let L=/^(?:Switched to (?:a new )?branch|Already on) '([^']+)'/.exec(R);L&&!ft(L[1],n)&&k();let K=/^(?:\++|>)\s+(.+)$/.exec(R);if(K){d=!1,p="";for(let E of tr(K[1])){if(l=void 0,E[0]==="cd"){let D=Hf(E[1]??"~");if(D===".")continue;a=y?.directory===D,u=a&&!!y?.selected,y=void 0,c=!1,f=null;continue}let C=Jo(E);if(C)if("elsewhere"in C&&C.elsewhere)k(),a=!1;else if(C.kind==="origin")a=c=s(C.remote),a||k();else if(C.kind==="clone"){if(a=!!C.remote&&s(C.remote),!a||!C.remote||C.ref&&!ft(C.ref,n)){k();continue}f=null,c=!1;let D=Hf(C.directory??ln(C.remote).split("/").at(-1)),Q=!C.noCheckout&&!!C.ref;a=D===".",u=a&&Q,y=a?void 0:{directory:D,selected:Q}}else if(C.kind==="checkout"){if(C.ref&&nr.test(C.ref)&&f===C.ref.toLowerCase()||C.ref&&ft(C.ref,n)&&f&&C.start?.toLowerCase()===f)continue;C.ref&&ft(C.ref,n)&&(!C.start||ft(C.start,n))?(u=!0,f=null):k()}else C.kind==="pull"&&u&&(!C.remote||C.remote==="origin")&&(!C.ref||ft(C.ref,n))?(f=null,d=!0):C.kind==="head"?a&&(u||f)&&(l=C.short?"short":R.startsWith(">")?"jenkins":"full"):k()}continue}if(!d)continue;if(R.startsWith("[Pipeline]")){d=!1;continue}let U=/^(?:更新|Updating) [a-f0-9]{7,64}\.\.([a-f0-9]{7,64})$/i.exec(R);U?p=U[1]:p&&a&&/^(?:Fast-forward|快进)$/.test(R)&&(f=S(p),d=!1)}return g??null}var Yf=/^(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::\d{1,5})?\/)?[a-z0-9]+(?:(?:[./]|__?|-+)[a-z0-9]+)*$/,ty=/^\w[\w.-]{0,127}$/,Jf=/^(?:\++\s+)?(?:docker(?: image)?|podman) push(?:\s+|$)/,ny=/^(\w[\w.-]{0,127}): digest: (sha256:[a-f0-9]{64})(?: size: \d+)?$/,Qf=/^(?:\++\s+)?buildah (bud|build|push)(?:\s+|$)/,Gf=[/^Getting image source signatures$/,/^Copying config \S+/,/^Writing manifest to image destination$/,/^Storing signatures$/],ry=/^(?:denied:|unauthorized:|error:|failed to |fatal:|time=.* level=(?:error|fatal)\b)/i,Vf=/^(?:\[Pipeline\]|\++\s|(?:docker|buildah|podman) |Finished: )/;function Xf(e){let t=e.lastIndexOf(":"),n=e.slice(0,t),r=e.slice(t+1);if(t>0&&n.length<=255&&Yf.test(n)&&ty.test(r))return{name:n,tag:r,announced:!1}}function iy(e,t){if(/[;&|<>]/.test(e))return;let n=e.replace(Qf,""),r=Array.from(n.matchAll(/(?:^|\s)(?:-t\s+|--tag[ =])(\S+)/g)),i=t?/^(?:--tls-verify=(?:true|false)\s+)?(\S+)(?:\s+docker:\/\/\1)?$/.exec(n)?.[1]:r.length===1&&r[0][1];if(!(!i||!Xf(i)))return{kind:t?"push":"build",ref:i,progress:t?0:2}}function Zf(e,t,n,r="release",i=!1){let o=typeof e=="string"?Vs(e):e,s=new Map,a=new Set,c,u,d=!1;for(let l of o){let p=ry.test(l)||/^Finished: (?!SUCCESS$)/.test(l);if(u){if(!p&&!Vf.test(l)){Gf[u.progress]?.test(l)&&u.progress++;continue}let{kind:y,ref:v,progress:b}=u,S=!p&&b===Gf.length;y==="build"?S&&a.add(v):S&&a.has(v)?s.set(v,{ref:v,digest:null,proof:"buildah-manifest"}):d=!0,u=void 0}p&&(c||s.size)&&(d=!0);let f=Qf.exec(l);if(f){c&&(d=!0),c=void 0;let y=f[1]==="push";u=iy(l,y),y&&!u&&(d=!0),u?.kind==="build"&&a.delete(u.ref);continue}if(Jf.test(l)){c&&(d=!0),c=Xf(l.replace(Jf,"")),c||(d=!0);continue}let m=/^The push refers to repository \[([^\]]+)\]$/.exec(l)?.[1];if(m){c&&(c.announced||c.name!==m)||m.length>255||!Yf.test(m)?(d=!0,c=void 0):c={name:m,tag:c?.tag,announced:!0};continue}let g=ny.exec(l);if(!c){g&&(d=!0);continue}if(g){let y=g[1],v=c.name+":"+y,b=g[2],S=s.get(v)?.digest;c.tag&&c.tag!==y||S&&S!==b?d=!0:s.set(v,{ref:v,digest:b,proof:"digest"}),c=void 0}else(p||Vf.test(l))&&(d=!0,c=void 0)}return{checkedOutCommit:Wf(o,t,r,n,i),images:[...s.values()],pushComplete:s.size>0&&!c&&!u&&!d}}function oy(e){return e.filter(t=>t.startsWith("Finished:")).length===1&&e.findLast(t=>t.length>0)==="Finished: SUCCESS"}async function cu(e,t){return!!e.run&&!e.run.invalidEvidence&&!e.run.possiblyActive&&t.phase==="success"&&!t.invalidEvidence&&!t.possiblyActive&&!t.invalidParameters&&ie(e.run,t)&&!!t.jenkinsfile&&!!t.number&&t.number===e.run.number&&(!!t.uid||!t.missingCreation&&t.created>0)&&(!e.requestTagged||!!e.requestId&&e.requestId===t.values.IDT_REQUEST_ID)&&Go(e,t)&&await nn(t.values,t.jenkinsfile,e.configuration)===e.signature}async function ep(e,t,n){let{service:r}=e,i=Wr(e);if(!i.length)return;let{deadline:o}=n;await Sr(r,t,n);let s=Vs(await il(r,t.number,n));if(!oy(s))return;let a=await Be(r,t.runName,o,!1,n);if(!ie(t,a)||!ie(a,t)||!await cu(e,a))throw new h("\u53D6\u65E5\u5FD7\u65F6\u539F\u8FD0\u884C\u8EAB\u4EFD\u3001\u4ED3\u5E93\u6216\u914D\u7F6E\u53D1\u751F\u53D8\u5316",409);await Sr(r,a,n);let c=Zf(s,r.repository,r.repositoryHost,e.branch,e.supportsPin);if(Date.now()>=o)throw new h("\u6784\u5EFA\u65E5\u5FD7\u6838\u5BF9\u8D85\u65F6",408);if(c.images.length>16)throw new h("\u955C\u50CF\u56DE\u6267\u8FC7\u591A\uFF0C\u65E0\u6CD5\u6838\u5B9E\u672C\u6B21\u6253\u5305\u8303\u56F4",422);let u=c.images.filter(({ref:l})=>i.includes(l)),d=c.pushComplete&&u.length===i.length&&u.length===c.images.length;return{...c,images:u,pushComplete:d}}async function tp(e,t,n){if(e.mode!=="deploy")return;if(!t.number&&e.buildStages.length)throw new rn("\u539F\u8FD0\u884C\u7F3A\u5C11\u6709\u6548\u7684\u6784\u5EFA\u7F16\u53F7\uFF0C\u65E0\u6CD5\u6838\u5B9E\u65E5\u5FD7\u5F52\u5C5E",422);if(!await cu(e,t))return;let r=await ep(e,t,n);if(!r)return;let i=r.checkedOutCommit,o=i?.length===40||i?.length===64?i:void 0,s=r.pushComplete&&r.images.length===1?r.images[0]:void 0,a=s?.digest?{ref:s.ref,digest:s.digest}:void 0;return{commit:o,image:a}}function ct(e){return{status:"unavailable",checkedOutCommit:null,commitKind:null,images:[],pushComplete:!1,buildStages:[],scanStages:[],skippedStages:[],missingEvidence:[e]}}async function Ys(e,t,n,r){let{deadline:i}=t,{service:o,run:s,skippedStages:a,buildStages:c}=e;if(e.phase!=="success")return ct("\u6253\u5305\u5C1A\u672A\u6210\u529F\u5B8C\u6210");if(e.mode!=="package"||e.branch!=="release"||!Lt(o)||!s||s.invalidEvidence||!A(s.runName)||!/^[1-9]\d*$/.test(s.number)||!a||!c.length||e.deployStages.length)return ct("\u7F3A\u5C11\u6709\u6548\u7684\u6253\u5305\u7F16\u53F7\u3001\u5206\u652F\u6216\u9636\u6BB5\u4FE1\u606F");try{let u=n??await Be(o,s.runName,i,!1,t);if(!await cu(e,u))return ct("\u5B9E\u9645\u8FD0\u884C\u7F16\u53F7\u3001\u72B6\u6001\u3001\u4ED3\u5E93\u6216\u8FD0\u884C\u914D\u7F6E\u4E0E\u6253\u5305\u8BB0\u5F55\u4E0D\u4E00\u81F4");if(["check-code","semgrep-check"].some(k=>/^true$/i.test(u.values[k]??""))&&!e.scanStages?.length)return ct("\u7F3A\u5C11\u672C\u6B21\u6253\u5305\u8981\u6C42\u7684\u626B\u63CF\u9636\u6BB5\u8BB0\u5F55");let l=r??await ht(o,s.runName,i,!1,t),p=ar(e,u,l);if(p.phase!=="success")return ct(p.note||"\u65E0\u6CD5\u6838\u5BF9\u955C\u50CF\u6784\u5EFA\u548C\u5404\u73AF\u5883\u53D1\u5E03\u9636\u6BB5");let f=await ep(e,u,t);if(!f)return ct("\u672A\u53D6\u5F97\u5B8C\u6574\u7684\u6210\u529F\u8FD0\u884C\u65E5\u5FD7\u6216\u786E\u8BA4\u65F6\u7684\u955C\u50CF\u76EE\u6807");let m=f.checkedOutCommit,g=m?.length===40||m?.length===64,{images:y,pushComplete:v}=f,b=[],S=or(e,m??void 0);return S&&b.push(S),e.expectedCommit&&e.expectedCommit!==m&&b.push("\u5B9E\u9645\u68C0\u51FA\u63D0\u4EA4\u4E0E\u6307\u5B9A\u7248\u672C\u4E0D\u4E00\u81F4\u6216\u7F3A\u5C11\u5B8C\u6574\u63D0\u4EA4\u53F7"),m||b.push("\u672A\u80FD\u552F\u4E00\u786E\u8BA4\u4E1A\u52A1\u4ED3\u5E93\u6784\u5EFA\u524D\u7684\u68C0\u51FA\u63D0\u4EA4\u53F7"),v||b.push("\u955C\u50CF\u63A8\u9001\u56DE\u6267\u4E0D\u5B8C\u6574\u6216\u4E0E\u672C\u6B21\u670D\u52A1\u4E0D\u7B26"),y.some(k=>!k.digest)&&b.push("\u672A\u53D6\u5F97\u4E0D\u53EF\u53D8\u7684\u955C\u50CF\u6E05\u5355\u6458\u8981\uFF0C\u65E0\u6CD5\u786E\u8BA4\u5236\u54C1\u662F\u5426\u4E00\u81F4"),{status:b.length?"partial":g?"complete":"needs-git",checkedOutCommit:m,commitKind:m?g?"full":"abbreviated":null,images:y,pushComplete:v,buildStages:c,scanStages:e.scanStages??[],skippedStages:a,missingEvidence:b}}catch(u){return u instanceof h&&u.code===409?ct(u.message):u instanceof h&&u.code===401?ct("\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u767B\u5F55\u540E\u67E5\u8BE2\u539F\u8BF7\u6C42"):u instanceof h&&u.code===403?ct("\u65E0\u6743\u8BFB\u53D6\u672C\u6B21\u8FD0\u884C\u6216\u65E5\u5FD7"):u instanceof h&&[408,413,422].includes(u.code)?ct(u.message):ct("\u672C\u6B21\u8FD0\u884C\u8BE6\u60C5\u3001\u9636\u6BB5\u6216\u65E5\u5FD7\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u6309\u539F\u8BF7\u6C42\u7F16\u53F7\u91CD\u65B0\u67E5\u8BE2")}}var np=3,sy=15*6e4;function pe(e,t){return{...e,phase:"unverified",note:t,readinessUntil:void 0,retrySafe:!1,nextCheckAt:void 0}}function uu(e){let t={...e,lastCheckedAt:Date.now()};return delete t.checkFailures,delete t.nextCheckAt,delete t.checkReason,delete t.trackingError,delete t.missingCount,delete t.manualOnly,t}function po(e,t,n=!1,r=!1){let i=(e.checkFailures??0)+1,o=r?(e.missingCount??0)+1:void 0,s=i>=np,a=Date.now(),c=Math.min(sy,I.panelPoll*2**Math.min(i-1,8)),u={...e,checkFailures:i,trackingError:s,missingCount:o,checkReason:t,nextCheckAt:a+c,retrySafe:!1};if(n){if(s||e.readinessUntil&&a>=e.readinessUntil)return pe(u,t+"\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u6838\u9A8C\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C");u.phase="running"}else{if(s&&!e.run)return u.phase="unknown",u.manualOnly=!0,delete u.nextCheckAt,u.note=t+"\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u5339\u914D\uFF0C\u8BF7\u5230\u63A7\u5236\u53F0\u6838\u5B9E\u540E\u624B\u52A8\u5173\u8054\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002",u;o&&o>=np&&(u.phase="unknown")}return u.note=t+(s?"\uFF0C\u4ECD\u5728\u56DE\u67E5\uFF0C\u53EF\u6838\u5B9E\u540E\u7ED3\u675F\u672C\u5730\u8DDF\u8E2A":"\uFF0C\u7A0D\u540E\u7EE7\u7EED\u67E5\u8BE2")+"\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002",u}function ay(e){return e.run?.phase==="success"||e.run?.phase==="failed"}function bi(e,t,n=!1,r=!1){let i=t instanceof h?t.code:0;i===401&&vr("task").catch(()=>{});let o=t instanceof rn?t.message:i===401?"\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55":i===403?"\u5F53\u524D\u8D26\u53F7\u65E0\u6743\u8BFB\u53D6\u8FD0\u884C\u6216\u90E8\u7F72\u4FE1\u606F":i===404?r?"\u672A\u627E\u5230\u539F\u8FD0\u884C":"\u672A\u627E\u5230\u6838\u9A8C\u6240\u9700\u7684\u8BB0\u5F55":i===408?"\u67E5\u8BE2\u8D85\u65F6":i===429?"\u5E73\u53F0\u9650\u5236\u67E5\u8BE2\u9891\u7387":i===409?"\u8FD4\u56DE\u7684\u8FD0\u884C\u6216\u90E8\u7F72\u6807\u8BC6\u4E0E\u539F\u76EE\u6807\u51B2\u7A81":i===413?"\u6784\u5EFA\u65E5\u5FD7\u8D85\u51FA\u8BFB\u53D6\u9650\u5236":i===422?"\u5B9E\u4F8B\u5206\u9875\u6216\u8FD4\u56DE\u8BC1\u636E\u4E0D\u5B8C\u6574":i>=500?"\u5E73\u53F0\u6682\u4E0D\u53EF\u7528\u6216\u54CD\u5E94\u4E0D\u5B8C\u6574":"\u7F51\u7EDC\u5F02\u5E38\u6216\u65E0\u6CD5\u8BFB\u53D6\u5E73\u53F0\u54CD\u5E94";return n&&[400,401,403,409,413,422].includes(i)?pe(po(e,o,!0),o):po(e,o,n,i===404&&r)}async function rp(e,t,n){let{deadline:r}=n,i=pt(e);if(!i||!e.deployed)return pe(e,"\u7F3A\u5C11\u786E\u8BA4\u65F6\u7684\u552F\u4E00\u53D1\u5E03\u76EE\u6807\u3001\u5BF9\u8C61 UID \u6216\u5BB9\u5668\uFF0C\u8BF7\u6838\u5BF9\u539F\u90E8\u7F72");let o=i.action==="restart",s={...e,stage:o?"\u6838\u5BF9\u5B9E\u4F8B\u91CD\u542F":"\u6838\u5BF9\u65B0\u7248\u672C\u5B9E\u4F8B"};e.targets?.test&&(s.testWorkload=i);let a=or(e);if(a)return pe(s,a);if(e.expectedCommit&&e.checkedOutCommit!==e.expectedCommit)return pe(s,"\u5B9E\u9645\u68C0\u51FA\u63D0\u4EA4\u4E0E\u6307\u5B9A\u7248\u672C\u4E0D\u4E00\u81F4\u6216\u7F3A\u5C11\u8BC1\u636E\uFF0C\u76EE\u6807\u5206\u652F\u53EF\u80FD\u5DF2\u88AB\u5176\u4ED6\u4EBA\u66F4\u65B0");if(!o||e.buildStages.length||e.imageTargets?.length){let u=Wr(e);if(!e.checkedOutCommit||!e.buildStages.length)return pe(s,"\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u7F3A\u5C11\u5B9E\u9645\u6784\u5EFA\u7684\u5B8C\u6574\u68C0\u51FA\u63D0\u4EA4\u6216\u6784\u5EFA\u9636\u6BB5\u8BC1\u636E");if(!e.image||u.length!==1||u[0]!==e.image.ref)return pe(s,"\u7F3A\u5C11\u4E0E\u786E\u8BA4\u4ED3\u5E93\u3001\u6807\u7B7E\u548C\u8FD0\u884C\u7F16\u53F7\u4E00\u81F4\u7684\u955C\u50CF\u63A8\u9001\u6458\u8981")}let c=e.readinessUntil??Date.now()+I.readinessTimeout;s.readinessUntil=c;try{let u;if(o){let d=t.find(l=>e.deployStages.includes(l.name));if(e.deployStages.length!==1||!d?.startedAt||!d.completedAt)return pe(s,"\u91CD\u542F\u9636\u6BB5\u5DF2\u6267\u884C\uFF0C\u7F3A\u5C11\u9636\u6BB5\u8D77\u6B62\u65F6\u95F4\uFF0C\u91CD\u542F\u6548\u679C\u5F85\u6838\u9A8C\u3002\u6B64\u64CD\u4F5C\u672A\u6307\u5B9A\u66F4\u65B0\u955C\u50CF");u=await hf(i,d.startedAt,d.completedAt,r,n)}else u=await Ds(i,e.image,i.container,r,n);if(s.instance={status:u,at:Date.now(),action:i.action,uid:i.uid,container:i.container},u==="conflict")return pe(s,o?"\u91CD\u542F\u9636\u6BB5\u5DF2\u6267\u884C\uFF0C\u5B9E\u4F8B\u5F52\u5C5E\u3001\u5C31\u7EEA\u6761\u4EF6\u6216\u91CD\u542F\u6807\u8BB0\u51B2\u7A81\uFF0C\u8BF7\u6838\u5BF9\u5B9E\u4F8B\u8BB0\u5F55":"\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u76EE\u6807\u5BB9\u5668\u3001\u5B9E\u4F8B\u5F52\u5C5E\u3001\u5C31\u7EEA\u6761\u4EF6\u6216\u955C\u50CF\u6458\u8981\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u6D41\u6C34\u7EBF\u56DE\u6267\u548C\u5B9E\u4F8B\u8BB0\u5F55");s.ready=u==="ready"?!0:u==="rolling"?!1:void 0}catch(u){return u instanceof h&&[409,422].includes(u.code)&&(s.instance={status:u.code===409?"conflict":"missing",at:Date.now(),action:i.action,uid:i.uid,container:i.container}),bi(s,u,!0)}return Date.now()>=c?pe(s,"\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u5B9E\u4F8B\u672A\u5728\u9884\u671F\u65F6\u95F4\u5185\u5168\u90E8\u5C31\u7EEA"):s.ready===!0?o&&e.expectedCommit?pe(s,"\u5DF2\u6838\u5B9E\u5B9E\u4F8B\u91CD\u542F\uFF0C\u91CD\u542F\u672A\u6307\u5B9A\u66F4\u65B0\u955C\u50CF\uFF0C\u6307\u5B9A\u63D0\u4EA4\u662F\u5426\u4E0A\u7EBF\u4ECD\u5F85\u6838\u9A8C"):{...s,phase:"success",readinessUntil:void 0,note:o?"\u5DF2\u6838\u5B9E\u5B9E\u4F8B\u91CD\u542F\u5E76\u5168\u90E8\u5C31\u7EEA\uFF0C\u6B64\u64CD\u4F5C\u672A\u6307\u5B9A\u66F4\u65B0\u955C\u50CF":"\u5DF2\u6838\u5B9E\u6784\u5EFA\u7248\u672C\u3001\u53D1\u5E03\u9636\u6BB5\u548C\u5168\u90E8\u5C31\u7EEA\u5B9E\u4F8B\u7684\u955C\u50CF\u6458\u8981"}:s.ready===void 0?pe(s,o?"\u91CD\u542F\u9636\u6BB5\u5DF2\u6267\u884C\uFF0C\u7F3A\u5C11\u5B9E\u4F8B\u91CD\u542F\u6216\u5C31\u7EEA\u8BC1\u636E\uFF0C\u91CD\u542F\u6548\u679C\u5F85\u6838\u9A8C":"\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u5F53\u524D\u5B9E\u4F8B\u5F52\u5C5E\u3001\u955C\u50CF\u7248\u672C\u6216\u5C31\u7EEA\u8BC1\u636E\u4E0D\u8DB3\uFF0C\u8BF7\u6838\u5BF9\u662F\u5426\u4ECD\u8FD0\u884C\u65E7\u7248\u672C"):{...s,phase:"running",note:o?"\u7B49\u5F85\u91CD\u542F\u540E\u7684\u5B9E\u4F8B\u5168\u90E8\u5C31\u7EEA":"\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u7B49\u5F85\u65B0\u7248\u672C\u5B9E\u4F8B\u5168\u90E8\u5C31\u7EEA"}}function Qs(e,t,n,r=!1){return e.run?ip(e)||r&&e.phase==="queued"&&!e.reused&&!e.lastCheckedAt?{...e,previous:[...e.previous,t.runName],run:void 0,phase:"unknown",note:n+"\uFF0C\u672A\u80FD\u552F\u4E00\u5339\u914D\u672C\u6B21\u8FD0\u884C\uFF0C\u8BF7\u6309\u8BF7\u6C42\u7F16\u53F7\u4EBA\u5DE5\u6838\u5BF9\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002"}:pe(e,n+"\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C"):po(e,n+"\uFF0C\u5217\u8868\u4E0E\u8BE6\u60C5\u4E0D\u4E00\u81F4")}function ip(e){let t=e.run;return e.phase==="queued"&&!e.reused&&!e.lastCheckedAt&&t?.phase==="queued"&&!t.number&&!t.uid&&!t.requestKey&&(!t.created||t.created===e.started)}async function cy(e,t,n){let r=e.service;if(e.readinessUntil&&Date.now()>=e.readinessUntil)return pe(e,"\u53D1\u5E03\u9636\u6BB5\u6210\u529F\uFF0C\u5B9E\u4F8B\u672A\u5728\u9884\u671F\u65F6\u95F4\u5185\u5168\u90E8\u5C31\u7EEA");ke(r);let{deadline:i}=t,o=e.run;if(!o){let m=await Ki(r,i,{reconcileSince:e.started-5e3,scope:t});if(o=await Ws(e,m),!o)return po({...e,phase:"unknown"},"\u672A\u80FD\u552F\u4E00\u5339\u914D\u672C\u6B21\u8BF7\u6C42\u7F16\u53F7\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C")}if(!A(o.runName))return pe(e,"\u539F\u8FD0\u884C\u8D44\u6E90\u540D\u65E0\u6548\uFF0C\u8BF7\u5728\u63A7\u5236\u53F0\u6838\u5B9E");let s;try{s=await Be(r,o.runName,i,!1,t)}catch(m){return bi(e,m,ay(e),!!e.run)}if(!e.reused&&!lo(e,s))return Qs(e,s,"\u56DE\u6267\u65F6\u95F4\u4E0D\u7B26");if(s.invalidEvidence)return pe(e,"\u8FD0\u884C\u7F16\u53F7\u3001\u8EAB\u4EFD\u3001\u65F6\u95F4\u6216\u72B6\u6001\u5B58\u5728\u51B2\u7A81\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C");if(!ie(ip(e)?{...o,missingCreation:!0}:o,s))return Qs(e,s,"\u5B9E\u9645\u8FD0\u884C\u6807\u8BC6\u3001\u7F16\u53F7\u6216\u65F6\u95F4\u4E0E\u539F\u8FD0\u884C\u4E0D\u4E00\u81F4");let a=s.values.IDT_REQUEST_ID;if(!e.reused&&(a&&a!==e.requestId||e.requestTagged&&(!e.requestId||a!==e.requestId||s.invalidParameters)))return Qs(e,s,"\u56DE\u6267\u8BF7\u6C42\u7F16\u53F7\u7F3A\u5931\u3001\u91CD\u590D\u6216\u4E0D\u4E00\u81F4",!0);let c=!s.invalidParameters&&!!s.jenkinsfile&&await nn(s.values,s.jenkinsfile,e.configuration)===e.signature;if(!c&&(s.phase==="success"||s.phase==="failed"||e.reused||s.invalidParameters))return Qs(e,s,"\u5B9E\u9645\u8FD0\u884C\u5B9A\u4E49\u6216\u53C2\u6570\u4E0E\u786E\u8BA4\u65F6\u4E0D\u4E00\u81F4");let u={...e,run:ge(s),retrySafe:!1,ready:void 0};delete u.instance,e.targets?.test&&pt(e)&&(u.testWorkload=e.releaseTarget);let d=s.phase==="success"||s.phase==="failed",l;try{l=await ht(r,s.runName,i,!1,t)}catch(m){return s.phase==="queued"&&m instanceof h&&m.code===404?ar(u,s,[]):bi(d?u:{...u,phase:s.phase},m,d)}let p=ar(u,s,l);if(!yn(s,l))return pe(p,p.note);if(p.mode==="deploy"&&c){let m=Xo(e,l);if(e.deployed===!0||m===!0?p.deployed=!0:m===!1?p.deployed=!1:delete p.deployed,s.phase==="failed")if(p.deployed===!0)p.note="\u53D1\u5E03\u9636\u6BB5\u5DF2\u6210\u529F\uFF0C\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u5B9E\u9645\u7248\u672C\u548C\u5B9E\u4F8B";else if(m===!1)p.retrySafe=!0;else return pe(p,"\u6D41\u6C34\u7EBF\u5931\u8D25\uFF0C\u65E0\u6CD5\u786E\u8BA4\u53D1\u5E03\u9636\u6BB5\u662F\u5426\u5DF2\u751F\u6548\uFF0C\u8BF7\u6838\u5BF9\u539F\u8FD0\u884C")}if(s.phase!=="success")return p;if(p.phase==="success"&&!Go(p,s))return pe(p,"\u539F\u8FD0\u884C\u7684\u4ED3\u5E93\u4E3B\u673A\u3001\u7AEF\u53E3\u3001\u8DEF\u5F84\u3001\u5206\u652F\u6216\u6307\u5B9A\u63D0\u4EA4\u4E0E\u786E\u8BA4\u8BB0\u5F55\u4E0D\u7B26\u6216\u7F3A\u5931");if(p.mode==="package"){if(p.phase!=="success")return p;let m=await Ys(p,t,s,l);if(p.checkedOutCommit=m.commitKind==="full"?m.checkedOutCommit??void 0:void 0,p.images=m.images.length?m.images:void 0,m.status!=="complete"){let g=m.missingEvidence.join("\uFF0C")||"\u65E0\u6CD5\u6838\u5B9E\u5B8C\u6574\u7684\u6253\u5305\u63D0\u4EA4\u53F7";return m.status==="unavailable"&&/读取失败|超时/.test(g)?po(p,g,!0):pe(p,g)}return p}if(p.phase==="success"&&!pt(p))return pe(p,"\u53D1\u5E03\u9636\u6BB5\u5DF2\u6267\u884C\uFF0C\u7F3A\u5C11\u786E\u8BA4\u65F6\u7684\u76EE\u6807\u3001UID \u6216\u5BB9\u5668\u8BB0\u5F55\uFF0C\u65E0\u6CD5\u6838\u5B9E\u5B9E\u4F8B");if(n&&p.phase==="success"&&p.deployed===!0){try{p.image&&await Sr(r,s,t)}catch(m){return bi({...p,checkedOutCommit:void 0,image:void 0},m,!0)}return rp(p,l,t)}let f;try{f=await tp(p,s,t)}catch(m){if(p.phase==="success")return bi({...p,checkedOutCommit:void 0,image:void 0},m,!0)}return p.checkedOutCommit=f?.commit,p.image=f?.image,p.phase!=="success"?p:rp(p,l,t)}async function mo(e,t,n=!1){if(!e.run&&(!e.requestId||!e.requestTagged))return{...e,phase:"unknown",retrySafe:!1,manualOnly:!0,nextCheckAt:void 0,note:"\u5E73\u53F0\u672A\u63D0\u4F9B\u8BF7\u6C42\u7F16\u53F7\uFF0C\u65E0\u6CD5\u552F\u4E00\u5339\u914D\uFF0C\u8BF7\u5728\u63A7\u5236\u53F0\u6838\u5B9E\u8FD0\u884C\u8D44\u6E90\u540D\u540E\u624B\u52A8\u5173\u8054\u3002\u8BF7\u52FF\u91CD\u590D\u63D0\u4EA4\u3002"};let r;try{r=await cy(e,t,n)}catch(i){r=bi(e,i,!!e.readinessUntil)}return r.phase==="success"&&Le({...r,readinessUntil:void 0})!=="success"&&(r=pe(r,"\u7F3A\u5C11\u5B8C\u6574\u7684\u539F\u8FD0\u884C\u3001\u7248\u672C\u6216\u90E8\u7F72\u8BC1\u636E\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u8BE6\u60C5")),r.phase!=="running"&&delete r.readinessUntil,r.checkFailures===e.checkFailures&&(r=uu(r)),ne(r)||delete r.nextCheckAt,r}var Xs=new Map;async function op(e,t,n){Xs.set(e.id,{job:e,retry:t});try{return await n()}finally{Xs.delete(e.id)}}function sp(e,t,n,r){let i=Xs.get(e);Xs.delete(e);let o=t.filter(a=>a.id===e),s=o[0];if(!i||i.retry!==r||o.length!==1||!s||s.phase!=="submit"||s.status!=="running"||s.batchId||s.retryOf!==r?.jobId||!ce(s.commit)||s.commit!==n.expectedCommit||s.target!==n.branch||s.serviceId!==n.service.id||s.serviceKey!==Ee(n.service)||s.binding.host!==n.service.repositoryHost||s.binding.repository!==n.service.repository||s.signature!==n.signature||s.configuration!==n.configuration||s.accountKey!==n.accountKey||!Sn(s,n)||!Sn(i.job,n)||i.job.commit!==s.commit||i.job.signature!==s.signature)throw new h("\u7F3A\u5C11\u672C\u6B21\u4E00\u952E\u53D1\u5E03\u6388\u6743\uFF0C\u6216\u76EE\u6807\u4E0E\u5DF2\u786E\u8BA4\u8BA1\u5212\u4E0D\u4E00\u81F4",409)}function ap({branch:e,expectedCommits:t}){return $t(e)||(Object.values(t).some(n=>!ir.test(n))?"\u8BF7\u8F93\u5165 40 \u6216 64 \u4F4D\u5B8C\u6574\u63D0\u4EA4\u53F7\uFF0C\u53EA\u7528\u6570\u5B57\u548C\u5C0F\u5199 a \u5230 f\u3002":"")}var Zs="\u6279\u6B21\u3001\u76EE\u6807\u6216\u7248\u672C\u5DF2\u53D8\u5316\uFF0C\u8BF7\u6682\u505C\u53D1\u5E03\u5E76\u6838\u5BF9\u539F\u4EFB\u52A1\u3002";function cp(e){if(e.targetRevision===void 0)throw Error(Zs);let t=+!!e.batch,n=e.version+t,r=e.targetRevision+t;if(!Number.isSafeInteger(n)||!Number.isSafeInteger(r))throw Error(Zs);return{version:n,targetRevision:r}}function du(e){let t=e.releaseTarget;return z([t?.cluster,t?.namespace,t?.kind,t?.name,t?.uid,t?.action,t?.container,e.imageTargets?.map(n=>[n.repository,n.tagPattern]),e.mandatoryScans,e.armRequested,e.supportsPin,e.versionMode,e.versionPinned,e.expectedCommit])}function uy(e,t,n,r,i){return e.mode==="deploy"&&e.targets?.[r]===!0&&e.targets[r==="pre"?"test":"pre"]===!1&&e.service.id===n.id&&e.branch===t.branch&&e.signature===n.signature&&e.expectedCommit===t.expectedCommits[n.id]&&e.submissionVersion===i.version&&i.targetRevision!==void 0&&e.targetRevision===i.targetRevision}function lu(e,t,n,r){let i=e.filter(s=>s.id===t.batch&&!s.releaseJobId&&s.mode==="deploy"),o=i[0]?.tasks.filter(s=>s.service.id===t.id)??[];if(i.length===1&&o.length===1&&uy(o[0],n,t,r,t))return o[0]}function dy(e){let t=Kt(e);return t.phase==="success"?"\u5DF2\u6838\u5B9E\u5B8C\u6210":t.retrySafe&&!e.reused&&!e.trackingError&&!e.manualOnly&&!e.run?.possiblyActive&&(e.run?e.deployed===!1&&e.run.runName:e.requestId&&e.deployed===void 0&&!e.lastCheckedAt&&!e.image&&!e.checkedOutCommit&&!e.stage&&!e.ready)?"\u53EF\u91CD\u65B0\u9884\u89C8":t.deployed?"\u5DF2\u90E8\u7F72\u5F85\u6838 \xB7 \u8DDF\u8E2A\u539F\u4EFB\u52A1":t.accepted?"\u8DDF\u8E2A\u539F\u4EFB\u52A1 \xB7 "+t.label:"\u53D7\u7406\u5F85\u6838"}function up(e,t,n){let r=e.waves.map(a=>a.members.map(c=>{let u=c.batch&&lu(t,c,a,n),d=e.pending,l=d?.ids.includes(c.id)?d.batchId&&!d.ready?"\u51C6\u5907\u786E\u8BA4\uFF0C\u5C1A\u672A\u53D1\u9001":"\u56DE\u6267\u5F85\u6838":c.batch?!u||!c.from?"\u7F3A\u5C11\u539F\u6279\u6B21\u8BC1\u636E":dy(u):"\u672A\u53D1\u51FA";return{...c,label:l}})),i=r.findIndex(a=>a.some(c=>c.label!=="\u5DF2\u6838\u5B9E\u5B8C\u6210")),o=r[i]?.filter(a=>a.label!=="\u5DF2\u6838\u5B9E\u5B8C\u6210")??[],s=!!e.pending||o.some(a=>!["\u672A\u53D1\u51FA","\u53EF\u91CD\u65B0\u9884\u89C8"].includes(a.label));return{waves:r,index:i,paused:s,ids:s?[]:o.map(a=>a.id)}}var ea=e=>typeof e=="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(e);function ta(e,t,n,r,i){return z([e,t,n.id,n.revision,r,i])}function dp(e,t){if(!/^[a-f0-9]{64}$/.test(e)||!["test","pre"].includes(t))throw Error("\u8BF7\u5148\u6838\u5B9E\u8D26\u53F7\u548C\u73AF\u5883");return"ks.groups.v1."+e+"."+t}var ly="\u672C\u5730\u7EC4\u5408\u8BB0\u5F55\u4E0D\u5B8C\u6574\uFF0C\u5DF2\u6682\u505C\u3002\u8BF7\u5230\u8FD0\u884C\u4E2D\u5FC3\u6838\u5BF9\u539F\u4EFB\u52A1\u3002",St=e=>typeof e=="string"&&!!e.trim()&&!/[\x00-\x1f]/.test(e),fu=e=>St(e)&&/^[a-f0-9]{64}$/.test(e);function Si(e,t){return e&&typeof e=="object"&&!Array.isArray(e)&&Object.keys(e).every(n=>t.split(" ").includes(n))}function fy(e){if(!Si(e,"id name revision waves pending")||!St(e.name)||e.name.length>60||!St(e.id)||!St(e.revision)||!Array.isArray(e.waves)||!e.waves.length)return!1;let t=new Set;for(let r of e.waves){if(!Si(r,"branch checks expectedCommits members")||!St(r.branch)||!Si(r.checks,"sonar semgrep arm")||Object.values(r.checks).some(o=>typeof o!="boolean")||!Array.isArray(r.members)||!r.members.length||r.members.length>30)return!1;let i=r.members.map(o=>o.id);if(!r.expectedCommits||Array.isArray(r.expectedCommits)||typeof r.expectedCommits!="object"||Object.entries(r.expectedCommits).some(([o,s])=>!i.includes(o)||!St(s))||ap(r))return!1;for(let o of r.members){if(!Si(o,"id mapping signature policy version targetRevision batch from")||!St(o.id)||t.has(o.id)||!fu(o.mapping)||!fu(o.signature)||!fu(o.policy)||o.targetRevision!==void 0&&(!Number.isSafeInteger(o.targetRevision)||o.targetRevision<0)||o.from!==void 0&&(!St(o.from)||!ea(o.batch))||!Number.isSafeInteger(o.version)||o.version<0||o.batch!==void 0&&!St(o.batch))return!1;t.add(o.id)}}let n=e.pending;return n===void 0?!0:!n||!Array.isArray(n.ids)||!n.ids.length||new Set(n.ids).size!==n.ids.length||!n.ids.every(r=>t.has(r))?!1:n.batchId===void 0?Si(n,"at ids")&&Number.isSafeInteger(n.at)&&n.at>0:Si(n,"ids batchId from ready")&&ea(n.batchId)&&St(n.from)&&typeof n.ready=="boolean"&&e.waves.some(r=>n.ids.every(i=>r.members.some(o=>o.id===i)))}async function lp(e){let t=(await chrome.storage.local.get(e))[e];if(t===void 0)return[];try{if(typeof t.content=="string"&&t.checksum===await z([e,t.content])){let n=JSON.parse(t.content);if(Array.isArray(n)&&n.every(fy)&&new Set(n.map(r=>r.id)).size===n.length)return n}}catch{}throw Error(ly)}var kt=()=>new h(Zs,409);async function go(e,t,n,r){let i=e[0]?.options?.pre?"pre":"test",o=e.map(f=>f.service.id),a=(await lp(dp(n.subject,i))).find(f=>f.id===t.id);if(!a)throw kt();let c=a.pending;if(r){if(!c?.batchId||!c.ready||c.from!==t.revision||c.batchId!==r||JSON.stringify(c.ids)!==JSON.stringify(o))throw kt()}else if(c||a.revision!==t.revision)throw kt();let u=await it();if(!B(u,n))throw kt();let d=up({...a,pending:void 0},u.batches,i);if(!o.length||JSON.stringify(d.ids)!==JSON.stringify(o))throw kt();let l=[];for(let[f,m]of a.waves.entries())for(let g of m.members){let y=e.find(k=>k.service.id===g.id);if(y){let k=cp(g);if(y.mode!=="deploy"||!y.options?.[i]||y.branch!==m.branch||y.expectedCommit!==m.expectedCommits[g.id]||y.signature!==g.signature||y.submissionVersion!==k.version||y.targetRevision!==k.targetRevision||await z(tt(y.service))!==g.mapping||await du(y)!==g.policy)throw kt()}if(!g.batch)continue;let v=lu(u.batches,g,m,i),b=u.batches.find(k=>k.id===g.batch);if(f>d.index||!v||!b?.wave||!g.from||b.releaseJobId!==void 0||await z(tt(v.service))!==g.mapping||await du(v)!==g.policy)throw kt();let S=b.tasks.map(k=>k.service.id);if(new Set(S).size!==S.length||S.some(k=>!m.members.some(R=>R.id===k))||b.wave!==await ta(n.subject,i,{id:a.id,revision:g.from},S,b.id))throw kt();y||l.push({batch:b.id,wave:b.wave,task:v})}return fp(l,u,n),{proof:await z([n.subject,n.epoch,i,a.waves,l]),dependencies:l}}function fp(e,t,n){if(!B(t,n))throw kt();for(let{task:r,batch:i,wave:o}of e){let s=t.batches.find(c=>c.id===i),a=s?.tasks.filter(c=>c.service.id===r.service.id);if(s?.wave!==o||a?.length!==1||JSON.stringify(a[0])!==JSON.stringify(r)||Le(r)!=="success"||!pt(r)||r.trackingError||r.manualOnly||we(t,r.service.id)!==r.submissionVersion+1||Pe(t,r)!==r.targetRevision+1)throw kt();wt(t,r.service)}}async function ho(e,t,n){if(!e.length)return;let r=Math.min(n,Date.now()+I.evidenceTimeout),i=fo(t,r,!0);return await Oe(e,async({task:o})=>{let s=pt(o),a=()=>new h("\u524D\u6279\u76EE\u6807\u6216\u7248\u672C\u5DF2\u53D8\u5316\uFF0C\u6216\u65E0\u6CD5\u786E\u8BA4\u5168\u90E8\u5B9E\u4F8B\u5C31\u7EEA\u3002\u8BF7\u6838\u5BF9\u539F\u4EFB\u52A1\u3002",409);if(s.action==="restart"){let c=await mo(o,i,!0);if(c.checkFailures||Le(c)!=="success"||Li(c)?.status!=="ready")throw a()}else if(!o.image||await Ds(s,o.image,s.container,r,i)!=="ready")throw a()}),await i.verify(),o=>{i.checkOwner(o),fp(e,o,t)}}var Rr=new Set,ki=new Set,na=new Map,Ri=e=>e.service.id;function pp(e,t){let n=t.services.filter(r=>r.id===e.id);return n.length===1&&kn(e,n[0])&&e.workloadMode===n[0].workloadMode}function _n(e){if(e.connection==="recovering")throw new h("\u6B63\u5728\u590D\u6838 KubeSphere \u4F1A\u8BDD\uFF0C\u8BF7\u6062\u590D\u5728\u7EBF\u540E\u91CD\u65B0\u786E\u8BA4\u90E8\u7F72\u6216\u6253\u5305",409);if(e.connection==="login")throw new h("\u8BF7\u767B\u5F55 KubeSphere \u540E\u91CD\u65B0\u68C0\u67E5\u90E8\u7F72\u6216\u6253\u5305\u8BF7\u6C42",401);if(e.connection==="denied")throw new h("\u5F53\u524D\u8D26\u53F7\u65E0\u9879\u76EE\u8BBF\u95EE\u6743\u9650\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55\u6216\u5237\u65B0",403);if(e.connection!=="online")throw new h("\u5F53\u524D\u8FDE\u63A5\u5F02\u5E38\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5\u540E\u786E\u8BA4\u90E8\u7F72\u6216\u6253\u5305",409)}async function Kn(e,t,n="poll",r,i,o){o?.checkOwner();let s=n==="outcome";if(!i||!s&&!await re("batch",e,i)){if(n==="poll")return!1;throw new h("\u767B\u5F55\u8D26\u53F7\u6216\u539F\u4EFB\u52A1\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9",409)}o?.checkOwner();let a=n==="send",c,u=d=>{let l=d.batches.find(g=>g.id===e),p=l?.tasks.findIndex(g=>g.service.id===t.service.id)??-1,f=l?.tasks[p];if(!l||!f||f.trackingRevision!==t.trackingRevision||f.requestId!==t.requestId&&!(f.phase==="submitting"&&t.reused)||!a&&f.started!==t.started||(n==="recheck"?!nc(f):!ne(f))||n==="resolve"&&!tc(f)||r&&(r.run?.runName!==f.run?.runName||r.run?.number!==f.run?.number||r.phase!==f.phase||r.signature!==f.signature)||a&&(f.phase!=="submitting"||f.signature!==t.signature||f.expectedCommit!==t.expectedCommit||!Sn(f,t))){if(n!=="poll")throw new h("\u5F53\u524D\u4EFB\u52A1\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9",409);return}if(f.run&&f.run.runName!==t.run?.runName&&(t.run||f.phase!=="queued"||!t.previous.includes(f.run.runName)))return;let m={...t,trackingRevision:(f.trackingRevision??0)+1};l.tasks[p]=m,nu(l,m),c=m};return s?await Rs(d=>u({batches:d})):n==="poll"?await Rs(d=>u({batches:d}),i):await iu(d=>{if(o?.checkOwner(),!B(d,i))throw new h("\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9",409);if(a&&(_n(d),!pp(t.service,d)))throw new h("\u670D\u52A1\u5DF2\u4E0B\u7EBF\u6216\u5173\u8054\u5DF2\u66F4\u65B0\uFF0C\u672A\u53D1\u9001\u8BF7\u6C42",409);u(d)}),c&&Object.assign(t,c),!!c}async function py(e,t,n){let r=e+"|"+t.service.id;if(!(t.phase==="submitting"||t.manualOnly||Rr.has(Ri(t))||ki.has(r)||t.nextCheckAt&&t.nextCheckAt>Date.now())){ki.add(r);try{let i={subject:n.accountSubject??"",epoch:n.accountEpoch??""};if(!await gr("batch",e,i))return;let o=na.get(r),s=!!t.readinessUntil&&o?.epoch===i.epoch&&o.revision===t.trackingRevision,a=fo(i,Math.min(t.readinessUntil??1/0,Date.now()+I.evidenceTimeout)),c=await mo(t,a,s);if(a.failed||!await gr("batch",e,i))return;await Kn(e,c,"poll",t,i)&&c.readinessUntil&&!c.checkFailures&&c.trackingRevision!==void 0?na.set(r,{epoch:i.epoch,revision:c.trackingRevision}):na.delete(r)}finally{ki.delete(r)}}}var pu=new Map;function mu(e){let t=pu.get(e);if(t)return t;let n=my(e).finally(()=>pu.delete(e));return pu.set(e,n),n}async function xr(){await Promise.all([mu("deploy"),mu("package")]),await ve()}async function my(e){let t=await Af();if(t.connection==="recovering")return;let n=t.batches.filter(r=>r.mode===e).flatMap(r=>r.tasks.filter(ne).map(i=>({batch:r.id,t:i})));await Oe(n,async({batch:r,t:i})=>py(r,i,t))}async function gy({id:e,releaseJobId:t},n,r,i,o,s,a){s&&(o=Math.min(o,s.deadline));let c=()=>{if(Date.now()>=o)throw new h("\u6279\u6B21\u51C6\u5907\u8D85\u65F6\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42",408)},u=n.service,d=!1,l=!1;try{if(c(),!await re("batch",e,i))throw new h("\u767B\u5F55\u8D26\u53F7\u6216\u539F\u4EFB\u52A1\u5DF2\u53D8\u5316",409);s&&await kr(s,e);let p=await vi({service:u,branch:n.branch,checks:r.checks,mode:n.mode,options:r.options,expectedCommit:n.expectedCommit,requestId:n.requestId,verifyOnly:r.verifyOnly,requirePin:r.requirePin},void 0,{retry:s,expected:i,deadline:o}),{preview:f,template:m,previous:g}=p;if(!r.accountKey)throw new h("\u7F3A\u5C11\u786E\u8BA4\u65F6\u7684\u767B\u5F55\u4F1A\u8BDD\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);if(f.error||f.signature!==n.signature||!yt(r,f)||f.versionMode!==r.versionMode||f.versionPinned!==r.versionPinned||f.expectedCommit!==n.expectedCommit||f.targetContainer!==r.targetContainer||f.configuration!==r.configuration)throw new h(f.error||"\u8FD0\u884C\u53C2\u6570\u6216\u6D41\u6C34\u7EBF\u5B9A\u4E49\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",409);let y=m.params.filter(b=>b.name==="IDT_REQUEST_ID"),v=m.params.filter(b=>b.name==="EXPECTED_COMMIT");if(y.length>1||y.length&&y[0].value!==n.requestId||(f.supportsPin?v.length!==1||v[0].value!==(n.expectedCommit??""):v.length!==0))throw new h("\u8BF7\u6C42\u7F16\u53F7\u6216\u9884\u671F\u7248\u672C\u4E0E\u8FD0\u884C\u53C2\u6570\u4E0D\u4E00\u81F4\uFF0C\u672A\u63D0\u4EA4",409);if(n={...n,previous:g,preHistory:p.preHistory,...n.mode==="package"&&{packageChecks:Object.fromEntries((f.controls??[]).flatMap(({key:b,value:S})=>(b==="sonar"||b==="semgrep"||b==="arm")&&typeof S=="boolean"?[[b,S]]:[]))},targetContainer:f.targetContainer,skippedStages:m.skippedStages,scanStages:m.scanStages,dependencyStages:m.dependencyStages,buildStages:m.buildStages,deployStages:m.deployStages},f.duplicate){if(n.expectedCommit||!r.duplicate||!ie(r.duplicate,f.duplicate))throw new h("\u5728\u9014\u8FD0\u884C\u5DF2\u53D8\u5316\uFF0C\u8BF7\u6838\u5B9E\u5DF2\u6709\u4EFB\u52A1\uFF0C\u672A\u91CD\u590D\u90E8\u7F72",409);await p.authorize(r.accountKey,void 0,o),n={...n,run:f.duplicate,phase:f.duplicate.phase,reused:!0,requestId:void 0,note:"\u5DF2\u8DDF\u8E2A\u5DF2\u6709\u8FD0\u884C"}}else{if(r.duplicate)throw new h("\u4E4B\u524D\u7684\u8FD0\u884C\u5DF2\u7ED3\u675F\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8\u540E\u51B3\u5B9A\u662F\u5426\u542F\u52A8",409);c();let b=async(S,k)=>{c();let R={...n,started:Date.now(),requestTagged:y.length===1,phase:"unknown",note:"\u6B63\u5728\u6838\u5BF9\u5E73\u53F0\u662F\u5426\u5DF2\u53D7\u7406"};await Kn(e,R,"send",void 0,i),n=R,s&&await Gs(s,f,e),await k();let P=a?.length?await ho(a,i,o):void 0,x=await it();if(P?.(x),!B(x,i)||!await re("batch",e,i)||r.accountKey!==await je(i,u.id))throw new h("\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u672A\u53D1\u9001\u8BF7\u6C42",409);_n(x);let O=mp(x,e,u.id);if(s&&Rn(s,x.batches,e),we(x,u.id)!==r.submissionVersion+1||Pe(x,r)!==r.targetRevision+ +!t||!Sn(O,R)||O.signature!==R.signature||O.expectedCommit!==R.expectedCommit||O.phase!=="unknown"||O.trackingRevision!==R.trackingRevision||O.requestId!==R.requestId||!pp(u,x))throw new h("\u670D\u52A1\u6216\u539F\u4EFB\u52A1\u5DF2\u53D8\u5316\uFF0C\u672A\u53D1\u9001\u8BF7\u6C42",409);c(),d=!0;let L,K=await ol(u,m.params,S,U=>{!U.invalidEvidence&&!U.invalidParameters&&lo(n,U)&&(L={runName:U.runName,number:U.number,phase:"queued",uid:U.uid,created:U.created,missingCreation:U.missingCreation})}).catch(U=>{throw l=U instanceof h&&[400,403,404,422,429].includes(U.code),U});K&&!g.includes(K)&&(n={...n,phase:"queued",note:void 0,run:L??{runName:K,number:"",phase:"queued",created:0,missingCreation:!0}})};await p.authorize(r.accountKey,b,o)}await Kn(e,n,"outcome",void 0,i)}catch(p){let f=p instanceof h?p.code:0,m=d&&!l,g=d?l?"refused":void 0:"unsent";f===401&&await vr("task").catch(()=>{});let y=s&&g&&!(p instanceof ae),v={...n,phase:m?"unknown":"failed",retrySafe:!s&&!m&&!(p instanceof ae),...y&&{retrySourceBatch:s.batchId},noAcceptance:n.expectedCommit&&!n.run?g:void 0,note:We(p)+(m?"\uFF0C\u6B63\u5728\u6838\u5B9E\u662F\u5426\u5DF2\u53D7\u7406":y?"\uFF0C\u8BF7\u4ECE\u539F\u4EFB\u52A1\u91CD\u65B0\u6838\u5BF9\u540E\u91CD\u8BD5":"")};await Kn(e,v,"outcome",void 0,i)}finally{Rr.delete(Ri(n))}}async function ra(e,t,n,r){if(r&&(t||n||e[0]?.mode!=="deploy"))throw new h("\u5206\u6279\u786E\u8BA4\u53EA\u9002\u7528\u4E8E\u666E\u901A\u90E8\u7F72",400);if(n&&(!t||n.task.run&&!n.originalDigest))throw new ae("\u7F3A\u5C11\u539F\u8FD0\u884C\u5386\u53F2\u6838\u5BF9\u4F9D\u636E");let i=e[0]?.mode;if(!i||!["deploy","package"].includes(i)||new Set(e.map(f=>f.service.id)).size!==e.length)throw new h("\u8BF7\u6309\u540C\u4E00\u79CD\u64CD\u4F5C\u91CD\u65B0\u786E\u8BA4\u6709\u6548\u670D\u52A1",400);if(t&&(i!=="deploy"||e.length!==1||!e[0].expectedCommit||!e[0].options?.pre||e[0].options?.test))throw new h("\u4E00\u952E\u53D1\u5E03\u53EA\u80FD\u63D0\u4EA4\u5DF2\u6838\u5B9E\u76EE\u6807\u7248\u672C\u7684\u5355\u9879\u9884\u751F\u4EA7\u90E8\u7F72",400);let o=Xr(e).values().next().value;if(o)throw new h(o,409);let s=await X(),a={subject:s.accountSubject??"",epoch:s.accountEpoch??""},c=await Lc();if(t){if(!await re("job",t,a))throw new h("\u7F3A\u5C11\u5F53\u524D\u8D26\u53F7\u7684\u4E00\u952E\u4EFB\u52A1\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",409);sp(t,c,e[0],n)}if(n&&(!await re("job",n.jobId,a)||!await re("batch",n.batchId,a)))throw new ae("\u539F\u4EFB\u52A1\u5F52\u5C5E\u5DF2\u53D8\u5316");for(let f of e)if(!f.accountKey||f.accountKey!==await je(a,f.service.id))throw new h("\u767B\u5F55\u8D26\u53F7\u3001\u4F1A\u8BDD\u6216\u6388\u6743\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);let u=Date.now(),d=e.map(f=>{let{service:m,branch:g,expectedCommit:y,signature:v,options:b}=f;if(f.mode!==i||f.error||!v||!f.configuration||!Fe(f,i)||(f.verifyOnly?!t||f.supportsPin||f.versionPinned:f.versionPinned!==!!y)||f.versionPinned&&!f.supportsPin||f.versionMode!==(f.versionPinned?"pinned":"branch")||!b||(i==="package"?g!=="release"||b.pre||b.test:b.pre===b.test))throw new h("\u90E8\u7F72\u76EE\u6807\u6216\u6784\u5EFA\u53C2\u6570\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",400);return{...bn(f),targetContainer:f.targetContainer,service:m,branch:g,mode:i,started:u,expectedCommit:y,signature:v,requestId:crypto.randomUUID(),configuration:f.configuration,targets:{pre:b.pre,test:b.test},phase:"submitting",previous:[],buildStages:[],deployStages:[]}}),l={id:r?.batchId??crypto.randomUUID(),wave:r?.wave,releaseJobId:t,mode:i,started:u,tasks:d};return await iu(f=>{if(_n(f),!B(f,a))throw new h("\u767B\u5F55\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);n&&Rn(n,f.batches);for(let m of e)ei({jobs:c,batches:f.batches},m,t);if(t){let m=f.releaseJobIds??=[];if(m.includes(t)||f.batches.some(g=>g.releaseJobId===t))throw new h("\u8BE5\u4E00\u952E\u4EFB\u52A1\u5DF2\u6709\u6279\u6B21\uFF0C\u8BF7\u67E5\u8BE2\u539F\u4EFB\u52A1",409);m.push(t)}for(let m of d){if(wt(f,m.service),we(f,m.service.id)!==m.submissionVersion||Pe(f,m)!==m.targetRevision)throw new h("\u9884\u89C8\u540E\u5DF2\u6709\u5176\u4ED6\u7A97\u53E3\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u672C\u6B21\u4EFB\u52A1",409);if(Rr.has(Ri(m)))throw new h("\u672C\u6B21\u4EFB\u52A1\u6B63\u5728\u8DDF\u8E2A\u4E2D\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3",409)}if(r&&(r.checkDependencies?.(f),r.registering=!0,f.batches.some(m=>m.id===l.id)))throw new h("\u6279\u6B21\u7F16\u53F7\u5DF2\u5B58\u5728\uFF0C\u8BF7\u6838\u5BF9\u539F\u4EFB\u52A1",409);f.batches.unshift(l);for(let m of f.services)d.some(g=>g.service.id===m.id)&&(m.lastUsed=Math.max(u,(m.lastUsed??0)+1))}),d.forEach(f=>Rr.add(Ri(f))),(async()=>{try{await ve()}catch{await Promise.allSettled(d.map(async f=>{Rr.delete(Ri(f)),await Kn(l.id,{...f,phase:"failed",retrySafe:!n,...n&&{retrySourceBatch:n.batchId},noAcceptance:f.expectedCommit?"unsent":void 0,note:"\u540E\u53F0\u8DDF\u8E2A\u542F\u52A8\u5931\u8D25\uFF0C\u672A\u53D1\u9001\u6D41\u6C34\u7EBF\u8BF7\u6C42"},"outcome",void 0,a)})),await ve();return}await Oe(d,async(f,m)=>{await gy(l,f,e[m],a,u+I.previewTtl,n,r?.dependencies).catch(()=>{})}),await mu(i),await ve()})().catch(()=>console.warn("\u540E\u53F0\u8FD0\u884C\u72B6\u6001\u66F4\u65B0\u4E2D\u65AD\uFF0C\u8BF7\u5728\u8FD0\u884C\u4E2D\u5FC3\u6838\u5BF9\u539F\u6279\u6B21")),l.id}function mp(e,t,n){let r=e.batches.filter(o=>o.id===t),i=r[0]?.tasks.filter(o=>o.service.id===n);if(r.length!==1||i?.length!==1)throw new h("\u672A\u627E\u5230\u552F\u4E00\u7684\u539F\u4EFB\u52A1\uFF0C\u8BF7\u5237\u65B0\u8FD0\u884C\u4E2D\u5FC3",409);return i[0]}async function gp(e,t,n){let r=await re("batch",e,n.account);if(n.checkOwner(),!r)throw new h("\u672A\u627E\u5230\u5F53\u524D\u8D26\u53F7\u7684\u539F\u4EFB\u52A1",409);let i=await it();return n.checkOwner(i),mp(i,e,t)}async function hp(e,t,n,r,i,o){let{account:s}=n,a=await gp(e,t,n);if(!tc(a)||Rr.has(t))throw new h("\u5F53\u524D\u4EFB\u52A1\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5",409);if(r){if(a.run&&r!==a.run.runName)throw new h("\u4EC5\u53EF\u6838\u5B9E\u5DF2\u8DDF\u8E2A\u7684\u539F\u8FD0\u884C\uFF0C\u4E0D\u80FD\u6539\u4E3A\u5176\u4ED6\u4EFB\u52A1",409);$o(a.service,r);let c=await Be(a.service,r,n.deadline,!1,n);if(a.run&&!ie(a.run,c)||a.requestTagged&&!a.reused&&c.values.IDT_REQUEST_ID!==a.requestId||!await Ws(a,[c],!0))throw new h("\u6B64\u8BB0\u5F55\u7684\u7F16\u53F7\u3001\u53C2\u6570\u3001\u811A\u672C\u6216\u65F6\u95F4\u4E0E\u672C\u6B21\u63D0\u4EA4\u4E0D\u5339\u914D",409);c.number&&await Sr(a.service,c,n),await n.verify(),await Kn(e,uu({...a,run:ge(c),phase:"queued",readinessUntil:void 0,note:"\u5DF2\u5173\u8054\u539F\u8FD0\u884C\uFF0C\u7B49\u5F85\u6838\u9A8C\u7ED3\u679C"}),"resolve",a,s,n)}else{if(typeof i!="number"||!Number.isFinite(i)||i!==a.started||o!==(a.run?.runName??""))throw new h("\u4EFB\u52A1\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u540E\u786E\u8BA4\u7ED3\u675F\u672C\u5730\u8DDF\u8E2A",409);await n.verify(),await Kn(e,{...a,phase:"unverified",retrySafe:!1,readinessUntil:void 0,nextCheckAt:void 0,note:a.run?"\u624B\u52A8\u7ED3\u675F\u672C\u5730\u8DDF\u8E2A\uFF0C\u672A\u53D6\u6D88\u5E73\u53F0\u4EFB\u52A1\uFF0C\u539F\u8FD0\u884C\u7ED3\u679C\u5F85\u6838\u9A8C":"\u624B\u52A8\u7ED3\u675F\u672C\u5730\u8DDF\u8E2A\uFF0C\u672A\u786E\u8BA4\u5E73\u53F0\u53D7\u7406\u60C5\u51B5"},"resolve",a,s,n)}na.delete(e+"|"+t),n.checkOwner(),await ve(),n.checkOwner()}async function yp(e,t,n){let{account:r}=n,i=await gp(e,t,n),o=e+"|"+t;if(!nc(i)||ki.has(o))throw new h("\u8BF7\u6838\u5BF9\u5F85\u6838\u9A8C\u4EFB\u52A1\u548C\u539F\u8FD0\u884C\u7F16\u53F7",409);ki.add(o);try{let s=await mo(i,n);return n.checkOwner(),ne(s)&&(s.phase="unverified",s.note=s.checkReason||"\u539F\u4EFB\u52A1\u4ECD\u672A\u5B8C\u6210\uFF0C\u7A0D\u540E\u53EF\u91CD\u65B0\u6838\u9A8C"),delete s.readinessUntil,delete s.nextCheckAt,s.retrySafe=!1,await n.verify(),await Kn(e,s,"recheck",i,r,n),n.checkOwner(),await ve(),s}finally{ki.delete(o)}}async function wp(){let e=await it(),t={subject:e.accountSubject??"",epoch:e.accountEpoch??""},n=new Set(e.batches.filter(r=>r.tasks.some(i=>i.phase==="submitting")).map(r=>r.id));n.size&&await _(void 0,t).catch(()=>!1)&&await Rs(r=>{for(let i of r)if(n.has(i.id))for(let o of i.tasks)o.phase!=="submitting"||Rr.has(Ri(o))||(o.phase="skipped",o.retrySafe=!0,o.note="\u63D0\u4EA4\u524D\u6D4F\u89C8\u5668\u5DF2\u9000\u51FA\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u53C2\u6570",nu(i,o))},t),Of(e).some(ne)&&await ve().catch(()=>{}),await xr()}var gu="ks.plan.",hy=64,Rt=()=>new h("\u9884\u89C8\u5DF2\u5931\u6548\u6216\u5DF2\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);async function Pr(e,t){let n=t.service.id;if(t.targetRevision===void 0)throw Rt();if(t.submissionVersion!==we(e,n)||t.targetRevision!==Pe(e,t))throw new h("\u9884\u89C8\u540E\u5DF2\u6709\u5176\u4ED6\u7A97\u53E3\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u672C\u6B21\u4EFB\u52A1",409);let r={subject:e.accountSubject??"",epoch:e.accountEpoch??""};if(t.accountKey!==await je(r,n))throw new h("\u8D26\u53F7\u3001\u4F1A\u8BDD\u6216\u6743\u9650\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409)}async function yy(e,t){let{service:n,mode:r,branch:i,options:o,configuration:s,signature:a,accountKey:c,versionPinned:u,duplicate:d}=e;if(e.error||e.verifyOnly||!c||!s||!a||!o||!Fe(e,r)||!!e.expectedCommit!==u)throw Rt();return await Pr(t,e),{...bn(e),id:n.id,mapping:await z(tt(n)),expectedCommit:e.expectedCommit,requirePin:e.requirePin,targetContainer:e.targetContainer,mode:r,branch:i,options:o,configuration:s,signature:a,accountKey:c,duplicate:d&&{uid:d.uid,missingCreation:d.missingCreation,requestKey:d.requestKey,runName:d.runName,number:d.number,created:d.created,phase:d.phase}}}var yo=new Map,vp=Promise.resolve();function bp(e){let{expires:t,payload:n,checksum:r}=w(e);if(typeof t=="number"&&Number.isFinite(t)&&typeof n=="string"&&typeof r=="string")return{expires:t,payload:n,checksum:r}}function Sp(e){let t=vp.then(e);return vp=t.then(()=>{},()=>{}),t}function kp(e){return z([e.accountSubject,e.accountEpoch,e.pipelineChecks])}async function Rp(e,t,n,r){if(!e.length||e.length>30||Xr(e).size)throw Rt();let i=await Promise.all(e.map(l=>yy(l,t))),o=crypto.randomUUID(),s=gu+await z(o),{id:a,revision:c}=w(n);if(n!==void 0&&(!r||typeof a!="string"||!a||typeof c!="string"||!c||e.some(l=>l.mode!=="deploy")))throw Rt();let u=n===void 0?void 0:{id:a,revision:c,proof:r,batchId:crypto.randomUUID()},d=JSON.stringify({items:i,settings:await kp(t),reservation:u});return Sp(async()=>{let l=chrome.storage.session,p=l?await l.get(null):Object.fromEntries(yo),f=Date.now(),m=Object.entries(p).filter(([v])=>v.startsWith(gu)).map(([v,b])=>({key:v,expires:bp(b)?.expires??0})).sort((v,b)=>b.expires-v.expires).filter(({expires:v},b)=>v<=f||b>=hy-1).map(({key:v})=>v),g=f+I.previewTtl,y={expires:g,payload:d,checksum:await z([o,g,d])};if(l)m.length&&await l.remove(m),await l.set({[s]:y});else{for(let v of m)yo.delete(v);yo.set(s,y)}return{token:o,expires:g,...u&&{batchId:u.batchId}}})}async function xp(e){if(!/^[a-f0-9-]{36}$/.test(e))throw Rt();let t=gu+await z(e),n=await Sp(async()=>{let d=chrome.storage.session,l=d?(await d.get(t))[t]:yo.get(t);return l!==void 0&&(d?await d.remove(t):yo.delete(t)),bp(l)});if(!n||await z([e,n.expires,n.payload])!==n.checksum)throw Rt();let{items:r,settings:i,reservation:o}=JSON.parse(n.payload);if(o&&(!ea(o.batchId)||!o.proof))throw Rt();let s=o&&{batchId:o.batchId,wave:"",dependencies:[]},a=n.expires;function c(){let d=a-Date.now();if(d<=0||d>I.previewTtl)throw Rt()}return Object.assign(async d=>{if(c(),await kp(d)!==i)throw Rt();let l=await Promise.all(r.map(async({id:p,mapping:f,...m})=>{let g=d.services.filter(b=>b.id===p),y=g.length===1&&g[0];if(!y||await z(tt(y))!==f)throw new h("\u670D\u52A1\u5173\u8054\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);let v={...m,service:y,checks:{},params:[],branches:[]};return ei(d,v),await Pr(d,v),v}));if(o&&s){let p={subject:d.accountSubject??"",epoch:d.accountEpoch??""},f=r[0]?.options.pre?"pre":"test",m=await go(l,o,p,o.batchId);if(o.proof!==m.proof)throw Rt();s.dependencies=m.dependencies,s.wave=await ta(p.subject,f,o,r.map(g=>g.id),o.batchId),c()}return l},{waveTicket:s,items:r,checkTime:c,expires:a})}var wo=class extends h{constructor(n,r){super(We(r),r instanceof h?r.code:0);this.batchId=n}batchId};async function Pp(e,t){let n=e.waveTicket;try{return e.checkTime(),await t(n)}catch(r){if(!n)throw r;if(n.registering){let i=await Wt();if(i.batches.some(o=>o.id===n.batchId)||!e.items.every(o=>we(i,o.id)===o.submissionVersion&&Pe(i,o)===o.targetRevision))throw r}throw new wo(n.batchId,r)}}var Tp=Promise.resolve();function xt(e){let t=Tp.then(e);return Tp=t.then(()=>{},()=>{}),t}function Bn(e,t){let n=e.services.filter(i=>i.id===t);if(n.length!==1)throw new h("\u672A\u627E\u5230\u552F\u4E00\u7684\u670D\u52A1\uFF0C\u8BF7\u5237\u65B0\u540E\u6838\u5BF9\u9879\u76EE\u548C\u6D41\u6C34\u7EBF",404);let r=n[0];return ke(r),r}var hu=new WeakMap;async function Ip(e,{recheck:t=!1,retry:n,expected:r}={}){let{serviceId:i,branch:o,host:s,repository:a,expectedCommit:c}=e,u=typeof o=="string"?$t(o):"\u8BF7\u9009\u62E9\u76EE\u6807\u5206\u652F";if(u)throw new h(u,400);if(c!==void 0&&(typeof c!="string"||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(c)))throw new h("\u9700\u8981\u5B8C\u6574\u7684\u76EE\u6807\u63D0\u4EA4\u53F7\u624D\u80FD\u9884\u53D1\u5E03",400);let d=await tn();_n(d);let l=Bn(d,i);if(wt(d,l),!s||!a||a!==l.repository)throw new h("\u672C\u673A\u4ED3\u5E93\u4E0E\u670D\u52A1\u76EE\u5F55\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u5173\u8054",409);let p=await vi({service:l,branch:o,mode:"deploy",checks:{},options:{pre:!0,test:!1},expectedCommit:c,verifyOnly:e.verifyOnly,requirePin:!!c&&!e.verifyOnly,pinAfterMerge:c===void 0},void 0,{recheck:t,retry:n,expected:r,catalog:d}),{preview:f,template:m}=p;if(s!==p.host)throw new h("\u672C\u673A\u4ED3\u5E93\u4E3B\u673A\u4E0E\u6D41\u6C34\u7EBF GITURL \u4E0D\u4E00\u81F4",409);if(f.error)throw new h(f.error,409);if(!f.policySignature||e.verifyOnly&&(!e.policySignature||f.supportsPin)||c&&!e.verifyOnly&&!f.versionPinned||!c&&f.supportsPin&&f.versionMode!=="afterMerge")throw new h("\u4E00\u952E\u9884\u53D1\u5E03\u7684\u9501\u7248\u65B9\u5F0F\u6216\u5408\u5E76\u524D\u7B56\u7565\u4E0D\u7B26\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",409);if(e.policySignature!==void 0&&e.policySignature!==f.policySignature)throw new h("\u5408\u5E76\u524D\u540E\u53D1\u5E03\u76EE\u6807\u6216\u6D41\u6C34\u7EBF\u7B56\u7565\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9",409);if(f.duplicate)throw new h("\u6D41\u6C34\u7EBF\u5DF2\u6709\u5728\u9014\u4EFB\u52A1\uFF0C\u8BF7\u5F85\u5176\u7ED3\u675F\u540E\u518D\u6838\u5BF9\u76EE\u6807\u7248\u672C",409);let g=m.params.find(b=>b.name==="INSTALLPRE"),y=m.params.filter(b=>/^(INSTALL|DEPLOY)/.test(b.name)&&b!==g);if(!g||!/^true$/i.test(String(g.value))||!m.deployStages.length||y.some(b=>!et.test(String(b.value))))throw new h("\u65E0\u6CD5\u9501\u5B9A\u72EC\u7ACB\u9884\u751F\u4EA7\u5F00\u5173\uFF0C\u8BF7\u6838\u5BF9 INSTALLPRE \u548C\u5176\u4ED6\u73AF\u5883\u5F00\u5173",409);if(!m.buildStages.length)throw new h("\u672A\u786E\u8BA4\u672C\u6B21\u9884\u53D1\u5E03\u7684\u955C\u50CF\u6784\u5EFA\u9636\u6BB5",409);await p.authorize();let v=await tn();return await Pr(v,f),_n(v),wt(v,l),f.params=f.params.filter(b=>/^(?:BRANCH$|INSTALL|DEPLOY|DOCKERARM$|check-code$|semgrep-check$)/.test(b.name)),c&&hu.set(f,{snapshot:structuredClone(f),expires:Date.now()+I.previewTtl,retry:n}),f}async function Ap(e,t){let n=hu.get(e);if(hu.delete(e),!n||n.expires<=Date.now()||!n.snapshot.expectedCommit||!n.snapshot.policySignature||(n.snapshot.verifyOnly?n.snapshot.supportsPin!==!1:!n.snapshot.versionPinned)||JSON.stringify(n.snapshot)!==JSON.stringify(e))throw new h("\u9884\u751F\u4EA7\u6838\u9A8C\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u63D0\u4EA4\u548C\u914D\u7F6E",409);if(typeof t!="string"||!/^[a-zA-Z0-9_.:-]{1,256}$/.test(t))throw new h("\u4E00\u952E\u4EFB\u52A1\u7F16\u53F7\u65E0\u6548",400);return n.retry?await kr(n.retry):await _(),xt(async()=>{if(n.expires<=Date.now())throw new h("\u9884\u751F\u4EA7\u6838\u9A8C\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4",409);let r=await tn();return await Pr(r,n.snapshot),ra([n.snapshot],t,n.retry)})}var oa=(e,t)=>Object.keys(e).every(n=>t.includes(n)),vo=e=>typeof e=="string"&&/^[a-zA-Z0-9._:-]{1,1024}$/.test(e);function wy(e){if("deployment"in e){let t=e.deployment;return oa(t,["cluster","kind","namespace","name","uid","generation"])&&t.kind==="deployments"&&A(t.name)&&A(t.namespace)&&jn.includes(t.cluster)&&(!t.uid||vo(t.uid))}if("pipeline"in e){let t=e.pipeline;return oa(t,["cluster","workspace","projectId","id","pipeline","pipelineUid"])&&jn.includes(t.cluster)&&A(t.workspace)&&A(t.projectId)&&A(t.pipeline)&&vo(t.id)&&(t.pipelineUid===void 0||t.pipelineUid===""||vo(t.pipelineUid))}return"cluster"in e&&jn.includes(e.cluster)}var ia=()=>new h("\u670D\u52A1\u8BF7\u6C42\u683C\u5F0F\u65E0\u6548",400);function vy(e){let{ks:t,payload:n,session:r}=w(e);if(!oa(w(e),["ks","payload","session"])||t!=="latest"&&t!=="history"&&t!=="observe"||!Fo(t,n))throw ia();if(r!==void 0){let{accountSubject:o,accountEpoch:s,lastSync:a}=w(r);if(!oa(w(r),["accountSubject","accountEpoch","lastSync"])||typeof o!="string"||!/^[a-f0-9]{64}$/.test(o)||!vo(s)||!Number.isSafeInteger(a))throw ia()}let i=n.request;if(t==="observe"?!wy(i):!vo(n.id)||t==="latest"&&!jn.includes(n.cluster))throw ia();return{ks:t,payload:n,session:r,request:i,step:t==="observe"?"observe."+i.action:t}}var Ep;function by(){return Ep??=Promise.resolve().then(()=>(Ep=void 0,bt()))}async function Sy({ks:e,session:t,payload:n,request:r},i){function o(c){let u=w(t);if(t&&(c.connection!=="online"||c.accountSubject!==u.accountSubject||c.accountEpoch!==u.accountEpoch||c.lastSync!==u.lastSync||c.catalogOwner!==u.accountSubject))throw new h("\u8D26\u53F7\u6216\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0",409)}if(e==="observe"){let c=await br();o(c);let u=await Hs(r,i,c);return r.action==="history"&&t&&o(await br()),u}let s=await by();o(s);let a=Bn(s,n.id);return e==="latest"?yi(a,n.cluster,s,i):(await wn(a,void 0,void 0,s,i)).map(ge)}function Cp(e,t){let n={400:"invalid",401:"login",403:"denied",404:"missing",408:"timeout",409:"conflict",422:"invalid",429:"rateLimit",504:"timeout"},r=t instanceof h?n[t.code]??(t.message===Mt.invalid?"invalid":"network"):"unknown",i={unsupported:"\u5E73\u53F0\u4E0D\u652F\u6301\u5F53\u524D\u67E5\u8BE2",invalid:"\u670D\u52A1\u8BF7\u6C42\u6216\u8FD4\u56DE\u6570\u636E\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u6838\u5B9E",login:"\u8BF7\u91CD\u65B0\u767B\u5F55\u5E76\u540C\u6B65\u76EE\u5F55",denied:"\u5F53\u524D\u8D26\u53F7\u65E0\u6743\u8BFB\u53D6\u6B64\u8D44\u6E90",missing:"\u672A\u627E\u5230\u8D44\u6E90\uFF0C\u8BF7\u540C\u6B65\u76EE\u5F55\u540E\u91CD\u8BD5",timeout:"\u67E5\u8BE2\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5",conflict:"\u8D26\u53F7\u3001\u76EE\u5F55\u6216\u8D44\u6E90\u6807\u8BC6\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0",rateLimit:"\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5",network:"\u5E73\u53F0\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u8BF7\u91CD\u8BD5",unknown:"\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5"},o=e==="observe.images"&&t instanceof h&&/^(当前账号无权读取(副本组|实例)，无法核对运行镜像|未找到(副本组|实例)资源，请重新同步工作负载)$/.test(t.message),s=Ni(e,r,o?t.message:i[r],!1);return{ok:!1,error:s.message,detail:s}}var yu={progress:0,display:0};function Op(e,t){if(e.name!=="ks.sync.progress"&&e.name!=="ks.display")return;let n=e.name==="ks.display"?"display":"progress";if(!e.sender||!t(e.sender)||yu[n]>=(n==="display"?128:16))return e.disconnect();yu[n]++;let r=new AbortController,i,o=!1,s=setTimeout(a,n==="display"?5e3:I.catalogTimeout+I.timeout*3);function a(){r.signal.aborted||(r.abort(),clearTimeout(s),yu[n]--,i?.(),e.onDisconnect.removeListener(a),e.onMessage.removeListener(u),e.disconnect())}function c(d){if(!r.signal.aborted)try{e.postMessage(d)}catch{a()}}function u(d){if(o||n==="progress")return a();o=!0,clearTimeout(s),s=setTimeout(a,I.evidenceTimeout+1e3);let l;try{l=vy(d)}catch{return c(Cp("panel",ia())),a()}let{step:p}=l;Sy(l,r.signal).then(f=>c({ok:!0,value:f}),f=>c(Cp(p,f))).finally(a)}e.onDisconnect.addListener(a),e.onMessage.addListener(u),n==="progress"&&(i=Ql(d=>c(d??null)),r.signal.aborted&&i())}(()=>{"use strict";let e=[],t=/^(GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS)$/,n=/^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|[^:]+\.localhost):/,r=f=>f.hostname+":"+(f.port||(f.protocol==="https:"?"443":"80")),i=f=>{if(typeof f!="string"||f.length>260||!/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\]):[1-9]\d{0,4}$/.test(f))return!1;try{return r(new URL("https://"+f))===f}catch{return!1}},o=f=>typeof f=="string"&&f.length<=300&&/^(?:\/(?:[a-zA-Z0-9._~-]+|:[a-zA-Z][a-zA-Z0-9_]*))+(?:\/\*\*)?$/.test(f)&&!f.split("/").some(m=>m==="."||m===".."),s=e.filter(f=>i(f.host)&&t.test(f.method)&&o(f.template)&&["test","pre","prod"].includes(f.environment)&&/^[\w.-]+:[\w.-]+:[\w.-]+$/.test(f.serviceId)&&f.system&&f.basis&&Number.isFinite(Date.parse(f.reviewedAt))&&(!f.rewrite||o(f.rewrite)));function a(f,m){let g=f.slice(1).split("/"),y=g.at(-1)==="**";return y&&g.pop(),m.length<g.length||!y&&m.length!==g.length||!g.every((v,b)=>v.startsWith(":")||v===m[b])?0:g.filter(v=>!v.startsWith(":")).length*1e3+g.length*2+ +!y}function c(f,m,g,y=!1){let v=g.map(({system:k,environment:R,serviceId:P,template:x,basis:O,reviewedAt:L,rewrite:K})=>({system:k,environment:R,serviceId:P,template:x,basis:O,reviewedAt:L,...K?{rewrite:K}:{}})),b=[...new Set(g.map(k=>k.template))].sort().join(" | "),S=y?"choose":n.test(f)?"proxy":g.length?g.length>1?"ambiguous":"candidate":"unmapped";return{host:f,method:m,template:b,candidates:v,reason:S}}function u(f,m="",g,y){let v=String(f).trim().split(/[?#]/,1)[0],b=v.startsWith("/")&&!v.startsWith("//");if(!b&&!/^https?:\/\/[^/]/i.test(v)||/[\s\\\x00-\x1f]/.test(v)||m&&!t.test(m))return c("","",[]);let S;try{S=new URL(v,"https://invalid.invalid")}catch{return c("","",[])}let k=b?"":r(S);if(S.username||S.password||!b&&!i(k))return c("","",[]);if(b&&(!g||!y))return c("",m,[],!0);if(/\/{2}|%(?:2f|5c|25|2e)|(?:^|\/)\.{1,2}(?:\/|$)/i.test(v.replace(/^https?:\/\//i,"")))return c(k,m,[]);let R=S.pathname.slice(1).split("/");if(R.some(x=>!x))return c(k,m,[]);let P=new Map;for(let x of s){if((b?x.system!==g||x.environment!==y:x.host!==k)||m&&x.method!==m)continue;let O=a(x.template,R);if(!O)continue;let L=x.host+" "+x.method,K=P.get(L);!K||K.score<O?P.set(L,{score:O,rows:[x]}):K.score===O&&K.rows.push(x)}return c(k,m,[...P.values()].flatMap(x=>x.rows),!m)}function d(f,m,g){let y=g.split(" | ");return c(f,m,s.filter(v=>v.host===f&&v.method===m&&y.includes(v.template)))}function l(f){if(!f||Object.keys(f).sort().join()!=="durationMs,evidence,host,method,source,startedAt,status,template,timestamp")return!1;let{host:m,method:g,template:y,startedAt:v,timestamp:b,durationMs:S,status:k,source:R,evidence:P}=f;return i(m)&&typeof g=="string"&&t.test(g)&&typeof y=="string"&&y.length<=1024&&d(m,g,y).template===y&&[v,b,S,k].every(Number.isSafeInteger)&&v>0&&S>=0&&b-v===S&&(k===0||k>=100&&k<600)&&["original","modified","local","unknown"].includes(R)&&(P==="page"||P==="browser"&&k>0&&["original","modified"].includes(R))}function p(f){let{host:m,method:g,template:y}=u(f.url,f.method),{startedAt:v,timestamp:b,durationMs:S,status:k,source:R,evidence:P}=f,x={host:m,method:g,template:y,startedAt:v,timestamp:b,durationMs:S,status:k,source:R,evidence:P};return l(x)?x:null}globalThis.IDTServiceRoutes=Object.freeze({paste:u,candidates:d,valid:l,summarize:p,systems:[...new Set(s.map(f=>f.system))]})})();var on=globalThis.IDTServiceRoutes,hP=on.paste;var aa=30*6e4,xi=e=>typeof e=="string"&&/^[a-f0-9]{24}$/.test(e),bo=e=>e==="teacher"||e==="student"||e==="other",wu=e=>e==="passed"||e==="failed",Pt=e=>Number.isSafeInteger(e)&&e>=0,sa=e=>typeof e=="string"&&/^[\w.-]{1,128}$/.test(e),vu=e=>typeof e=="string"&&/^[\w.-]+:[\w.-]+:[\w.-]+$/.test(e)&&e.length<=512,bu=e=>typeof e=="string"&&/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(e),ky=e=>bu(e)||typeof e=="string"&&/^[a-f\d]{32}$/i.test(e),Su=e=>Pt(e.tabId)&&Pt(e.windowId)&&ky(e.documentId)&&bu(e.epoch);function Ye(e,t){return!!e&&typeof e=="object"&&!Array.isArray(e)&&Object.keys(e).sort().join(" ")===t.split(" ").sort().join(" ")}function Np(e){switch(e.lookup){case"open":return Ye(e,"lookup tabId windowId documentId epoch captureId before")&&bu(e.captureId)&&Su(e)&&on.valid(e.before)&&e.before.source!=="local"&&e.before.timestamp<=Date.now()&&Date.now()-e.before.timestamp<aa;case"read":case"compare":return Ye(e,"lookup id")&&xi(e.id);case"batch":return Ye(e,"lookup batchId")&&sa(e.batchId);case"bind":return Ye(e,"lookup id batchId serviceId environment")&&xi(e.id)&&sa(e.batchId)&&vu(e.serviceId)&&(e.environment==="test"||e.environment==="pre");case"return":return Ye(e,"lookup id role")&&xi(e.id)&&bo(e.role);case"manual":return Ye(e,"lookup id role result")&&xi(e.id)&&bo(e.role)&&wu(e.result);default:return!1}}function Dp(e){return e.id===chrome.runtime.id&&e.url===chrome.runtime.getURL("devtools/panel.html")&&(!e.tab||e.tab.url===e.url)&&(!e.origin||e.origin==="chrome-extension://"+chrome.runtime.id)&&(!e.documentLifecycle||e.documentLifecycle==="active")&&(e.frameId===void 0||e.frameId===0)}var Tr=class extends Error{};function fe(e,t="\u8BF7\u6C42\u4E0A\u4E0B\u6587\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u9875\u9762\u548C\u8EAB\u4EFD\u5E76\u6355\u83B7\u8BF7\u6C42"){if(!e)throw new Tr(t)}var Pi=new Map,ca=()=>chrome.runtime.getURL("popup.html");async function ku(e,t){let n=await chrome.runtime.getContexts({documentIds:[e],contextTypes:["SIDE_PANEL"]});return n.length===1&&n[0]?.documentUrl?.split("#")[0]===ca()&&(n[0].windowId===t||n[0].windowId===-1)}function Lp(e,t){let n=e.sender;if(e.name!=="ks.service-lookup"||!n?.documentId||n.tab||!t(n))return;let{documentId:r}=n,i=!1;e.onDisconnect.addListener(()=>{i=!0,Pi.get(r)?.port===e&&Pi.delete(r)}),e.onMessage.addListener(o=>{!Ye(o,"windowId")||!Pt(o.windowId)||ku(r,o.windowId).then(s=>{s&&!i&&Pi.set(r,{port:e,windowId:o.windowId})}).catch(()=>{})})}async function Mp(e){if(fe(e.documentId&&(!e.documentLifecycle||e.documentLifecycle==="active")),e.tab){let{id:r,windowId:i}=e.tab;fe(r!==void 0&&Pt(i));let o=await chrome.tabs.get(r);return fe(!o.pendingUrl&&o.windowId===i&&o.url?.split("#")[0]===ca()),i}let t=Pi.get(e.documentId);if(t&&await ku(e.documentId,t.windowId))return t.windowId;let[n]=await chrome.runtime.getContexts({documentIds:[e.documentId],contextTypes:["SIDE_PANEL"]});return fe(n&&n.documentUrl?.split("#")[0]===ca()&&Pt(n.windowId)),n.windowId}async function jp(e,t){for(let[n,r]of Pi)if(e===r.windowId)try{if(!await ku(n,e))continue;r.port.postMessage({id:t});return}catch{Pi.delete(n)}await chrome.tabs.create({windowId:e,url:ca()+"#service-lookup/"+t})}async function So(e){let{tabId:t,windowId:n,documentId:r}=e,i=await chrome.webNavigation.getFrame({tabId:t,frameId:0}),o=await chrome.tabs.get(t);return fe(i?.documentId===r&&i.documentLifecycle==="active"&&o.windowId===n&&o.url===i.url&&!o.pendingUrl&&!o.discarded&&/^https?:\/\//.test(i.url)),new URL(i.url).host}async function Up(e,t,n,r=""){let i=await So(e),o={tabId:e.tabId,documentIds:[e.documentId]},[s]=await chrome.scripting.executeScript({target:o,args:[e.epoch,t,n??0,r],func:async(c,u,d,l)=>globalThis.InternalDevToolkit?.mockInterceptor?.lookup(c,u,d,l)});fe(s?.documentId===e.documentId&&s.frameId===0&&s.result?.epoch===e.epoch&&await So(e)===i);let a=s.result.after;return a&&fe(n&&t.template&&on.valid(a)&&a.host===t.host&&a.method===t.method&&a.template===t.template&&a.startedAt>n&&a.timestamp<=Date.now()),{host:i,after:a}}var ua="ks.lookup.session.v1",_p="ks.lookup.expire",Ry=new Set(["id","account","page","before","expiresAt","role","binding","returnedAt","after","manual"]);function da(e){if(!e||Object.keys(e).some(o=>!Ry.has(o))||!xi(e.id)||!Pt(e.expiresAt)||e.expiresAt<=Date.now()||e.expiresAt>Date.now()+aa||!Ye(e.account,"subject epoch")||typeof e.account.subject!="string"||!/^[a-f0-9]{64}$/.test(e.account.subject)||typeof e.account.epoch!="string"||!e.account.epoch||!Ye(e.page,"tabId windowId documentId epoch")||!Su(e.page)||!on.valid(e.before)||e.before.source==="local"||e.before.timestamp>Date.now()||e.role!=="unknown"&&!bo(e.role))return!1;let{binding:t,manual:n,returnedAt:r,after:i}=e;return!(t!==void 0&&(!Ye(t,"batchId serviceId environment")||!sa(t.batchId)||!vu(t.serviceId)||!["pre","test"].includes(t.environment))||r!==void 0&&(!Pt(r)||r<e.before.timestamp||r>Date.now()||!bo(e.role))||n!==void 0&&(!Ye(n,"result at")||!wu(n.result)||!Pt(n.at)||!r||n.at<r||n.at>Date.now())||i!==void 0&&(!r||!on.valid(i)||i.startedAt<=r||i.timestamp>Date.now()||!i.template||i.template!==e.before.template||i.method!==e.before.method||i.host!==e.before.host))}var Ro;async function Bp(){let e=(await chrome.storage.session.get(ua))[ua],t=Array.isArray(e)?e.slice(-32).filter(da):[];return Ro=new Set(t.map(n=>n.page.tabId)),t.filter(n=>t.filter(r=>r.id===n.id).length===1)}async function ko(e){let t=e.filter(da).slice(-32);if(!t.length){await chrome.storage.session.remove(ua),Ro=new Set;return}await chrome.storage.session.set({[ua]:t}),Ro=new Set(t.map(n=>n.page.tabId)),await chrome.alarms.create(_p,{when:Math.min(...t.map(n=>n.expiresAt))})}var $p=Promise.resolve();function Fp(e){let t=$p.then(e);return $p=t.then(()=>{},()=>{}),t}function Ru(e,t=!1){Fp(async()=>{let n=await Bp(),r=n.filter(i=>!e(i.page));(t||r.length!==n.length)&&await ko(r)}).catch(()=>{})}function zp(){let e=t=>{(!Ro||Ro.has(t))&&Ru(n=>n.tabId===t)};chrome.tabs.onRemoved?.addListener(e),chrome.tabs.onDetached?.addListener(e),chrome.tabs.onReplaced?.addListener((t,n)=>e(n)),chrome.tabs.onUpdated.addListener((t,n)=>{(n.url||n.status==="loading"||n.discarded)&&e(t)}),chrome.alarms?.onAlarm?.addListener(t=>{t.name===_p&&Ru(()=>!1,!0)}),chrome.storage.onChanged.addListener((t,n)=>{n==="local"&&Object.keys(t).some(r=>/^(?:mockRules:|mockEnabled$|monitorDisabled:|adminSession:|adminEnvironment:|currentProjectId$|quickLoginRecent|pluginLogClearedAt$)/.test(r))&&Ru(()=>!0)})}var qp=e=>on.candidates(e.before.host,e.before.method,e.before.template);function Kp(e,t){let{id:n,expiresAt:r,before:i,role:o,binding:s,returnedAt:a,after:c,manual:u}=e;return{...qp(e),id:n,expiresAt:r,before:i,role:o,pageHost:t,binding:s,returnedAt:a,after:c,manual:u,roleEvidence:o==="unknown"?"unknown":"manual"}}async function xy(e,t){let{batchId:n,serviceId:r,environment:i}=t,{candidates:o}=qp(e);fe(!o.length||o.some(c=>c.environment===i&&c.serviceId===r),"\u6240\u9009\u670D\u52A1\u6216\u73AF\u5883\u4E0E\u63A5\u53E3\u5019\u9009\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9"),fe(await re("batch",n,e.account));let s=(await it()).batches.filter(c=>c.id===n),a=s[0]?.tasks.filter(c=>c.service.id===r);fe(s.length===1&&s[0]?.mode==="deploy"&&a?.length===1&&a[0]?.mode==="deploy"&&a[0].targets?.[i]===!0,"\u6279\u6B21\u7F3A\u5C11\u552F\u4E00\u7684\u670D\u52A1\u548C\u90E8\u7F72\u73AF\u5883\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9")}async function xu(e,t,n){e.binding&&await xy(e,e.binding);let{host:r,after:i}=await Up(e.page,e.before,t?e.returnedAt:void 0,n);return fe(da(e)&&B(await X(),e.account)),i&&(!e.after||i.timestamp>e.after.timestamp)&&(e.after=i),r}async function Py(e,t){let n=e.lookup==="open"?e.windowId:await Mp(t),r=await Bp();if(e.lookup==="batch"&&!r.some(u=>u.page.windowId===n&&u.binding?.batchId===e.batchId))return[];"id"in e&&fe(r.some(u=>u.page.windowId===n&&u.id===e.id));let i=await _(),o=r.filter(u=>u.account.epoch===i.epoch&&u.account.subject===i.subject),s=o.filter(u=>u.page.windowId===n);if(e.lookup==="open"){let{tabId:u,documentId:d,epoch:l,before:p}=e,f=crypto.randomUUID().replaceAll("-","").slice(0,24),m={id:f,page:{tabId:u,windowId:n,documentId:d,epoch:l},account:i,before:p,role:"unknown",expiresAt:Date.now()+aa};await xu(m,!1,e.captureId),await ko([...o,m]);try{return await jp(n,f),{id:f}}catch(g){throw await ko(o),g}}if(e.lookup==="batch"){let u=[];for(let d of s.filter(l=>l.binding?.batchId===e.batchId))try{u.push(Kp(d,await xu(d,!1)))}catch{}return fe(B(await X(),i)),u}let a=s.find(u=>u.id===e.id);if(fe(a),e.lookup==="bind"){let{batchId:u,serviceId:d,environment:l}=e;fe(!a.binding||a.binding.batchId===u&&a.binding.serviceId===d&&a.binding.environment===l,"\u8FD9\u6761\u8BF7\u6C42\u5DF2\u5173\u8054\u5176\u4ED6\u6279\u6B21\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9"),a.binding||(a.binding={batchId:u,serviceId:d,environment:l},delete a.after,delete a.returnedAt,delete a.manual)}e.lookup==="compare"&&(fe(a.returnedAt,"\u8BF7\u5148\u624B\u52A8\u8FD4\u56DE\u539F\u9875\u5E76\u91CD\u505A\u64CD\u4F5C"),fe(a.before.template,"\u7F3A\u5C11\u53D7\u5BA1\u63A5\u53E3\u6A21\u677F\uFF0C\u53EA\u80FD\u4EBA\u5DE5\u8BB0\u5F55\u9A8C\u8BC1\u7ED3\u679C"));let c=await xu(a,e.lookup==="compare");if(e.lookup==="return"||e.lookup==="manual"){if(a.role!=="unknown"&&e.role!==a.role)throw await ko(o.filter(u=>u!==a)),new Tr("\u89D2\u8272\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9009\u53D6\u8BF7\u6C42");if(e.lookup==="return"){await So(a.page);let u=await chrome.tabs.update(a.page.tabId,{active:!0});fe(u?.windowId===n&&await So(a.page)===c),a.role=e.role,a.returnedAt=Date.now(),delete a.after,delete a.manual}else fe(a.returnedAt,"\u8BF7\u5148\u9009\u62E9\u8EAB\u4EFD\u5E76\u8FD4\u56DE\u539F\u9875\u9A8C\u8BC1"),a.manual={result:e.result,at:Date.now()}}return fe(da(a)&&B(await X(),i)),e.lookup!=="read"&&await ko(o),Kp(a,c)}function Hp(e,t){return Fp(async()=>(fe(Np(e),"\u8BF7\u6C42\u683C\u5F0F\u65E0\u6548\u6216\u8BB0\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u6355\u83B7"),Py(e,t)))}var Ty="popup.html#service-runs",Wp=Promise.resolve();function Jp(e){return Vp(Ty,e)}function Gp(e){return Vp("popup.html#service-watch",e)}function Vp(e,t){let n=Wp.then(async()=>{let r=chrome.runtime.getURL(e),i=t?r+"/"+encodeURIComponent(t):r,o=(await chrome.tabs.query({}).catch(()=>[])).filter(a=>a.id!==void 0&&(a.url===r||a.url?.startsWith(r+"/"))),s=o.find(a=>a.url===i)??o.find(a=>a.active)??o[0];if(s?.id!==void 0)try{await chrome.tabs.update(s.id,{active:!0,url:i}),s.windowId!==void 0&&await chrome.windows.update(s.windowId,{focused:!0}).catch(()=>{});return}catch{}await chrome.tabs.create({url:i})});return Wp=n.catch(()=>{}),n}var Iy={services:"Service",endpointslices:"EndpointSlice",ingresses:"Ingress",httproutes:"HTTPRoute",gateways:"Gateway"},Xp={...Iy,pods:"Pod",replicasets:"ReplicaSet",jobs:"Job",events:"Event",horizontalpodautoscalers:"HorizontalPodAutoscaler"},Zp={...Ke,...Xp},oe=class extends Error{constructor(n,r=!1){super(n);this.issue=n;this.fatal=r}issue;fatal};function G(){throw new oe("incomplete")}async function ot(e){try{let t=await e();return{state:t.length?"ok":"empty",items:t}}catch(t){if(t instanceof oe&&!t.fatal)return{state:t.issue};throw t}}var xo=new Map,la=new Set,Pu=0;async function Ay(e,t){Pu<I.concurrency?Pu++:await new Promise((n,r)=>{let i=()=>{e.removeEventListener("abort",o),la.delete(i),n()},o=()=>{la.delete(i),r(new oe(e.reason?.name==="TimeoutError"?"timeout":"cancelled",!0))};if(e.aborted)return o();la.add(i),e.addEventListener("abort",o,{once:!0})});try{return await t()}finally{let n=la.values().next().value;n?n():Pu--}}function Yp(e,t){return e.status===401||e.authFailure?"login":e.status===403?"denied":e.status===404?t?"missing":"unsupported":[405,501].includes(e.status)?"unsupported":e.status===410?"expired":e.status===429?"rateLimit":e.issue==="timeout"||[408,504].includes(e.status)?"timeout":e.issue==="invalid"||[400,413,422].includes(e.status)?"incomplete":"temporary"}function Qp(e,t,n,r){let i=w(e),o=w(i.metadata);return(!Xn(o.namespace)||r!==void 0&&o.namespace!==r||!A(o.name)||!Mr(o.uid)||i.kind!==void 0&&i.kind!==Zp[t]||o.clusterName!==void 0&&o.clusterName!==""&&o.clusterName!==n)&&G(),{raw:i,meta:o,name:o.name,uid:o.uid,namespace:o.namespace}}var Po=class{constructor(t,n,r,i){this.scope=t;this.cluster=n;this.target=r;if(!ja(t)||!_o(n)||r&&(!Ua(r)||r.cluster!==n))throw new h("\u8BCA\u65AD\u76EE\u6807\u65E0\u6548",400);this.target=r&&{...r},this.scope={expectedSubject:t.expectedSubject,expectedEpoch:t.expectedEpoch};let o=AbortSignal.timeout(I.evidenceTimeout);this.signal=i?AbortSignal.any([o,i]):o}scope;cluster;target;deadline=Date.now()+I.evidenceTimeout;signal;stamp;verified=!1;check(){if(Date.now()>=this.deadline||this.signal.reason?.name==="TimeoutError")throw new oe("timeout",!0);if(this.signal.aborted)throw new oe("cancelled",!0)}async verify(){this.check();let{expectedSubject:t,expectedEpoch:n}=this.scope,r=await X();if(!B(r,{subject:t,epoch:n})||this.stamp!==void 0&&r.lastSync!==this.stamp)throw new oe("changed",!0);this.stamp=r.lastSync,this.check();let i=await qa({path:"/oauth/userinfo",deadline:this.deadline},!1,this.signal);if(this.check(),i.status!==200)throw new oe(Yp(i,!1),!0);if(await jt(i.data)!==t)throw new oe("changed",!0);let o=await X();if(!B(o,{subject:t,epoch:n})||o.lastSync!==this.stamp)throw new oe("changed",!0);this.check()}async get(t,n,r){let{expectedSubject:i,expectedEpoch:o}=this.scope,s=r===void 0?this.target.name:void 0,a="/kapis/clusters/"+this.cluster+"/resources.kubesphere.io/v1alpha3/"+(n?"namespaces/"+n+"/":"")+t+(s?"/"+s:"?sortBy=createTime&page="+r+"&limit="+I.pageSize);return Ay(this.signal,async()=>{await this.verify();let c=JSON.stringify([i,o,this.stamp,this.cluster,n,t,s]),u=xo.get(c);if(u&&u.until>Date.now())throw new oe(u.issue);let d=await qa({path:a,deadline:this.deadline},!1,this.signal);if(await this.verify(),d.status===200)return w(d.data);let l=Yp(d,!!s);throw(l==="denied"||l==="unsupported")&&(xo.size>=128&&xo.delete(xo.keys().next().value),xo.set(c,{until:Date.now()+1e4,issue:l})),new oe(l,l==="login")})}async pages(t,n){let r=[],i=new Set,o=new Set,s,a=0,c=!1,u;for(let d=1;d<=500;d++){let l=await this.get(t,n,d),p=w(l.metadata),f=l.items,m=l.totalItems,g=typeof m=="string"&&/^\d+$/.test(m)?Number(m):m;if((!Array.isArray(f)||f.length>I.pageSize||p.continue||l.kind!==void 0&&l.kind!==Zp[t]+"List"&&l.kind!=="List"||g!=null&&(typeof g!="number"||!Number.isSafeInteger(g)||g<0))&&G(),d===1?(u=p.resourceVersion,s=g??void 0,a=f.length):(u!==p.resourceVersion||(g??void 0)!==s||f.length>a||c&&f.length)&&G(),s!==void 0&&f.length!==Math.min(a,s-r.length)&&G(),!f.length)return s!==void 0&&r.length!==s&&G(),r;c=f.length<a;for(let y of f){let v=Qp(y,t,this.cluster,n),b=v.namespace+"/"+v.name;(o.has(v.uid)||i.has(b))&&G(),o.add(v.uid),i.add(b),r.push(v)}if(r.length===s)return r}return G()}async directory(t){return(typeof t!="string"||!Object.hasOwn(Ke,t))&&G(),(await this.pages(t)).map(({namespace:n,name:r,uid:i})=>({cluster:this.cluster,namespace:n,kind:t,name:r,uid:i}))}async root(){let t=this.target;if(t||G(),t.kind!=="deployments"){let r=(await this.pages(t.kind)).find(i=>i.namespace===t.namespace&&i.name===t.name);if(!r)throw new oe("missing");if(r.uid!==t.uid)throw new oe("changed");return this.verified=!0,r}if(!this.verified){let{state:r,catalogOwner:i}=await On();if(!B({...r,catalogOwner:i},{subject:this.scope.expectedSubject,epoch:this.scope.expectedEpoch}))throw new oe("changed",!0);if(this.stamp=r.lastSync,!r.workloads.some(s=>s.cluster===t.cluster&&s.namespace===t.namespace&&s.kind===t.kind&&s.name===t.name&&s.uid===t.uid)){let s=(await this.pages(t.kind)).find(a=>a.namespace===t.namespace&&a.name===t.name);if(!s)throw new oe("missing");if(s.uid!==t.uid)throw new oe("changed")}}let n=Qp(await this.get(t.kind,t.namespace),t.kind,t.cluster,t.namespace);if(n.uid!==t.uid||n.name!==t.name)throw new oe("changed");return this.verified=!0,n}async recheck(t){let n=await this.root();if(n.meta.generation!==t.meta.generation||n.meta.deletionTimestamp!==t.meta.deletionTimestamp)throw new oe("changed")}async list(t){return(!this.verified||!this.target||typeof t!="string"||!Object.hasOwn(Xp,t))&&G(),this.pages(t,this.target.namespace)}};var V=e=>Array.isArray(e)?e.map(w):[],Y=e=>typeof e=="number"&&Number.isSafeInteger(e)&&e>=0?e:void 0,Fn=e=>typeof e=="boolean"?e:void 0;function me(e){if(typeof e!="string"||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(e))return;let t=Date.parse(e);if(Number.isFinite(t))return t}function be(e,t){return typeof e=="string"&&t.includes(e)?e:void 0}var Ey=["BackOff","CrashLoopBackOff","ImagePullBackOff","ErrImagePull","InvalidImageName","ErrImageNeverPull","OOMKilled","Error","Completed","ContainerCannotRun","CreateContainerConfigError","CreateContainerError","RunContainerError","PodInitializing","ContainerCreating","Unschedulable","FailedScheduling","FailedMount","FailedAttachVolume","FailedCreatePodSandBox","Evicted","Failed","Unhealthy","Killing","FailedCreate","FailedDelete","FailedGetResourceMetric","FailedGetPodsMetric","FailedComputeMetricsReplicas","FailedRescale","SuccessfulRescale","ScalingReplicaSet","SuccessfulCreate","SuccessfulDelete","FailedGetScale","ReadyForNewScale","ScalingDisabled","ValidMetricFound","TooManyReplicas","TooFewReplicas","DesiredWithinRange","BackoffLimitExceeded","DeadlineExceeded","FailedIndexes","PodFailurePolicy","Deferred","Infeasible","ProgressDeadlineExceeded","ContainersNotReady","ContainersNotInitialized","SchedulingGated","FailedToRetrieveImagePullSecret","FailedPostStartHook","FailedPreStopHook","FailedValidation","FailedKillPod","NodeNotReady","NodeLost","InsufficientMemory","InsufficientCPU","MemoryPressure","DiskPressure","FailedCreatePodContainer"],Ir=e=>be(e,Ey);function To(e,t,n=!1){return t.flatMap(r=>{let i=V(e.conditions).filter(s=>s.type===r);if(i.length>1){if(n)return[{type:r,status:"Unknown"}];G()}let o=i[0];return o?[{type:r,status:be(o.status,["True","False","Unknown"]),reason:Ir(o.reason),at:me(o.lastTransitionTime)}]:[]})}function fa(e){if(typeof e=="string"&&e.length<=40&&/^(?:\d+(?:\.\d+)?|\.\d+)(?:[numkKMGTPE]|[KMGTPE]i|[Ee][+-]?\d+)?$/.test(e))return e}function Tu(e){let t=w(e);return{cpu:fa(t.cpu),memory:fa(t.memory)}}function em(e){let t=w(e);return{requests:Tu(t.requests),limits:Tu(t.limits)}}function tm(e,t){return{declared:em(e.resources),allocated:Tu(t.allocatedResources),effective:em(t.resources)}}function nm(e){let t=Y(e);return t&&t<=65535?t:void 0}function rm(e){return typeof e=="string"&&e.length<=15&&/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(e)&&/[a-z]/.test(e)?e:void 0}function Cy(e){let t=[];for(let n of["startup","readiness","liveness"]){let r=e[n+"Probe"];if(r==null)continue;let i=w(r),o=["httpGet","grpc","exec","tcpSocket"].filter(d=>i[d]&&i[d]===w(i[d])),s=o.length===1?o[0]:"unknown";if(s==="exec"||s==="unknown"){t.push({check:n,type:s});continue}let a=w(i[s]),c=nm(a.port)??(s!=="grpc"?rm(a.port):void 0),u;if(s==="tcpSocket"&&(u="TCP"),s==="httpGet"){let d=be(a.scheme,["HTTP","HTTPS","HTTP2","H2C"]),l=be(a.protocol,["HTTP/1.1","HTTP/2","HTTP2","H2C"]);u=[d,l].filter(Boolean).join(" ")||void 0}s==="grpc"&&(u=be(a.scheme,["GRPC","GRPCS","HTTPS","HTTP"])??be(a.protocol,["GRPC","GRPCS","TLS"])??(a.tls===!0?"gRPC + TLS":a.tls===!1?"gRPC \u660E\u6587":void 0)),t.push({check:n,type:s,protocol:u,port:c})}return t}function Oy(e,t){let n=new Set;function r(i){A(i)&&n.add(i)}for(let i of V(e.envFrom))r(w(i.configMapRef).name);for(let i of V(e.env))r(w(w(i.valueFrom).configMapKeyRef).name);for(let i of V(e.volumeMounts)){let o=V(t.volumes).filter(s=>s.name===i.name&&A(s.name));if(o.length===1){r(w(o[0].configMap).name);for(let s of V(w(o[0].projected).sources))r(w(s.configMap).name)}}return[...n].sort()}function Ny(e,t,n,r){A(t.name)||G();let i=w(w(n.lastState).terminated),o=w(n.state),s=["running","waiting","terminated"].filter(u=>o[u]===w(o[u]));s.length>1&&G();let a=s[0],c=a?w(o[a]):{};return{name:t.name,role:r,ready:Fn(n.ready),started:Fn(n.started),restarts:Y(n.restartCount),state:a,reason:Ir(c.reason),startedAt:me(c.startedAt),finishedAt:me(c.finishedAt),exitCode:Y(c.exitCode),lastExit:Object.keys(i).length?{reason:Ir(i.reason),code:Y(i.exitCode),finishedAt:me(i.finishedAt)}:void 0,ports:V(t.ports).flatMap(u=>{let d=nm(u.containerPort);return d?[{port:d,protocol:be(u.protocol,["TCP","UDP","SCTP"]),name:rm(u.name)}]:[]}),probes:Cy(t),resources:tm(t,n),configMaps:Oy(t,e)}}function pa(e){let t=w(e.spec),n=w(e.status),r=w(w(e.metadata).annotations),i=r["checksum/config"],o=r["config-version"],s=typeof i=="string"&&/^[a-f0-9]{64}$/.test(i)?i:typeof o=="string"&&/^v?\d{1,12}(?:\.\d{1,12}){0,3}$/.test(o)?o:void 0,a=[],c=new Set;for(let u of[!0,!1]){let d=V(u?t.initContainers:t.containers),l=V(u?n.initContainerStatuses:n.containerStatuses),p=new Map(l.map(f=>[f.name,f]));p.size!==l.length&&G();for(let f of d)(!A(f.name)||c.has(f.name))&&G(),c.add(f.name),a.push(Ny(t,f,p.get(f.name)??{},u?f.restartPolicy==="Always"?"sidecar":"init":"app")),p.delete(f.name);p.size&&G()}return{containers:a,resources:tm(t,n),restartedAt:me(r["kubectl.kubernetes.io/restartedAt"]),configVersion:s}}function Ti(e){let t=Es(e.raw);switch(t.readiness){case"ready":return{readiness:"ready",ready:!0};case"unready":return{readiness:"unready",ready:!1};case"deleting":return{readiness:"deleting",evidence:{fact:"\u5B9E\u4F8B\u6B63\u5728\u9000\u51FA",next:"\u6838\u5BF9\u7EC8\u6B62\u5BBD\u9650\u65F6\u95F4\u548C\u9000\u51FA\u4E8B\u4EF6\u3002"}};default:return{readiness:t.readiness,evidence:{fact:t.reason+"\uFF0C\u5C31\u7EEA\u60C5\u51B5\u5F85\u6838",next:"\u8BF7\u5237\u65B0\u5B9E\u4F8B\u8BCA\u65AD\uFF0C\u6838\u5BF9\u540C\u4E00\u5B9E\u4F8B\u7684\u72B6\u6001\u548C\u6700\u8FD1\u4E8B\u4EF6\u3002"}}}}var zn=(e,t)=>({name:e.name,uid:e.uid,kind:t});function Iu(e,t){let n=V(e.meta.ownerReferences),r=n.filter(a=>a.controller===!0),i=n.find(a=>typeof a.uid=="string"&&t.has(a.uid));if(!i||typeof i.uid!="string")return;let o=t.get(i.uid),s=o.kind==="CronJob"?"batch/v1":"apps/v1";return(r.length!==1||r[0]!==i||i.kind!==o.kind||i.apiVersion!==void 0&&i.apiVersion!==s||i.name!==o.name||i.namespace!==void 0&&i.namespace!==e.namespace)&&G(),o}function im(e){let t=w(e.annotations)["deployment.kubernetes.io/revision"];return typeof t=="string"&&/^[1-9]\d{0,14}$/.test(t)?t:void 0}function Dy(e,t,n){return t.deletingAt?{fact:"\u8D1F\u8F7D\u6B63\u5728\u5220\u9664",next:"\u5237\u65B0\u76EE\u5F55\uFF0C\u68C0\u67E5\u662F\u5426\u5DF2\u91CD\u5EFA\u3002"}:e.kind==="cronjobs"?{fact:t.suspended?"\u8C03\u5EA6\u5DF2\u6682\u505C":t.lastScheduleTime?"\u5DF2\u8BB0\u5F55\u6700\u8FD1\u4E00\u6B21\u8C03\u5EA6":"\u8C03\u5EA6\u65F6\u95F4\u672A\u77E5",next:"\u6309\u6267\u884C\u4EFB\u52A1\u6838\u5BF9\u5B8C\u6210\u65F6\u95F4\u548C\u5931\u8D25\u539F\u56E0\u3002"}:t.generation===void 0||t.observedGeneration===void 0||t.observedGeneration>t.generation?{fact:"\u63A7\u5236\u5668\u5904\u7406\u8FDB\u5EA6\u672A\u77E5",next:"\u5237\u65B0\u540E\u6838\u5BF9\u914D\u7F6E\u4EE3\u6B21\u548C\u63A7\u5236\u5668\u5DF2\u8BFB\u53D6\u7684\u4EE3\u6B21\u3002"}:t.observedGeneration<t.generation?{fact:"\u63A7\u5236\u5668\u5C1A\u672A\u786E\u8BA4\u6700\u65B0\u914D\u7F6E",next:"\u7A0D\u540E\u53EA\u8BFB\u5237\u65B0\uFF0C\u5F53\u524D\u8BA1\u6570\u53EF\u80FD\u5C5E\u4E8E\u4E0A\u4E00\u7248\u3002"}:e.kind==="daemonsets"?{fact:"\u6309\u8282\u70B9\u6838\u5BF9\u8986\u76D6\u60C5\u51B5",next:"\u6BD4\u8F83\u671F\u671B\u8282\u70B9\u3001\u5DF2\u8C03\u5EA6\u8282\u70B9\u548C\u5C31\u7EEA\u8282\u70B9\uFF0C\u68C0\u67E5\u8C03\u5EA6\u9650\u5236\u3002"}:e.kind==="statefulsets"?{fact:"\u6309\u6709\u72B6\u6001\u526F\u672C\u96C6\u7684\u66F4\u65B0\u7B56\u7565\u6838\u5BF9",next:t.partition!==void 0?"\u6EDA\u52A8\u66F4\u65B0\u53EA\u8986\u76D6\u7F16\u53F7\u5927\u4E8E\u6216\u7B49\u4E8E\u5206\u533A\u503C\u7684\u5B9E\u4F8B\u3002":"\u6838\u5BF9\u66F4\u65B0\u7B56\u7565\u3001\u7248\u672C\u548C\u5B9E\u4F8B\u7F16\u53F7\u3002"}:V(n.conditions).some(r=>r.type==="Progressing"&&r.status==="False"&&r.reason==="ProgressDeadlineExceeded")?{fact:"\u63A7\u5236\u5668\u62A5\u544A\u66F4\u65B0\u8D85\u65F6",next:"\u68C0\u67E5\u672A\u5C31\u7EEA\u5B9E\u4F8B\u4E0E\u6700\u8FD1\u4E8B\u4EF6\u3002"}:t.desired!==void 0&&t.ready!==void 0&&t.ready<t.desired?{fact:"\u5F53\u524D\u5C31\u7EEA\u526F\u672C\u5C11\u4E8E\u671F\u671B",next:"\u68C0\u67E5\u8C03\u5EA6\u3001\u521D\u59CB\u5316\u548C\u5BB9\u5668\u9000\u51FA\u8BB0\u5F55\u3002"}:{fact:"\u5DF2\u8BFB\u53D6\u63A7\u5236\u5668\u5FEB\u7167",next:"\u4EE5\u4E0B\u526F\u672C\u6570\u7531\u63A7\u5236\u5668\u62A5\u544A\u3002\u8BF7\u7ED3\u5408\u5B9E\u4F8B\u8BCA\u65AD\u6838\u5BF9\u5F53\u524D\u5C31\u7EEA\u60C5\u51B5\u3002"}}function ma(e,t){let n=w(t.raw.spec),r=w(t.raw.status),i={generation:Y(t.meta.generation),observedGeneration:Y(r.observedGeneration),createdAt:me(t.meta.creationTimestamp),deletingAt:me(t.meta.deletionTimestamp)};if(e.kind==="cronjobs")i.lastScheduleTime=me(r.lastScheduleTime),i.lastSuccessfulTime=me(r.lastSuccessfulTime),i.suspended=Fn(n.suspend);else if(e.kind==="daemonsets")i.desired=Y(r.desiredNumberScheduled),i.ready=Y(r.numberReady),i.available=Y(r.numberAvailable),i.updated=Y(r.updatedNumberScheduled),i.scheduled=Y(r.currentNumberScheduled),i.misscheduled=Y(r.numberMisscheduled);else if(i.desired=Y(n.replicas),i.ready=Y(r.readyReplicas),i.updated=Y(r.updatedReplicas),i.available=Y(r.availableReplicas),i.terminating=Y(r.terminatingReplicas),e.kind==="deployments")i.revision=im(t.meta);else{let o=w(n.updateStrategy);i.strategy=be(o.type,["RollingUpdate","OnDelete"]),i.strategy==="RollingUpdate"&&(i.partition=Y(w(o.rollingUpdate).partition)),A(r.currentRevision)&&(i.currentRevision=r.currentRevision),A(r.updateRevision)&&(i.updateRevision=r.updateRevision)}return{...i,evidence:Dy(e,i,r)}}var Ly=["PodScheduled","PodReadyToStartContainers","Initialized","ContainersReady","Ready","PodResizePending","PodResizeInProgress"];function My(e,t){let n=r=>e.conditions.find(i=>i.type===r)?.status;if(t.evidence&&(t.readiness==="deleting"||t.readiness==="conflict"||n("Ready")==="Unknown"))return t.evidence;if(n("PodScheduled")==="False")return{fact:"\u5C1A\u672A\u5206\u914D\u8282\u70B9",next:"\u67E5\u770B\u8C03\u5EA6\u4E8B\u4EF6\uFF0C\u518D\u6838\u5BF9\u8D44\u6E90\u9700\u6C42\u548C\u8282\u70B9\u9650\u5236\u3002"};if(n("PodReadyToStartContainers")==="False")return{fact:"\u5BB9\u5668\u8FD0\u884C\u73AF\u5883\u5C1A\u672A\u5C31\u7EEA",next:"\u67E5\u770B\u7F51\u7EDC\u3001\u6302\u8F7D\u548C\u8FD0\u884C\u73AF\u5883\u4E8B\u4EF6\u3002"};for(let r of e.containers){if(r.reason&&["ImagePullBackOff","ErrImagePull","InvalidImageName","ErrImageNeverPull"].includes(r.reason))return{fact:r.name+" \u955C\u50CF\u62C9\u53D6\u5F02\u5E38",next:"\u6838\u5BF9\u955C\u50CF\u540D\u79F0\u3001\u7248\u672C\u548C\u62C9\u53D6\u6743\u9650\u3002"};if(r.reason==="OOMKilled"||r.lastExit?.reason==="OOMKilled")return{fact:r.name+" \u66FE\u56E0\u5185\u5B58\u4E0D\u8DB3\u7EC8\u6B62",next:"\u6BD4\u8F83\u5185\u5B58\u9650\u5236\u548C\u5F53\u524D\u6307\u6807\uFF0C\u6838\u5BF9\u9000\u51FA\u65F6\u95F4\u3002"};if(r.reason==="CrashLoopBackOff"||(r.restarts??0)>1)return{fact:r.name+" \u6709\u53CD\u590D\u91CD\u542F\u8BB0\u5F55",next:"\u68C0\u67E5\u4E0A\u6B21\u9000\u51FA\u7801\u3001\u542F\u52A8\u4E0E\u5B58\u6D3B\u68C0\u67E5\u4EE5\u53CA\u539F\u751F\u65E5\u5FD7\u3002"};if(r.role==="init"&&(r.state==="waiting"||r.state==="running"||r.state==="terminated"&&r.exitCode!==void 0&&r.exitCode!==0))return{fact:"\u521D\u59CB\u5316\u5BB9\u5668 "+r.name+" \u5C1A\u672A\u6210\u529F\u5B8C\u6210",next:"\u6838\u5BF9\u7B49\u5F85\u539F\u56E0\u3001\u9000\u51FA\u7801\u548C\u6302\u8F7D\u4E8B\u4EF6\u3002"};if(r.role==="sidecar"&&r.ready===!1)return{fact:"\u8F85\u52A9\u5BB9\u5668 "+r.name+" \u672A\u5C31\u7EEA",next:"\u6838\u5BF9\u8F85\u52A9\u5BB9\u5668\u7684\u542F\u52A8\u4E0E\u5C31\u7EEA\u68C0\u67E5\u3002"}}return n("Initialized")==="False"?{fact:"\u521D\u59CB\u5316\u5C1A\u672A\u5B8C\u6210",next:"\u67E5\u770B\u521D\u59CB\u5316\u5BB9\u5668\u72B6\u6001\u3001\u9000\u51FA\u7801\u548C\u4E8B\u4EF6\u3002"}:t.ready===!1?{fact:"\u5B9E\u4F8B\u672A\u5C31\u7EEA",next:"\u6838\u5BF9\u5BB9\u5668\u72B6\u6001\u3001\u5C31\u7EEA\u68C0\u67E5\u7AEF\u53E3\u548C\u8FD1\u671F\u4E8B\u4EF6\u3002"}:t.ready?{fact:"\u5B9E\u4F8B\u62A5\u544A\u5DF2\u5C31\u7EEA",next:"\u8BF7\u6C42\u4ECD\u5931\u8D25\u65F6\u7EE7\u7EED\u68C0\u67E5\u670D\u52A1\u540E\u7AEF\u548C\u8DEF\u7531\u3002"}:t.evidence}async function om(e,t,n,r){let i=new Map(r),o=new Map;if(t.kind==="deployments"){i.clear();for(let a of await e.list("replicasets"))Iu(a,r)&&(i.set(a.uid,zn(a,"ReplicaSet")),o.set(a.uid,im(a.meta)));for(let[a,c]of i)r.set(a,c);if(!i.size)return[]}let s=[];for(let a of await e.list("pods")){let c=Iu(a,i);if(!c)continue;let u=w(a.raw.status),d=w(a.meta.labels)["controller-revision-hash"],l=t.kind==="deployments"?o.get(c.uid):A(d)?d:void 0,p=n.revision??n.updateRevision,f=Ti(a),m=To(u,Ly,!0),g=m.find(v=>v.type==="Ready");g&&f.ready===void 0&&(g.status="Unknown");let y={name:a.name,uid:a.uid,createdAt:me(a.meta.creationTimestamp),deletingAt:me(a.meta.deletionTimestamp),graceSeconds:Y(a.meta.deletionGracePeriodSeconds),phase:be(u.phase,["Pending","Running","Succeeded","Failed","Unknown"]),replicaSet:t.kind==="deployments"?c.name:void 0,revision:l,version:l&&p&&n.generation&&n.observedGeneration===n.generation?l===p?"current":t.kind==="deployments"&&Number(l)<Number(p)||l===n.currentRevision?"previous":void 0:void 0,conditions:m,...pa(a.raw)};r.set(a.uid,zn(a,"Pod")),s.push({...y,evidence:My(y,f)})}return s}async function sm(e,t,n){let r=new Map([[t.uid,{name:t.name,uid:t.uid,kind:Ke.cronjobs}]]),i=[];for(let o of await e.list("jobs")){if(!Iu(o,r))continue;let s=w(o.raw.status),a=To(s,["Failed","Complete"]).filter(u=>u.status==="True");a.length>1&&G();let c=a[0];n.set(o.uid,zn(o,"Job")),i.push({name:o.name,uid:o.uid,at:me(s.startTime)??me(o.meta.creationTimestamp),end:me(s.completionTime)??c?.at,reason:Ir(c?.reason),result:c?c.type==="Complete"?"\u5DF2\u5B8C\u6210":"\u5931\u8D25":Y(s.active)?"\u6267\u884C\u4E2D":"\u7ED3\u679C\u672A\u77E5"})}return i.sort((o,s)=>(s.at??0)-(o.at??0))}function jy(e){let t=w(e.meta.annotations)["deployment.kubernetes.io/revision"];return typeof t=="string"&&/^[1-9]\d{0,14}$/.test(t)?t:void 0}function am(e,t,n){let r=V(e.meta.ownerReferences).filter(s=>s.controller===!0),i=r.find(s=>typeof s.uid=="string"&&n.has(s.uid));if(!i||typeof i.uid!="string")return;let o=n.get(i.uid);return(r.length!==1||i.name!==o.name||i.kind!==t||i.apiVersion!==void 0&&i.apiVersion!=="apps/v1"||(i.namespace??e.namespace)!==o.namespace||o.namespace!==e.namespace)&&G(),o}async function cm(e,t,n,r){let i=n.kind==="deployments",o=new Map([[t.uid,t]]),s=Ke[n.kind];if(i){let d=(await e.list("replicasets")).filter(l=>am(l,s,o));o.clear();for(let l of d)o.set(l.uid,l)}let a=[],c=ma(n,t),u=c.revision??c.updateRevision;for(let d of await e.list("pods")){d.namespace!==n.namespace&&G(),r.set(d.uid,d);let l=am(d,i?"ReplicaSet":s,o);if(!l)continue;let p=w(d.meta.labels)["controller-revision-hash"],f=i?jy(l):A(p)?p:void 0,m=Ti(d);a.push({name:d.name,uid:d.uid,deleting:m.readiness==="deleting",...m,revision:f,version:f&&u&&c.generation&&c.observedGeneration===c.generation?f===u?"current":i&&Number(f)<Number(u)||f===c.currentRevision?"previous":void 0:void 0})}return a}function sn(e){return typeof e=="number"&&Number.isInteger(e)&&e>0&&e<=65535?e:void 0}var Io=e=>typeof e=="string"&&e.length<=63&&/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(e)?e:void 0,ha=e=>be(e.protocol??"TCP",["TCP","UDP","SCTP"]);function Au(e,t){if(typeof t.target=="number")return t.target;let n=w(e.raw.spec),i=[...V(n.containers),...V(n.initContainers).filter(o=>o.restartPolicy==="Always")].flatMap(o=>V(o.ports)).filter(o=>o.name===t.target&&ha(o)===t.protocol);return i.length===1?sn(i[0]?.containerPort):void 0}function ga(e,t){return Object.entries(e).every(([n,r])=>typeof r=="string"&&Object.hasOwn(t,n)&&t[n]===r)}function Uy(e,t){let n=e.name===void 0||e.name===""?"":Io(e.name),r=sn(e.port),i=e.targetPort===void 0?r:sn(e.targetPort)??Io(e.targetPort),o=ha(e);(!o||n===void 0||!r||!i||typeof i=="string"&&(!/[a-z]/.test(i)||i.length>15||i.includes("--")))&&G();let s={name:n,protocol:o,port:r,target:i};return{...s,unresolved:t?.filter(a=>!Au(a,s)).length}}function um(e,t,n,r,i){let o=w(w(w(w(e.raw.spec).template).metadata).labels),s=[];for(let a of t){a.namespace!==e.namespace&&G();let c=w(a.raw.spec);if(c.type==="ExternalName"){i.external++;continue}let u=w(c.selector);if(!Object.keys(u).length){i.manual++;continue}let d=ga(u,o),l=n&&[...n.values()].filter(m=>ga(u,w(m.meta.labels))),p=l?.filter(m=>r.has(m.uid));if(!d&&!p?.length)continue;let f=V(c.ports).map(m=>Uy(m,p));(new Set(f.map(m=>m.name)).size!==f.length||new Set(f.map(m=>m.port+"/"+m.protocol)).size!==f.length)&&G(),s.push({name:a.name,uid:a.uid,template:d,selected:p?.length,other:l&&p?l.length-p.length:void 0,deleting:!!a.meta.deletionTimestamp,publish:c.publishNotReadyAddresses===!0,ports:f})}return s}function $y(e,t){let n=V(e.meta.ownerReferences);return!e.meta.deletionTimestamp&&n.length===1&&n[0]?.kind==="Service"&&n[0].controller!==!1&&n[0].name===t.name&&n[0].uid===t.uid&&(n[0].apiVersion??"v1")==="v1"&&(n[0].namespace??e.namespace)===e.namespace}function dm(e,t){if(!(typeof t!="string"||t.length>253)){if(e==="IPv4"){let n=t.split(".");if(n.length===4&&n.every(r=>/^(0|[1-9]\d{0,2})$/.test(r)&&Number(r)<256))return t}else if(e==="IPv6"&&/^[a-fA-F0-9:.]+$/.test(t))try{return new URL("http://["+t+"]").hostname}catch{return}}}function Ky(e,t,n,r,i,o,s,a){if(e.namespace!==void 0&&e.namespace!==t)return"namespace";if(e.kind!=="Pod"||(e.apiVersion??"v1")!=="v1"||!e.name||!e.uid||typeof e.uid!="string"||!e.namespace)return"reference";if(!s)return"unknown";let c=s.get(e.uid);if(!c||c.name!==e.name||c.namespace!==t)return"changed";let u=a.get(c.uid);if(i.uid=c.uid,u&&(i.name=c.name),!ga(n,w(c.meta.labels)))return"selector";if(!i.port||i.port!==Au(c,r))return"port";let d=w(c.raw.status),l=[d.podIP,...V(d.podIPs).map(p=>p.ip)].filter(Boolean);return l.length&&!l.some(p=>dm(i.family,p)===o)?"address":u?"match":"other"}function Eu(e,t){let n={yes:0,no:0,unknown:0};for(let r of e)r.conflict||r[t]===void 0?n.unknown++:r[t]?n.yes++:n.no++;return n}function _y(e,t,n,r=""){return t.deleting?"\u670D\u52A1\u6B63\u5728\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u670D\u52A1\u3002":e.excluded?"\u6709\u5206\u7247\u5F52\u5C5E\u672A\u8BC1\u5B9E\u6216\u6B63\u5728\u5220\u9664\uFF0C\u8BF7\u6838\u5BF9\u670D\u52A1\u662F\u5426\u91CD\u5EFA\u3002"+r:e.conflicts?"\u91CD\u53E0\u5206\u7247\u6709\u51B2\u7A81\uFF0C\u5DF2\u6392\u9664\u51B2\u7A81\u9879\uFF0C\u8BF7\u5237\u65B0\u5206\u7247\u3002"+r:n.unresolved?"\u5B9E\u4F8B\u65E0\u6CD5\u552F\u4E00\u89E3\u6790\u547D\u540D\u7AEF\u53E3\uFF0C\u8BF7\u6838\u5BF9\u5BB9\u5668\u7AEF\u53E3\u540D\u548C\u534F\u8BAE\u3002"+r:e.total?e.terminating.yes===e.total?"\u5168\u90E8\u540E\u7AEF\u6B63\u5728\u9000\u51FA\uFF0C\u4ECD\u5728\u670D\u52A1\u7684\u5B9E\u4F8B\u53EF\u80FD\u4E34\u65F6\u63A5\u6536\u8BF7\u6C42\uFF0C\u8BF7\u6838\u5BF9\u66FF\u6362\u5B9E\u4F8B\u3002":t.publish?"\u670D\u52A1\u53D1\u5E03\u672A\u5C31\u7EEA\u5730\u5740\uFF0C\u8BF7\u540C\u65F6\u6838\u5BF9\u5B9E\u4F8B\u5C31\u7EEA\u60C5\u51B5\u548C serving \u6761\u4EF6\u3002"+r:e.issues.some(i=>i.check==="port")?"\u5206\u7247\u7AEF\u53E3\u4E0E\u5B9E\u4F8B\u76EE\u6807\u7AEF\u53E3\u4E0D\u7B26\uFF0C\u8BF7\u68C0\u67E5\u7AEF\u53E3\u6620\u5C04\u548C\u534F\u8BAE\u3002"+r:r||(e.available?e.owned?"\u7EE7\u7EED\u68C0\u67E5\u7F51\u5173\u662F\u5426\u63A5\u53D7\u5F53\u524D\u89C4\u5219\uFF0C\u5E76\u6838\u5BF9\u5165\u53E3\u8F6C\u53D1\u7AEF\u53E3\u3002":"\u5DF2\u6838\u5B9E\u7684\u540E\u7AEF\u5747\u672A\u5173\u8054\u672C\u8D1F\u8F7D\uFF0C\u8BF7\u6838\u5BF9\u6807\u7B7E\u590D\u7528\u548C\u63A7\u5236\u8005\u3002":"\u672A\u6838\u5B9E\u5230\u53EF\u7528\u540E\u7AEF\uFF0C\u8BF7\u6838\u5BF9\u5206\u7247\u6761\u4EF6\u3001\u5B9E\u4F8B\u5F15\u7528\u548C\u76EE\u6807\u7AEF\u53E3\u3002"):"\u672A\u627E\u5230\u5339\u914D\u7AEF\u53E3\u7684\u540E\u7AEF\uFF0C\u8BF7\u6838\u5BF9\u6807\u7B7E\u9009\u62E9\u6761\u4EF6\u3001\u534F\u8BAE\u548C\u76EE\u6807\u7AEF\u53E3\u3002"}function By(e,t,n,r,i,o,s,a){let c=new Map,u=new Map,d=0,l=0;for(let b of r){if(!$y(b,e)){d++;continue}let S=be(b.raw.addressType,["IPv4","IPv6","FQDN"]);(!S||!Array.isArray(b.raw.endpoints))&&G();let k=V(b.raw.ports).filter(P=>(P.name??"")===t.name&&ha(P)===t.protocol);if(k.length!==1){l++;continue}let R=sn(k[0]?.port);for(let P of V(b.raw.endpoints)){(!Array.isArray(P.addresses)||!P.addresses.length)&&G();let x=w(P.targetRef),O=w(P.conditions);for(let L of P.addresses){let K=dm(S,L),U=JSON.stringify([S,K??L,R,t.protocol]),E=JSON.stringify([U,x.apiVersion??"v1",x.kind,x.namespace,x.name,x.uid]),C={family:S,port:R,conflict:!1,ready:Fn(O.ready),serving:Fn(O.serving),terminating:Fn(O.terminating),check:"address"};K&&(C.check=Ky(x,i,n,t,C,K,o,a));let D=c.get(E);if(D){(D.ready!==C.ready||D.serving!==C.serving||D.terminating!==C.terminating||D.check!==C.check)&&(D.conflict=!0);continue}let Q=u.get(U);Q&&(Q.conflict=C.conflict=!0),u.set(U,C),c.set(E,C)}}}let p=[...c.values()],f=new Map;for(let b of p)b.check!=="match"&&f.set(b.check,(f.get(b.check)??0)+1),b.conflict&&(b.ready=b.serving=b.terminating=void 0);let m,g,y=[];for(let b of p){if(b.check!=="match"&&b.check!=="other")continue;let S=b.uid?o?.get(b.uid):void 0;if(!S)continue;let k=s.get(S.uid);k||(k=Ti(S),s.set(S.uid,k)),b.check==="match"&&(b.podState=k.readiness),!(e.deleting||b.conflict||!b.ready||b.serving===!1||b.terminating!==!1||e.publish&&b.serving!==!0)&&(k.ready?y.push(b):b.check==="other"?g??="\u5176\u4ED6\u540E\u7AEF\u7684\u53EF\u7528\u6027\u5F85\u6838\uFF0C\u8BF7\u5237\u65B0\u5E76\u6838\u5BF9\u670D\u52A1\u9009\u62E9\u6761\u4EF6\u3002":k.readiness==="conflict"?m??=k.evidence.fact+"\u3002"+k.evidence.next:k.evidence?g??=k.evidence.fact+"\u3002"+k.evidence.next:g??="\u5206\u7247\u62A5\u544A\u5C31\u7EEA\uFF0C\u4F46\u5B9E\u4F8B\u672A\u5C31\u7EEA\uFF0C\u8BF7\u5237\u65B0\u5E76\u6838\u5BF9\u5B9E\u4F8B\u8BCA\u65AD\u3002")}let v={service:e.name,port:t.port,protocol:t.protocol,slices:r.length,excluded:d,unmatched:l,total:p.length,conflicts:p.filter(b=>b.conflict).length,available:y.length,owned:y.filter(b=>b.check==="match").length,ready:Eu(p,"ready"),serving:Eu(p,"serving"),terminating:Eu(p,"terminating"),issues:[...f].map(([b,S])=>({check:b,count:S})),samples:p.slice(0,12).map(b=>({...b,uid:b.name?b.uid:void 0})),fact:"",next:""};return v.fact=v.total||d||l?"\u6838\u5B9E\u53EF\u7528 "+v.available+" \u4E2A\uFF0C\u5176\u4E2D\u672C\u8D1F\u8F7D "+v.owned+" \u4E2A":"\u8BE5\u7AEF\u53E3\u6CA1\u6709\u540E\u7AEF\u5730\u5740",v.next=_y(v,e,t,m??g),v}function lm(e,t,n,r,i,o){let s=new Map;for(let c of e){c.namespace!==o&&G();let u=w(c.meta.labels)["kubernetes.io/service-name"];if(typeof u!="string")continue;let d=s.get(u)??[];d.push(c),s.set(u,d)}let a=new Map(i);return t.flatMap(c=>c.ports.map(u=>By(c,u,w(w(n.get(c.uid)?.raw.spec).selector),s.get(c.name)??[],o,r,a,i)))}var Cu="gateway.networking.k8s.io",Ou=e=>A(e)||typeof e=="string"&&e.startsWith("*.")&&e.length<=253&&A(e.slice(2))?e:"\u57DF\u540D\u672A\u77E5";function ya(e){if(typeof e!="string"||!e.startsWith("/")||e.length>2048)return"\u8DEF\u5F84\u672A\u77E5";let t=e.split(/[?#]/,1)[0].split("/").slice(1);return"/"+t.slice(0,8).map(n=>/^(?:api|web|public|internal|admin|v[1-9]\d?|)$/.test(n)?n:":\u6BB5").join("/")+(t.length>8?"/\u2026":"")}function mm(e){return V(e).flatMap(t=>{if(t.type==="ExtensionRef")return["\u6269\u5C55\u5904\u7406\u672A\u77E5"];if(t.type==="RequestRedirect")return["\u91CD\u5B9A\u5411"];if(t.type!=="URLRewrite")return[];let n=w(t.urlRewrite),r=w(n.path),i=[];return n.hostname!==void 0&&i.push("\u57DF\u540D\u6539\u4E3A "+Ou(n.hostname)),r.type==="ReplaceFullPath"?i.push("\u6574\u6761\u8DEF\u5F84\u6539\u4E3A "+ya(r.replaceFullPath)):r.type==="ReplacePrefixMatch"?i.push("\u8DEF\u5F84\u524D\u7F00\u6539\u4E3A "+ya(r.replacePrefixMatch)):n.path!==void 0&&i.push("\u8DEF\u5F84\u91CD\u5199\u672A\u77E5"),i.length?i:["\u91CD\u5199\u672A\u77E5"]}).join("\u3001")}function fm(e,t){return JSON.stringify([e.group??Cu,e.kind??"Gateway",e.namespace??t,e.name,e.sectionName,e.port])}function pm(e,t,n){let r=V(e?.conditions).filter(s=>s.type===t);if(r.length>1)return"\u91CD\u590D\uFF0C\u5F85\u6838";let i=r[0],o=Y(i?.observedGeneration);return!i||!o||!n?"\u672A\u77E5":o!==n?"\u4EE3\u6B21\u4E0D\u7B26\uFF08\u5DF2\u8BFB "+o+"\uFF09":i.status==="True"?"\u662F":i.status==="False"?"\u5426":"\u672A\u77E5"}function Fy(e,t){let n=V(w(e.raw.spec).parentRefs),r=V(w(e.raw.status).parents);return n.flatMap(i=>{let o=i.namespace??e.namespace,s={name:A(i.name)?i.name:"\u672A\u77E5",namespace:Xn(o)?o:"\u672A\u77E5",section:Io(i.sectionName),port:sn(i.port)};if((i.group??Cu)!==Cu||(i.kind??"Gateway")!=="Gateway"||!A(i.name)||!Xn(o)||i.sectionName!==void 0&&!s.section||i.port!==void 0&&!s.port)return[{...s,accepted:"\u7236\u5F15\u7528\u5F85\u6838",resolvedRefs:"\u672A\u77E5"}];let a=r.filter(c=>fm(w(c.parentRef),e.namespace)===fm(i,e.namespace));return(a.length?a:[void 0]).map(c=>{let u=c?.controllerName,d=a.filter(p=>p.controllerName===u).length>1,l=typeof u=="string"&&u.length<=253&&/^[a-z0-9.-]+\/[a-z0-9.-]+$/.test(u)?u:void 0;return{...s,controller:l,accepted:d?"\u91CD\u590D\uFF0C\u5F85\u6838":pm(c,"Accepted",t),resolvedRefs:d?"\u91CD\u590D\uFF0C\u5F85\u6838":pm(c,"ResolvedRefs",t)}})})}function gm(e,t,n,r){let i=e.namespace??t,o=A(e.name)?e.name:"\u672A\u77E5",s=r?sn(w(e.port).number)??Io(w(e.port).name):sn(e.port),a=r?void 0:e.weight===void 0?1:Y(e.weight),c=n.get(o),u=(e.group??"")!==""||(e.kind??"Service")!=="Service"||!A(e.name)?"\u5176\u4ED6\u7C7B\u578B\u6216\u5F15\u7528\u672A\u77E5":i!==t?"\u8DE8\u547D\u540D\u7A7A\u95F4\uFF0C\u672A\u67E5\u6388\u6743\u4E0E\u540E\u7AEF":c?c.deleting?"\u670D\u52A1\u5220\u9664\u4E2D":c.ports.some(d=>d.protocol==="TCP"&&(d.port===s||d.name&&d.name===s))?"\u5019\u9009\u670D\u52A1\u7AEF\u53E3\u5339\u914D":"\u670D\u52A1\u7AEF\u53E3\u7F3A\u5931\u6216\u4E0D\u5339\u914D":"\u5176\u4ED6\u670D\u52A1\uFF0C\u672A\u6838\u5BF9\u5B9E\u4F8B";return{name:o,namespace:Xn(i)?i:"\u672A\u77E5",port:s,weight:a,check:u,rewrite:mm(e.filters)}}function hm(e,t){return(e.group??"")===""&&(e.kind??"Service")==="Service"&&A(e.name)&&t.has(e.name)}function zy(e){let t=w(e.path),n=be(t.type??"PathPrefix",["Exact","PathPrefix","RegularExpression"]),r=be(e.method,["GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS","CONNECT","TRACE"]);return(r?r+" ":"")+(n==="Exact"?"\u7CBE\u786E ":n==="PathPrefix"?"\u6309\u6BB5\u524D\u7F00 ":"\u6B63\u5219\u6216\u672A\u77E5\u89C4\u5219\uFF0C\u5185\u5BB9\u5DF2\u9690\u85CF")+(n&&n!=="RegularExpression"?ya(t.value??"/"):"")+(e.headers||e.queryParams?"\uFF08\u53E6\u6709\u8BF7\u6C42\u5934\u6216\u53C2\u6570\u6761\u4EF6\uFF09":"")}function ym(e,t,n){let r=new Map(t.map(o=>[o.name,o])),i=[];for(let o of e){o.namespace!==n&&G();let s=w(o.raw.spec),a=Y(o.meta.generation),c=Array.isArray(s.hostnames)?s.hostnames.map(Ou):[],u=Fy(o,a);for(let d of V(s.rules)){let l=V(d.backendRefs);if(!l.some(g=>hm(g,r)))continue;let p=l.map(g=>gm(g,n,r,!1)),f=p.reduce((g,y)=>g+(y.weight??NaN),0);if(Number.isSafeInteger(f)&&f>0)for(let g of p)g.percent=Number((100*g.weight/f).toFixed(3));let m=V(d.matches).map(zy);i.push({name:o.name,hosts:c,generation:a,parents:u,paths:m.length?m:["\u6309\u6BB5\u524D\u7F00 /\uFF08\u9ED8\u8BA4\uFF09"],rewrite:mm(d.filters)||"\u672A\u914D\u7F6E\u91CD\u5199",backends:p})}}return i}function wm(e,t,n){let r=new Map(t.map(o=>[o.name,o])),i=[];for(let o of e){let a=function(c,u,d){let l=w(w(c).service);hm(l,r)&&i.push({name:o.name,hosts:u,paths:[d],rewrite:"\u63A7\u5236\u5668\u91CD\u5199\u672A\u77E5\uFF0C\u8BF7\u6838\u5BF9\u5165\u53E3\u63A7\u5236\u5668\u914D\u7F6E",backends:[gm(l,n,r,!0)]})};o.namespace!==n&&G();let s=w(o.raw.spec);a(s.defaultBackend,[],"\u9ED8\u8BA4\u540E\u7AEF\uFF08\u6CA1\u6709\u5176\u4ED6\u89C4\u5219\u5339\u914D\u65F6\uFF09");for(let c of V(s.rules))for(let u of V(w(c.http).paths)){let d=u.pathType==="Exact"?"\u7CBE\u786E":u.pathType==="Prefix"?"\u6309\u6BB5\u524D\u7F00":u.pathType==="ImplementationSpecific"?"\u7531\u63A7\u5236\u5668\u51B3\u5B9A":"\u8DEF\u5F84\u7C7B\u578B\u672A\u77E5";a(u.backend,c.host?[Ou(c.host)]:[],d+" "+ya(u.path))}}return i}function vm(e){let t=w(e.raw.spec);return JSON.stringify([e.name,e.uid,e.meta.deletionTimestamp,t.type,t.publishNotReadyAddresses,Object.entries(w(t.selector)).sort(([n],[r])=>n.localeCompare(r)),t.ports])}async function bm(e,t,n){if(t.name!==n.name||t.uid!==n.uid||t.namespace!==n.namespace||n.kind==="cronjobs")throw new oe("changed",!0);let r=new Map,i=new Map,o={external:0,manual:0},s=await ot(()=>cm(e,t,n,r));for(let f of s.items??[])i.set(f.uid,f);let a=new Map,c=await ot(async()=>{let f=await e.list("services"),m=um(t,f,s.items&&r,i,o);for(let g of f)a.set(g.uid,g);return m}),u=c.items??[],[d,l,p]=await Promise.all([ot(async()=>u.length?lm(await e.list("endpointslices"),u,a,s.items&&r,i,n.namespace):[]),ot(async()=>u.length?ym(await e.list("httproutes"),u,n.namespace):[]),ot(async()=>u.length?wm(await e.list("ingresses"),u,n.namespace):[])]);if(u.length){let f=await ot(async()=>{let m=new Map((await e.list("services")).map(g=>[g.uid,g]));for(let g of u){let y=m.get(g.uid);if(!y||y.namespace!==n.namespace||vm(y)!==vm(a.get(g.uid)))throw new oe("changed")}return u});if(!f.items){let m={state:f.state};return{observedAt:Date.now(),pods:s,services:m,excluded:o,slices:m,httpRoutes:m,ingresses:m}}}return{observedAt:Date.now(),pods:s,services:c,excluded:o,slices:d,httpRoutes:l,ingresses:p}}function qy(e){switch(e){case"FailedScheduling":return{fact:"\u8C03\u5EA6\u5931\u8D25",next:"\u6838\u5BF9\u8D44\u6E90\u9700\u6C42\u3001\u8282\u70B9\u9650\u5236\u548C\u53EF\u7528\u5BB9\u91CF\u3002"};case"FailedAttachVolume":case"FailedMount":return{fact:"\u5B58\u50A8\u6302\u8F7D\u5F02\u5E38",next:"\u6838\u5BF9\u5B58\u50A8\u5377\u58F0\u660E\u53CA\u8282\u70B9\u6302\u8F7D\u6761\u4EF6\u3002"};case"FailedCreatePodSandBox":return{fact:"\u5B9E\u4F8B\u8FD0\u884C\u73AF\u5883\u521B\u5EFA\u5931\u8D25",next:"\u6838\u5BF9\u8282\u70B9\u8FD0\u884C\u65F6\u4E0E\u7F51\u7EDC\u4E8B\u4EF6\u3002"};case"Unhealthy":return{fact:"\u5065\u5EB7\u68C0\u67E5\u5F02\u5E38",next:"\u6309\u5BB9\u5668\u6838\u5BF9\u68C0\u67E5\u534F\u8BAE\u3001\u7AEF\u53E3\u548C\u539F\u751F\u4E8B\u4EF6\u3002"};case"BackOff":return{fact:"\u7CFB\u7EDF\u63A8\u8FDF\u4E0B\u4E00\u6B21\u91CD\u8BD5",next:"\u5BF9\u7167\u5BB9\u5668\u7B49\u5F85\u539F\u56E0\u548C\u9000\u51FA\u8BB0\u5F55\u3002"};case"SuccessfulRescale":return{fact:"\u81EA\u52A8\u6269\u7F29\u5668\u62A5\u544A\u5DF2\u8C03\u6574\u526F\u672C",next:"\u6838\u5BF9\u8C03\u6574\u65F6\u95F4\u3001\u5F53\u524D\u526F\u672C\u548C\u671F\u671B\u526F\u672C\u3002"};case"ScalingReplicaSet":return{fact:"\u90E8\u7F72\u63A7\u5236\u5668\u8C03\u6574\u4E86\u526F\u672C\u7EC4",next:"\u5BF9\u7167\u7248\u672C\u4E0E\u6269\u7F29\u4E8B\u4EF6\uFF0C\u89E6\u53D1\u6765\u6E90\u4ECD\u5F85\u6838\u5B9E\u3002"};case"FailedRescale":return{fact:"\u526F\u672C\u8C03\u6574\u5931\u8D25",next:"\u5728\u539F\u751F\u4E8B\u4EF6\u4E2D\u6838\u5BF9\u8D44\u6E90\u9650\u5236\u548C\u6743\u9650\u3002"};case"FailedGetResourceMetric":case"FailedComputeMetricsReplicas":return{fact:"\u6269\u7F29\u6307\u6807\u5F02\u5E38",next:"\u67E5\u770B\u539F\u751F\u6307\u6807\u6765\u6E90\u548C\u6700\u8FD1\u91C7\u96C6\u65F6\u95F4\u3002"};default:return{fact:e?"\u5E73\u53F0\u8BB0\u5F55\u4E86\u76F8\u5173\u4E8B\u4EF6":"\u539F\u56E0\u5F85\u6838\u5B9E",next:"\u6309\u5BF9\u8C61\u548C\u65F6\u95F4\u6838\u5BF9\u539F\u751F\u4E8B\u4EF6\u3002"}}}async function Sm(e,t){let n=[];for(let{raw:r,namespace:i}of await e.list("events")){let o=w(r.regarding??r.involvedObject);if(typeof o.uid!="string")continue;let s=t.get(o.uid);if(!s)continue;(o.name!==s.name||o.kind!==s.kind||o.namespace!==void 0&&o.namespace!==i)&&G();let a=w(r.series),c=Ir(r.reason);n.push({...s,at:me(a.lastObservedTime)??me(r.lastTimestamp)??me(r.eventTime)??me(r.deprecatedLastTimestamp)??me(r.firstTimestamp),reason:c,count:Y(a.count)??Y(r.count)??Y(r.deprecatedCount),evidence:qy(c)})}return n.sort((r,i)=>(i.at??0)-(r.at??0))}function Hy(e){let t=[];for(let r of V(e.currentMetrics)){if(r.type!=="Resource"&&r.type!=="ContainerResource")continue;let i=w(r.type==="Resource"?r.resource:r.containerResource),o=be(i.name,["cpu","memory"]),s=A(i.container)?i.container:void 0;if(!o||r.type==="ContainerResource"&&!s)continue;let a=w(i.current),c=Y(a.averageUtilization),u=fa(a.averageValue);(c!==void 0||u!==void 0)&&t.push({resource:o,container:s,utilization:c,average:u})}let n=Y(e.currentCPUUtilizationPercentage);return n!==void 0&&!t.some(r=>r.resource==="cpu"&&!r.container)&&t.push({resource:"cpu",utilization:n}),t}async function km(e,t,n){let r=[];for(let i of await e.list("horizontalpodautoscalers")){let o=w(i.raw.spec),s=w(o.scaleTargetRef);if(s.name!==t.name||s.kind!==Ke[t.kind]||s.apiVersion!==void 0&&s.apiVersion!=="apps/v1"||s.uid!==void 0&&s.uid!==t.uid||s.namespace!==void 0&&s.namespace!==t.namespace)continue;let a=w(i.raw.status),c=Y(a.currentReplicas),u=Y(a.desiredReplicas);n.set(i.uid,zn(i,"HorizontalPodAutoscaler")),r.push({name:i.name,uid:i.uid,current:c,desired:u,min:Y(o.minReplicas),max:Y(o.maxReplicas),lastScaleTime:me(a.lastScaleTime),metrics:Hy(a),conditions:To(a,["AbleToScale","ScalingActive","ScalingLimited"]),evidence:{fact:c!==void 0&&u!==void 0&&c!==u?"\u81EA\u52A8\u6269\u7F29\u5668\u7684\u5F53\u524D\u548C\u671F\u671B\u526F\u672C\u6570\u4E0D\u540C":"\u627E\u5230\u6309\u7C7B\u578B\u548C\u540D\u79F0\u6307\u5411\u6B64\u8D1F\u8F7D\u7684\u81EA\u52A8\u6269\u7F29\u5668",next:"\u5BF9\u7167\u6700\u8FD1\u8C03\u6574\u65F6\u95F4\u548C\u4E8B\u4EF6\u3002\u4EC5\u51ED\u5F53\u524D\u6570\u503C\u65E0\u6CD5\u786E\u5B9A\u5386\u53F2\u53D8\u5316\u6216\u4EBA\u5DE5\u64CD\u4F5C\u3002"}})}return r}var wa=new Map;async function Wy(e,t){if(e.section==="directory"){let u=await new Po(e,e.cluster,void 0,t).directory(e.kind);return{observedAt:Date.now(),state:u.length?"ok":"empty",directory:u}}let{target:n,section:r}=e,i=new Po(e,n.cluster,n,t),o=await i.root(),s=ma(n,o),a={observedAt:Date.now(),state:"ok",target:n,summary:s},c=new Map([[o.uid,zn(o,Ke[n.kind])]]);if(r==="network")a.network=await bm(i,o,n);else if(r==="scaling")a.scaling=await ot(()=>km(i,n,c));else{let u=w(o.raw.spec);if(r==="resources"){let d=n.kind==="cronjobs"?w(w(u.jobTemplate).spec):u;a.template=pa(w(d.template))}n.kind==="cronjobs"?a.jobs=await ot(()=>sm(i,n,c)):a.instances=await ot(()=>om(i,n,s,c))}if(r==="events"||r==="scaling"){let d=(a.instances??a.jobs??a.scaling)?.items?c:new Map([[o.uid,zn(o,Ke[n.kind])]]);a.events=await ot(()=>Sm(i,d))}return await i.recheck(o),a}async function Nu(e){if(!Oi(e))throw new h("\u8BCA\u65AD\u53C2\u6570\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u5DE5\u4F5C\u8D1F\u8F7D",400);let t=structuredClone(e),n=JSON.stringify([t.expectedSubject,t.expectedEpoch,t.requestId??crypto.randomUUID()]);if(t.section==="cancel"){let i=wa.get(n);return i&&(i.cancelled=!0,i.controller?.abort()),{observedAt:Date.now(),state:"cancelled"}}if(wa.has(n))throw new h("\u8BE5\u67E5\u8BE2\u6B63\u5728\u8FDB\u884C\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0",409);let r={controller:typeof AbortController=="function"?new AbortController:void 0,cancelled:!1};wa.set(n,r);try{let i=await Wy(t,r.controller?.signal);return r.cancelled?{observedAt:Date.now(),state:"cancelled"}:i}catch(i){return{observedAt:Date.now(),state:i instanceof oe?i.issue:"temporary"}}finally{r.controller?.abort(),wa.delete(n)}}function Jy(e,t,n){if(e.jenkinsfile&&e.jenkinsfile!==n)return"different";if(e.invalidEvidence||e.invalidParameters)return"unknown";let r=Object.entries(e.values).filter(([i])=>i!=="IDT_REQUEST_ID");return r.some(([i,o])=>t[i]!==o)?"different":!e.jenkinsfile||r.length!==Object.keys(t).filter(i=>i!=="IDT_REQUEST_ID").length?"unknown":"exact"}async function Rm(e,t,{page:n=1,runName:r,expectedRun:i,expectedCommit:o,expectedSignature:s,legacyByName:a},c,u){if(ke(e),r!==void 0&&!A(r))throw new h("\u6253\u5305\u8FD0\u884C\u8D44\u6E90\u540D\u65E0\u6548",400);if(i!==void 0&&(!i||!r||i.runName!==r||typeof i.number!="string"||!/^[1-9]\d*$/.test(i.number)||i.phase!=="success"||i.invalidEvidence||i.possiblyActive||!Number.isFinite(i.created)||i.created<0||i.uid!==void 0&&!/^[a-zA-Z0-9._-]{1,128}$/.test(i.uid)||i.requestKey!==void 0&&!/^[a-f0-9]{64}$/.test(i.requestKey)))throw new h("\u5386\u53F2\u5019\u9009\u5305\u7F3A\u5C11\u53EF\u9760\u7684\u8FD0\u884C\u8EAB\u4EFD\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9",400);let d=u&&"checkOwner"in u?u:await Js(u),{deadline:l}=d;d.checkOwner();let[p,f]=await Promise.all([cr(e,l,!1,d),r?Be(e,r,l,!1,d):rl(e,n,l,!1,d)]);d.checkOwner();let m={service:e,mode:"package",branch:"release",checks:{},options:c,expectedCommit:o},{template:g,values:y,configuration:v,signature:b,execution:S}=await wi(m,p,t);if(d.checkOwner(),g.error)throw new h(g.error,422);if(s!==void 0&&s!==b)throw new h("\u5019\u9009\u5305\u4E0E\u9884\u89C8\u65F6\u7684\u6784\u5EFA\u914D\u7F6E\u6216\u63D0\u4EA4\u53F7\u4E0D\u540C\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);let k={expectedCommit:o,serviceId:e.id,pipeline:e.pipeline,repository:p.repository,repositoryHost:p.repositoryHost,branch:m.branch,sonar:/^true$/i.test(y["check-code"]??""),semgrep:/^true$/i.test(y["semgrep-check"]??""),signature:b},R=O=>({number:O.number||null,uid:O.uid,requestKey:O.requestKey,missingCreation:O.missingCreation,runName:O.runName,url:$o(e,O.runName),phase:O.phase,created:O.created||null,match:Jy(O,y,p.file)});if("records"in f){let{records:O,total:L,nextPage:K}=f,U=O.map(C=>C.created),E={...k,page:n,nextPage:K,total:L,scanned:O.length,firstRunName:O[0]?.runName??null,lastRunName:O.at(-1)?.runName??null,oldestCreated:U.length&&U.every(Boolean)?Math.min(...U):null,runs:O.filter(C=>C.invalidEvidence||De(C.phase)||C.phase==="success").map(R).filter(C=>C.match!=="different")};return await d.verify(),E}if(i&&(f.invalidEvidence||f.invalidParameters||!ie(i,f)))throw new h("\u5386\u53F2\u5019\u9009\u5305\u7684\u8FD0\u884C\u8EAB\u4EFD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9",409);let P=R(f);if(i&&P.match!=="exact")throw new h("\u5019\u9009\u5305\u4E0E\u5F53\u524D\u63D0\u4EA4\u53F7\u6216\u6784\u5EFA\u53C2\u6570\u4E0D\u7B26",409);if(P.match!=="exact"||P.phase!=="success")return await d.verify(),{...k,run:P};let x=await Ys({...S,expectedCommit:o,service:e,mode:m.mode,branch:m.branch,started:f.created,phase:f.phase,run:ge(f),signature:b,configuration:v,previous:[],buildStages:g.buildStages,scanStages:g.scanStages,dependencyStages:g.dependencyStages,deployStages:g.deployStages,skippedStages:g.skippedStages},d,f);try{d.checkOwner()}catch(O){if(!a||!r||x.status!=="unavailable"||!(O instanceof h)||O.code!==408)throw O;return{serviceId:e.id,pipeline:"",repository:"",repositoryHost:null,branch:"",signature:"",sonar:!1,semgrep:!1,run:{runName:r,number:null,created:null,phase:"unknown",match:"unknown",verification:x}}}return await d.verify(),{...k,run:{...P,verification:x}}}var qn=class extends Error{};async function Qe(e,t={}){let r=await globalThis.InternalDevToolkit.componentInspectorBackground.readyNativeHost(),i=chrome.runtime.connectNative(r),o=crypto.randomUUID(),s=e==="ksCommit"?20:5,a;try{return await new Promise((c,u)=>{a=setTimeout(()=>u(new qn("\u672C\u673A\u64CD\u4F5C\u8D85\u65F6\uFF0C\u8BF7\u5148\u6838\u5BF9\u5B9E\u9645\u7ED3\u679C")),s*6e4),i.onDisconnect.addListener(()=>{chrome.runtime.lastError,u(new qn("\u672C\u673A\u8FDE\u63A5\u4E2D\u65AD\uFF0C\u8BF7\u5148\u6838\u5BF9\u5B9E\u9645\u7ED3\u679C"))}),i.onMessage.addListener(d=>{d?.id===o&&(d.ok===!0?c(d):["KS_PUSH_UNCERTAIN","KS_DSH_UNCERTAIN","KS_DSH_UNVERIFIED"].includes(d.code)||d.code==="KS_GIT"&&/已推送并核实提交/.test(d.error)?u(new qn(nt(d.error))):u(new Error(nt(d.error))))}),i.postMessage({...t,id:o,action:e,...e==="ksChoose"&&{draft:!0}})})}finally{clearTimeout(a),i.disconnect()}}function an(e){let{repoId:t,path:n,host:r,repository:i,remote:o,remotes:s,branches:a,branch:c,head:u,staged:d,unstaged:l,untracked:p,ahead:f,indexTree:m,target:g,targetHead:y,targetContainsSource:v}=e,b=Array.isArray(e.stagedFiles)?e.stagedFiles.slice(0,20).filter(S=>typeof S=="string").map(S=>S.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,"\uFFFD").slice(0,200)):void 0;return{repoId:t,path:n,host:r,repository:i,remote:o,remotes:s,branches:a,branch:c,head:u,stagedFiles:b,stagedTotal:d,staged:d,unstaged:l,untracked:p,ahead:f,indexTree:m,target:g,targetHead:y,targetContainsSource:v}}async function ut(e,t,n,r=!1){let{info:i}=await Qe("ksInspect",{repoId:le(e,"\u672C\u673A\u76EE\u5F55"),...t&&{remote:le(t,"\u8FDC\u7A0B\u540D\u79F0")},...n&&{target:Fi(n)},online:r});return T(i?.repoId===e&&(!t||i.remote===t)&&typeof i.path=="string"&&i.path.startsWith("/")&&typeof i.host=="string"&&/^[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::[1-9]\d{0,4})?$/.test(i.host)&&Number(i.host.split(":")[1]||0)<=65535&&typeof i.repository=="string"&&i.repository.includes("/")&&i.repository.split("/").every(o=>/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(o))&&Array.isArray(i.remotes)&&i.remotes.includes(i.remote)&&Array.isArray(i.branches),"\u672C\u673A\u76EE\u5F55\u6216\u8FDC\u7A0B\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u68C0\u67E5\u6240\u9009 Git \u4ED3\u5E93"),(r||n!==void 0)&&T(n&&i.target===n,"\u65E0\u6CD5\u6838\u5B9E\u672C\u673A\u68C0\u67E5\u7684\u76EE\u6807\u5206\u652F\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),r&&(T(i.branch&&ce(i.head)&&ce(i.indexTree)&&ce(i.targetHead)&&(i.hookKey===void 0||ce(i.hookKey))&&(i.stagedHooks===void 0||typeof i.stagedHooks=="boolean")&&(i.sourceHead===void 0||ce(i.sourceHead))&&(i.targetContainsSource===void 0||typeof i.targetContainsSource=="boolean")&&[i.staged,i.unstaged,i.untracked,i.ahead].every(o=>Number.isSafeInteger(o)&&o>=0),"\u65E0\u6CD5\u6838\u5B9E\u5F53\u524D\u5206\u652F\u3001\u6682\u5B58\u5185\u5BB9\u6216\u8FDC\u7AEF\u76EE\u6807\u7248\u672C"),T(i.branch!==n,"\u8BF7\u5207\u6362\u5230\u529F\u80FD\u5206\u652F\uFF0C\u6E90\u5206\u652F\u548C\u76EE\u6807\u5206\u652F\u4E0D\u80FD\u76F8\u540C")),i}function xm(e){return"grantState"in e&&e.grantState==="draft"}async function Pm(){let e=await Qe("ksChoose");if(e.cancelled)return null;try{let t=await ut(e.repoId);return T(e.path===t.path,"\u6240\u9009\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9"),t}catch(t){if(e.created)try{await Du(e.repoId,!0)}catch{throw new qn("\u76EE\u5F55\u68C0\u67E5\u672A\u5B8C\u6210\uFF0C\u8349\u7A3F\u6388\u6743\u56DE\u6536\u7ED3\u679C\u5F85\u6838\u5BF9\uFF0C\u8BF7\u91CD\u8FDE\u540E\u67E5\u770B\u672C\u673A\u6388\u6743")}throw t}}async function Ao(){let{grants:e}=await Qe("ksListGrants");return T(Array.isArray(e),"\u672A\u53D6\u5F97\u672C\u673A\u76EE\u5F55\u6388\u6743\uFF0C\u8BF7\u91CD\u8FDE\u540E\u6838\u5BF9"),e.map(({repoId:t,path:n,state:r,expiresAt:i})=>(T(/^[0-9a-f]{64}$/.test(t)&&typeof n=="string"&&n.startsWith("/")&&["saved","legacy","draft","expired"].includes(r)&&(i===void 0||Number.isSafeInteger(i)),"\u672C\u673A\u6388\u6743\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u8FDE\u540E\u6838\u5BF9"),{repoId:t,path:n,state:r,expiresAt:i}))}async function Tm(e){let{confirmed:t}=await Qe("ksConfirmGrant",{repoId:le(e,"\u672C\u673A\u76EE\u5F55")});T(t===!0,"\u672C\u673A\u76EE\u5F55\u6388\u6743\u672A\u786E\u8BA4\uFF0C\u8BF7\u91CD\u8FDE\u540E\u6838\u5BF9")}async function Du(e,t=!1){let{revoked:n}=await Qe("ksRevokeGrant",{repoId:le(e,"\u672C\u673A\u76EE\u5F55"),draftOnly:t});T(n===!0,"\u672C\u673A\u6388\u6743\u64A4\u9500\u7ED3\u679C\u5F85\u6838\u5BF9\uFF0C\u8BF7\u91CD\u8FDE\u540E\u67E5\u770B")}async function Eo(){let{residues:e}=await Qe("ksListResidues");return T(Array.isArray(e),"\u672A\u53D6\u5F97\u672C\u673A\u6B8B\u7559\u8BB0\u5F55\uFF0C\u8BF7\u91CD\u8FDE\u540E\u6838\u5BF9"),e.map(({taskId:t,repoId:n,pid:r,temporaryNames:i,phase:o,state:s,reason:a,commit:c,createdAt:u})=>(T(/^[0-9a-f]{64}$/.test(t)&&(!n||/^[0-9a-f]{64}$/.test(n))&&["active","manual","recoverable"].includes(s)&&typeof o=="string"&&(c===void 0||ce(c))&&Number.isSafeInteger(u)&&(r===void 0||Number.isSafeInteger(r))&&(i===void 0||Array.isArray(i)&&i.every(d=>/^idt-release-[a-zA-Z0-9]+$/.test(d))),"\u672C\u673A\u6B8B\u7559\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u8FDE\u540E\u6838\u5BF9"),{taskId:t,repoId:n,pid:r,temporaryNames:i,phase:o,state:s,reason:nt(a),commit:c,createdAt:u}))}async function Im(e){let{cleaned:t}=await Qe("ksCleanResidue",{taskId:le(e,"\u6B8B\u7559\u4EFB\u52A1")});T(t===!0,"\u672C\u673A\u6B8B\u7559\u6E05\u7406\u7ED3\u679C\u5F85\u6838\u5BF9\uFF0C\u8BF7\u91CD\u8FDE\u540E\u67E5\u770B")}async function Am(e,t=!1){T(e.target&&ce(e.targetHead),"\u8BF7\u5148\u5728\u7EBF\u6838\u5BF9\u8FDC\u7AEF\u76EE\u6807\u7248\u672C");let{impact:n}=await Qe("ksImpact",{info:e,target:Fi(e.target),trial:t});T(n?.head===e.head&&n.targetHead===e.targetHead&&n.indexTree===e.indexTree&&Array.isArray(n.commits)&&n.commits.length<=200&&n.commits.every(ce)&&Number.isSafeInteger(n.untracked)&&n.untracked>=0&&[n.paths,n.staged,n.unstaged,n.conflicts].every(g=>Array.isArray(g)&&g.length<=200&&g.every(y=>typeof y=="string"&&y.length<=512))&&["complete","unknown"].includes(n.history)&&typeof n.truncated=="boolean"&&(t?["clean","conflict","unknown"].includes(n.trial):n.trial==="skipped"),"\u5F71\u54CD\u6E05\u5355\u4E0E\u5F53\u524D\u68C0\u67E5\u7ED3\u679C\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8");let{head:r,targetHead:i,indexTree:o,commits:s,paths:a,staged:c,unstaged:u,untracked:d,conflicts:l,history:p,truncated:f,reason:m}=n;return{head:r,targetHead:i,indexTree:o,commits:s,paths:a,staged:c,unstaged:u,untracked:d,conflicts:l,history:p,trial:n.trial,truncated:f,...m&&{reason:nt(m)}}}function Lu(e){return{...bn(e),serviceKey:Ee(e.service),signature:e.signature,configuration:e.configuration,accountKey:e.accountKey}}async function va(e,t,n,r,i){let{serviceId:o,target:s,host:a,repository:c}=e;T(t?.retryOf===r?.jobId,"\u7F3A\u5C11\u539F\u90E8\u7F72\u4F9D\u636E\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u4E2D\u5FC3");let u=!!n&&t?.verifyOnly===!0&&t.supportsPin===!1,d=await Ip({serviceId:o,branch:s,host:a,repository:c,expectedCommit:n,policySignature:t?.policySignature,verifyOnly:u},{retry:r,recheck:!!t&&!r,expected:i});return T(typeof d.accountKey=="string"&&d.accountKey.trim(),"\u65E0\u6CD5\u6838\u5B9E\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55\u540E\u786E\u8BA4"),T(!d.error&&!d.duplicate&&d.signature&&Fe(d,"deploy")&&d.configuration&&d.service.repositoryHost===a&&d.verifyOnly===!d.supportsPin&&d.versionPinned===(!!n&&d.supportsPin)&&d.versionMode===(d.supportsPin?n?"pinned":"afterMerge":"branch")&&(!n||ce(n)&&d.verifyOnly===u)&&d.service.id===o&&d.service.repository===c&&d.mode==="deploy"&&d.branch===s&&d.expectedCommit===n&&d.options?.pre===!0&&d.options.test===!1,"\u65E0\u6CD5\u6838\u5B9E\u72EC\u7ACB\u9884\u751F\u4EA7\u76EE\u6807\u548C\u90E8\u7F72\u53C2\u6570"),t&&(d.targetRevision??=t.targetRevision,T(t.targetRevision!==void 0&&t.targetRevision===d.targetRevision,"\u76EE\u6807\u5DF2\u6709\u66F4\u65B0\u7684\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),T(t.accountKey===d.accountKey,"\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),T(yt(t,d)&&t.submissionVersion===d.submissionVersion&&(n||t.signature===d.signature)&&t.configuration===d.configuration&&t.serviceKey===Ee(d.service),"\u670D\u52A1\u3001\u6D41\u6C34\u7EBF\u5B9A\u4E49\u6216\u8FD0\u884C\u53C2\u6570\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4")),d}async function Oo(e,t){T(e&&typeof e.id=="string","\u8BF7\u68C0\u67E5\u9879\u76EE\u5173\u8054");let{id:n,revision:r,repoId:i,remote:o,path:s,host:a,repository:c,confirm:u}=e,d=le(e.name,"\u9879\u76EE\u663E\u793A\u540D").trim(),l=le(e.serviceId,"\u9884\u751F\u4EA7\u670D\u52A1"),p=Fi(e.target);T(["inherit","always","never"].includes(u),"\u8BF7\u9009\u62E9\u786E\u8BA4\u65B9\u5F0F");let f={id:n,revision:r,name:d,repoId:i,path:s,host:a,repository:c,remote:o,target:p,serviceId:l,confirm:u},m=await _(void 0,t),g=await ut(i,le(o,"\u8FDC\u7A0B\u540D\u79F0"),p,!0);Ft(f,g);let y=await va(f,void 0,void 0,void 0,m);return{info:g,binding:f,preview:y}}function No(e){let{branch:t,head:n,sourceHead:r,indexTree:i,staged:o,ahead:s,target:a,targetHead:c,stagedHooks:u,hookKey:d}=e;return{branch:t,head:n,sourceHead:r,indexTree:i,staged:o,ahead:s,target:a,targetHead:c,stagedHooks:u,hookKey:d}}function Co(e,t){let n=Object.keys(No(t));T(n.every(r=>e[r]===t[r]),"\u5206\u652F\u3001\u63D0\u4EA4\u3001\u6682\u5B58\u5185\u5BB9\u6216\u76EE\u6807\u7248\u672C\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4")}async function Em(e,t){let n=No(t),{info:r}=await Qe("ksCommit",{info:t,target:e.target});return Ft(e,r),t.staged?(T(ce(r.head)&&r.head!==t.head,"\u65E0\u6CD5\u6838\u5B9E\u6682\u5B58\u5185\u5BB9\u5DF2\u63D0\u4EA4\uFF0C\u8BF7\u6838\u5BF9\u529F\u80FD\u5206\u652F"),Co({...n,head:r.head,sourceHead:t.sourceHead?r.head:void 0,staged:0,stagedHooks:void 0,ahead:0},r)):Co(n,r),r}async function Mu(e,t){Ft(e.binding,t),T(t.target===e.target,"\u539F\u4EFB\u52A1\u7684\u76EE\u6807\u5206\u652F\u4E0E\u672C\u673A\u68C0\u67E5\u7ED3\u679C\u4E0D\u4E00\u81F4"),T(ce(e.commit),"\u672A\u53D6\u5F97\u5B8C\u6574\u7684\u9884\u671F\u76EE\u6807\u63D0\u4EA4");let{verified:n}=await Qe("ksVerify",{info:t,target:e.target,commit:e.commit});T(n===!0,"\u65E0\u6CD5\u6838\u5B9E\u8FDC\u7AEF\u76EE\u6807\u4E0E\u9884\u671F\u63D0\u4EA4\u4E00\u81F4\uFF0C\u5DF2\u505C\u6B62\u90E8\u7F72")}var Do=new Set,ju=new Set;async function Gy(e){if(!ju.has(e.id)){ju.add(e.id);try{let t=await X(),n={subject:t.accountSubject??"",epoch:t.accountEpoch??""};if(!await gr("job",e.id,n))return;let r=e.steps.find(i=>i.status===e.status);if(await chrome.notifications.create(Xt+"release-"+e.id,{type:"basic",iconUrl:chrome.runtime.getURL("icons/icon128.png"),title:e.status==="failed"?"\u4E00\u952E\u9884\u53D1\u5E03\u5931\u8D25":"\u4E00\u952E\u9884\u53D1\u5E03\u5F85\u6838\u9A8C",message:nt(e.name+" \xB7 "+(r?.title||"\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3")+" \xB7 "+e.error)}),!B(await X(),n)){await chrome.notifications.clear(Xt+"release-"+e.id);return}await xt(()=>Mc((i,o,s)=>{if(!s.has(e.id))return;let a=i.jobs.find(c=>c.id===e.id);a?.noticePending&&a.finished===e.finished&&delete a.noticePending},n.subject))}catch{}finally{ju.delete(e.id)}}}async function de(e,t,n,r){let{result:i,pending:o}=await xt(async()=>{let s=n&&await Ss();n&&T(s&&B(s,n),"\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");let a=r!==void 0&&Xi(await X(),t,r)==="changed";return Mc(async(c,u,d,l)=>{n&&T(l==="current","\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");for(let f of c.jobs)!Do.has(f.id)&&(d.has(f.id)||f.phase==="track")&&dr(f,u);c.jobs=ii(c.jobs);let p=await e(c,u,d,l,s);for(let f of c.jobs)d.has(f.id)&&f.noticePending&&u.some(m=>m.releaseJobId===f.id)&&delete f.noticePending;return{result:p,pending:c.jobs.filter(f=>d.has(f.id)&&f.noticePending)}},a?null:n?.subject??t)});return n||await Promise.all(o.map(Gy)),i}function Hn(e,t,n,r,i){T(!ls({jobs:e.jobs,batches:t},n.serviceId,r,i)&&!e.jobs.some(o=>o.id!==i&&o.phase!=="done"&&ti(o.binding,n)),"\u76EE\u6807\u6709\u5176\u4ED6\u4EFB\u52A1\uFF0C\u8BF7\u6838\u5BF9\u670D\u52A1\u6216\u4ED3\u5E93\u5360\u7528\u540E\u91CD\u8BD5")}function cn(e,t){let n=e.bindings.find(r=>r.id===t);return T(n,"\u9879\u76EE\u5173\u8054\u4E0D\u5B58\u5728\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5"),n}function un(e,t){T(xn(cn(e,t.id))===xn(t),"\u9879\u76EE\u5173\u8054\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4")}function Ii(){return de(()=>{})}function Cm(e,t){return de((n,r,i,o)=>({...o==="changed"&&{subjectChanged:!0},confirm:n.confirm,settingsRevision:n.settingsRevision??0,bindings:n.bindings.map(s=>({...s,revision:s.revision??0})),jobs:n.jobs.filter(s=>i.has(s.id)).map(s=>{let{binding:a,signature:c,policySignature:u,configuration:d,accountKey:l,accountEpoch:p,serviceKey:f,phase:m,retryOf:g,noticePending:y,checkedFinished:v,...b}=s;return b.canRetry=(t===void 0||s.accountEpoch===t)&&zi(s,n,r)&&!ls({jobs:n.jobs,batches:r},b.serviceId,s)&&!n.jobs.some(S=>S.phase!=="done"&&ti(s.binding,S.binding)),b})}),e,void 0,t)}var $u="ks.pre.grants",Lo=e=>typeof e=="string"&&/^[a-f0-9]{64}$/.test(e),Om="\u672C\u673A\u6388\u6743\u8BB0\u5F55\u5F02\u5E38\uFF0C\u8BF7\u6838\u5BF9\u8F85\u52A9\u7A0B\u5E8F\u548C\u6269\u5C55\u5B58\u50A8";async function Ar(){let e=(await chrome.storage.local.get($u))[$u];return e===void 0?[]:(T(Array.isArray(e)&&e.every(t=>Lo(t?.repoId)&&typeof t.path=="string"&&t.path.startsWith("/")&&typeof t.pending=="boolean"&&["draft","expired","legacy","saved","unknown"].includes(t.state))&&new Set(e.map(t=>t.repoId)).size===e.length,Om),e)}async function Sa(e){await chrome.storage.local.set({[$u]:e})}async function _u({repoId:e,path:t}){if(!Lo(e))return;let n=await Ar(),r=n.find(i=>i.repoId===e);r&&r.state!=="draft"&&r.state!=="expired"||await Sa([...n.filter(i=>i.repoId!==e),{repoId:e,path:t,state:"unknown",pending:!1}])}async function Nm(e){T(!(await Ar()).some(t=>t.repoId===e&&t.pending),"\u8BE5\u76EE\u5F55\u6B63\u5728\u7B49\u5F85\u64A4\u9500\u6388\u6743\uFF0C\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u6838\u5BF9\u6388\u6743\u4E0E\u6B8B\u7559")}function Bu(e,t){let n=e.bindings.filter(i=>i.repoId===t.repoId).length,r=e.jobs.some(i=>i.phase!=="done"&&(i.binding.repoId===t.repoId||i.binding.path===t.path));return{...t,references:n,busy:r}}function Dm(e,t){let n=Bu(e,t);T(!n.references&&!n.busy,"\u4ECD\u6709\u9879\u76EE\u5173\u8054\u6216\u6B63\u5728\u53D1\u5E03\uFF0C\u8BF7\u7ED3\u675F\u4EFB\u52A1\u5E76\u5220\u9664\u6700\u540E\u4E00\u4E2A\u5173\u8054\u540E\u518D\u64A4\u9500")}var Ku=0,ba=!1,Lm="\u6B63\u5728\u64CD\u4F5C\u672C\u673A\u76EE\u5F55\uFF0C\u8BF7\u7A0D\u540E\u91CD\u65B0\u6838\u5BF9";async function Fu(e){T(!ba&&!Ku,Lm),ba=!0;try{return await e()}finally{ba=!1}}function Mm(e,t){if(e.state!=="recoverable")return e.reason||"\u8BF7\u4EBA\u5DE5\u6838\u5BF9";let n=t.find(r=>r.repoId===e.repoId);if(!n||n.state==="unknown"||n.state==="expired")return"\u7F3A\u5C11\u6709\u6548\u76EE\u5F55\u6388\u6743\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5BF9\u5F52\u5C5E";if(n.busy)return"\u6B63\u5728\u53D1\u5E03\uFF0C\u8BF7\u7ED3\u675F\u540E\u518D\u6838\u5BF9"}function ka(e){return T(new Set(e.map(t=>t.repoId)).size===e.length,Om),e}async function jm(e,t,n){let r=t.find(i=>i.repoId===e.repoId);if(r){let i=e.state==="draft"||e.state==="expired";T(r.path===e.path&&(!i||["draft","expired"].includes(r.state)),"\u5F85\u64A4\u9500\u7684\u6388\u6743\u5DF2\u53D8\u5316\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5BF9"),T(!n.some(o=>o.repoId===e.repoId),"\u8BE5\u76EE\u5F55\u4ECD\u6709\u672C\u673A\u4EFB\u52A1\u8BB0\u5F55\uFF0C\u8BF7\u5148\u6838\u5BF9\u6B8B\u7559"),await de(o=>Dm(o,e)),await Du(e.repoId,i)}await de(async()=>Sa((await Ar()).filter(i=>i.repoId!==e.repoId)))}async function Um(){(await Ar()).some(t=>t.pending)&&await Fu(async()=>{let t=await Ar();if(!t.some(o=>o.pending))return;let n=ka(await Ao()),r=await Eo(),i=[];for(let o of t.filter(s=>s.pending))try{await jm(o,n,r)}catch(s){i.push(Bt(s))}if(i.length)throw new Error(i.join("\u3002"))})}var Uu;async function Tt(e,t=!1){t||(Uu??=Um().finally(()=>{Uu=void 0}),await Uu.catch(()=>{})),T(!ba,Lm),Ku++;try{return await e()}finally{Ku--}}async function $m(){let e=[];try{await Um()}catch(t){e.push("\u5F85\u64A4\u9500\u8BF7\u6C42\u672A\u5B8C\u6210\u3002"+Bt(t))}return Tt(async()=>{let t=await Ao().then(ka).catch(r=>{e.push("\u65E0\u6CD5\u8BFB\u53D6\u6388\u6743\uFF0C\u4EC5\u5217\u51FA\u4E0A\u6B21\u8BB0\u5F55\u3002"+Bt(r))}),n=await Eo().catch(r=>(e.push("\u65E0\u6CD5\u6838\u5BF9\u672C\u673A\u6B8B\u7559\u3002"+Bt(r)),[]));return de(async r=>{let i=await Ar(),o=i.filter(c=>c.pending),s=t?[...o,...t.filter(c=>!o.some(u=>u.repoId===c.repoId)).map(c=>({...c,pending:!1}))]:i;t&&await Sa(s);let a=s.map(c=>Bu(r,c));return{grants:a,residues:n.map(c=>({...c,blocked:Mm(c,t?a:[])})),warning:e.join(" ")}})},!0)}async function Km(e){let{repoId:t,path:n,confirmed:r}=e;return T(r===!0&&Lo(t),"\u8BF7\u660E\u786E\u786E\u8BA4\u64A4\u9500\u8BE5\u76EE\u5F55\u6388\u6743"),Fu(async()=>{let i=await de(async o=>{let s=await Ar(),a=s.find(c=>c.repoId===t);return T(a&&a.path===n,"\u76EE\u5F55\u6388\u6743\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u6838\u5BF9"),Dm(o,a),a.pending=!0,await Sa(s),a});try{let o=ka(await Ao());return await jm(i,o,await Eo()),{pending:!1}}catch{return{pending:!0}}})}async function _m(e){let t=le(e.taskId,"\u672C\u673A\u6B8B\u7559\u7F16\u53F7");return T(e.confirmed===!0&&Lo(t)&&Lo(e.repoId)&&Number.isSafeInteger(e.createdAt),"\u8BF7\u786E\u8BA4\u672C\u673A\u6B8B\u7559\u7684\u5F52\u5C5E\u548C\u521B\u5EFA\u65F6\u95F4"),Fu(async()=>{let n=ka(await Ao()),r=(await Eo()).filter(o=>o.taskId===t),i=r[0];T(i&&r.length===1&&i.repoId===e.repoId&&i.createdAt===e.createdAt&&i.state==="recoverable","\u672C\u673A\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C\u6216\u5F52\u5C5E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5BF9"),await de(o=>{let s=Mm(i,n.map(a=>Bu(o,{...a,pending:!1})));T(!s,s??"\u8BF7\u6838\u5BF9\u6B8B\u7559")}),await Im(t)})}function Vy(e,t,n,r){let i=[...new Set([...r.paths,...r.staged])],o=new Set(i.flatMap(u=>u.split("/").slice(0,-1))),s=i.filter(u=>/(^|\/)(common|shared|libs?|packages|core|utils)(\/|$)/i.test(u)||/^(package(?:-lock)?\.json|yarn\.lock|pnpm-(?:lock|workspace)\.yaml|pom\.xml|go\.(?:mod|sum)|Cargo\.(?:toml|lock)|(?:settings|build)\.gradle(?:\.kts)?)$/.test(u)),a=["\u672A\u6838\u5B9E\u5404\u6D41\u6C34\u7EBF\u7684\u6784\u5EFA\u76EE\u5F55\u548C\u4F9D\u8D56\u5173\u7CFB\uFF0C\u8DEF\u5F84\u5339\u914D\u4EC5\u4F5C\u7EBF\u7D22\u3002"];s.length&&a.push("\u5305\u542B\u53EF\u80FD\u5171\u4EAB\u7684\u4F9D\u8D56\u6216\u914D\u7F6E\uFF0C\u5176\u4ED6\u670D\u52A1\u7684\u5F71\u54CD\u8303\u56F4\u5F85\u786E\u8BA4\u3002"),r.history==="unknown"&&a.push("\u672A\u80FD\u6838\u5B9E\u5B8C\u6574\u5386\u53F2\uFF0C\u63D0\u4EA4\u548C\u5DEE\u5F02\u53EF\u80FD\u7F3A\u5931\u3002"),r.truncated&&a.push("\u90E8\u5206\u6587\u4EF6\u6216\u63D0\u4EA4\u672A\u5217\u51FA\uFF0C\u8BF7\u5728\u672C\u673A\u6838\u5BF9\u5B8C\u6574\u5DEE\u5F02\u3002"),r.reason&&a.push(r.reason);let c=t.filter(u=>u.repositoryHost===e.host&&u.repository===e.repository).map(u=>{let d=[u.id===e.serviceId?"\u672C\u6B21\u5173\u8054\u7684\u670D\u52A1":"\u540C\u4E00\u8FDC\u7A0B\u4ED3\u5E93"];return o.has(u.pipeline)&&d.push("\u53D8\u66F4\u76EE\u5F55\u4E0E\u6D41\u6C34\u7EBF\u540C\u540D"),s.length&&d.push("\u53EF\u80FD\u4F7F\u7528\u5171\u4EAB\u4F9D\u8D56"),{id:u.id,label:[u.project,u.projectId,u.pipeline].join(" / "),reasons:d}});return{...r,info:an(n),services:c,shared:s,uncertain:a}}async function Bm(e,t,n,r){T(typeof n=="boolean","\u8BF7\u9009\u62E9\u662F\u5426\u9694\u79BB\u8BD5\u5408\u5E76");let i=await _(void 0,r),{binding:o,mapping:s}=await de((d,l,p,f,m)=>{let g=cn(d,e);T(t===(g.revision??0),"\u9879\u76EE\u5173\u8054\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5");let y=m?.services.filter(b=>b.id===g.serviceId),v=y?.[0];return T(v&&y?.length===1&&v.repositoryHost===g.host&&v.repository===g.repository,"\u670D\u52A1\u6216\u4ED3\u5E93\u5730\u5740\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u76EE\u5F55"),{binding:g,mapping:Ee(v)}},i.subject,i),a=await ut(o.repoId,o.remote,o.target,!0);Ft(o,a);let c=await Am(a,n);await _(void 0,i);let u=await de((d,l,p,f,m)=>{un(d,o);let g=m?.services.filter(y=>y.id===o.serviceId);return T(m&&g?.length===1&&Ee(g[0])===s,"\u670D\u52A1\u6216\u4ED3\u5E93\u5730\u5740\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u76EE\u5F55"),m.services},i.subject,i);return Vy(o,u,a,c)}var zu="ks.pre.tickets",Fm=12e4,Yy=30,zm=[];async function Ra(e){let t=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(e));return Array.from(new Uint8Array(t),n=>n.toString(16).padStart(2,"0")).join("")}function qm(e,t){return Ra(JSON.stringify([e,t],(n,r)=>r&&typeof r=="object"&&!Array.isArray(r)?Object.fromEntries(Object.keys(r).sort().map(i=>[i,r[i]])):r))}var qu=e=>Ra(xn(e));async function Hm(){let e=chrome.storage.session;if(!e)return zm;let t=(await e.get(zu))[zu];return T(t===void 0||Array.isArray(t),"\u786E\u8BA4\u8BB0\u5F55\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5"),t??[]}async function Wm(e){let t=e.filter(n=>n.expires>Date.now()).slice(-Yy);chrome.storage.session?await chrome.storage.session.set({[zu]:t}):zm=t}async function Jm(e){let t=crypto.randomUUID(),n=Date.now()+Fm,r=await Hm(),i={...e,expires:n,tokenHash:await Ra(t)};return await Wm([...r,{...i,checksum:await qm(t,i)}]),{token:t,expires:n}}async function Gm(e){let t=await Ra(e),n=await Hm(),r=n.find(s=>s.tokenHash===t);T(r,"\u786E\u8BA4\u5DF2\u5931\u6548\u6216\u5DF2\u4F7F\u7528\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5"),await Wm(n.filter(s=>s.tokenHash!==t)),xa(r);let{checksum:i,...o}=r;return T(i===await qm(e,o)&&r.account?.epoch&&Fe(r.evidence,"deploy")&&Number.isSafeInteger(r.evidence.targetRevision),"\u786E\u8BA4\u8BB0\u5F55\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5"),r}function xa(e){let t=e.expires-Date.now();T(t>0&&t<=Fm,"\u786E\u8BA4\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5")}function Pa(e,t){T(e.confirm===t.globalConfirm&&(e.settingsRevision??0)===t.settingsRevision,"\u786E\u8BA4\u9009\u9879\u5DF2\u53D8\u5316\uFF0C\u539F\u786E\u8BA4\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5")}function Ta(e,t,n,r){let i=e.jobs.find(a=>a.id!==r&&(a.serviceId===n.serviceId||ti(a.binding,n))),o=t.find(a=>a.tasks.some(c=>c.service.id===n.serviceId)),s=o?.tasks.find(a=>a.service.id===n.serviceId);return JSON.stringify([i?.id,i?.status,i?.finished,o?.id,s?.phase,s?.finished,s?.checkedOutCommit,s?.image?.digest])}function Qy(e,t,n,r){let i=[];t||i.push("\u6D41\u6C34\u7EBF\u65E0\u6CD5\u9501\u5B9A\u63D0\u4EA4\u3002\u6392\u961F\u65F6\u5206\u652F\u82E5\u6709\u65B0\u63A8\u9001\uFF0C\u53EF\u80FD\u6784\u5EFA\u5E76\u90E8\u7F72\u5176\u4ED6\u7248\u672C\u3002");let o=/^(?:main|master|trunk|stable|release|hotfix|prd|prod|production|pre|preprod|preproduction)(?:$|[\/._-])/i;(o.test(e.branch)||o.test(e.target))&&i.push("\u6D89\u53CA\u5173\u952E\u5206\u652F\uFF0C\u8BF7\u6838\u5BF9\u6E90\u3001\u76EE\u6807\u548C\u63A8\u9001\u8303\u56F4\u3002"),e.stagedHooks&&i.push("\u6682\u5B58\u5185\u5BB9\u5305\u542B Git \u94A9\u5B50\u76EE\u5F55\u4E2D\u7684\u6587\u4EF6\uFF0C\u63D0\u4EA4\u6216\u63A8\u9001\u65F6\u53EF\u80FD\u6267\u884C\u8FD9\u4E9B\u811A\u672C\u3002"),n&&i.push("\u8BE5\u7248\u672C\u5DF2\u7ECF\u6210\u529F\u90E8\u7F72\uFF0C\u7EE7\u7EED\u4F1A\u91CD\u65B0\u90E8\u7F72\u5230\u9884\u751F\u4EA7\u3002"),r&&i.push("\u4E0A\u6B21\u4EFB\u52A1\u5931\u8D25\u6216\u7ED3\u679C\u5F85\u6838\u9A8C\uFF0C\u8BF7\u5148\u6838\u5BF9\u8FDC\u7AEF\u5206\u652F\u548C\u5B9E\u9645\u90E8\u7F72\u7248\u672C\u3002");let s=i.length>0;return e.staged?i.push("\u5C06\u53EA\u63D0\u4EA4\u6682\u5B58\u5185\u5BB9\uFF0C\u5E76\u628A\u65B0\u63D0\u4EA4\u548C\u672C\u5730\u8D85\u524D\u7684\u63D0\u4EA4\u4E00\u8D77\u63A8\u9001\u5230\u8FDC\u7AEF\u529F\u80FD\u5206\u652F\u3002"):e.ahead&&i.push("\u5408\u5E76\u4F1A\u5305\u542B\u672C\u5730\u8D85\u524D\u7684\u63D0\u4EA4\uFF0C\u8FDC\u7AEF\u529F\u80FD\u5206\u652F\u4FDD\u6301\u4E0D\u53D8\u3002"),i.push("\u76EE\u6807\u5206\u652F\u5C1A\u672A\u5305\u542B\u672C\u6B21\u63D0\u4EA4\u65F6\u4F1A\u5408\u5E76\u5E76\u63A8\u9001\u3002\u540E\u7EED\u90E8\u7F72\u5931\u8D25\u4E0D\u4F1A\u64A4\u9500\u5DF2\u7ECF\u5B8C\u6210\u7684\u63A8\u9001\u3002"),{warnings:i,mandatory:s}}function Wu(e,t,n,r){let i=e?.services.filter(o=>o.id===t);T(e&&i?.length===1&&Ee(i[0])===n,"\u670D\u52A1\u5173\u8054\u6216\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),T(r.submissionVersion===we(e,t)&&r.targetRevision===Pe(e,r),"\u5DF2\u6709\u66F4\u65B0\u7684\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4")}async function Ym(e,t){let n=await _(void 0,t),r=await de((l,p,f,m,g)=>{T(g,"\u8BF7\u91CD\u65B0\u6838\u5B9E\u8D26\u53F7");let y=cn(l,e);return Hn(l,p,y),{binding:y,targetRevisions:g.targetRevisions,latest:Ta(l,p,y),globalConfirm:l.confirm,settingsRevision:l.settingsRevision??0}},n.subject,n),{binding:i,targetRevisions:o,...s}=r,{info:a,preview:c}=await Oo(i,n);c.targetRevision=Pe({targetRevisions:o},c);let u=await qu(i),d=await ks();return T(d,"\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6838\u5B9E"),de(async(l,p,f,m,g)=>{un(l,i),Pa(l,s),Hn(l,p,i,c),Wu(g,i.serviceId,Ee(c.service),c),T(s.latest===Ta(l,p,i),"\u5DF2\u6709\u66F4\u65B0\u7684\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");let y=a.targetContainsSource===!0?[a.targetHead]:a.targetContainsSource===!1?[a.head]:[a.targetHead,a.head],v={...l,jobs:l.jobs.filter(Z=>f.has(Z.id))},b=p.filter(Z=>d.batches.has(Z.id)),S=a.staged?void 0:y.find(Z=>Ic(v,b,i,Z,c.releaseTarget)),k=v.jobs.find(Z=>Z.serviceId===i.serviceId||ti(Z.binding,i)),R=b.flatMap(Z=>Z.tasks).find(Z=>Z.service.id===i.serviceId&&kc(Z)),P=k?.status==="failed"||k?.status==="unverified"||!!R&&Le(R)!=="success",{versionPinned:x,versionMode:O,supportsPin:L,releaseTarget:K,imageTargets:U}=c,{mandatory:E,warnings:C}=Qy(a,L===!0,!!S,P),D=E||i.confirm==="always"||i.confirm==="inherit"&&l.confirm;return L&&C.push("\u5408\u5E76\u540E\u9501\u5B9A\u5B8C\u6574\u63D0\u4EA4\u53F7\uFF0C\u6D41\u6C34\u7EBF\u68C0\u51FA\u7248\u672C\u4E0D\u7B26\u65F6\u505C\u6B62\u3002"),{...await Jm({account:n,bindingId:e,bindingHash:u,info:No(a),evidence:{...Lu(c),accountEpoch:n.epoch},...s,repeatCommit:S}),confirm:D,binding:{...i,revision:i.revision??0},info:an(a),alreadyDeployed:!!S,versionPinned:x,versionMode:O,supportsPin:L,releaseTarget:K,imageTargets:U,controls:c.controls??[],warnings:C}},n.subject,n)}function Xy(e,t,n,r,i,o){let s=e.jobs.find(y=>y.id===n);T(s?.accountKey&&zi(s,e,t),"\u4EC5\u80FD\u91CD\u8BD5\u539F\u6279\u6B21\u5DF2\u660E\u786E\u5931\u8D25\u4E14\u6CA1\u6709\u66F4\u65B0\u90E8\u7F72\u7684\u4EFB\u52A1\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3"),T(s.versionPinned===!0||r===!0,"\u6D41\u6C34\u7EBF\u65E0\u6CD5\u9501\u5B9A\u63D0\u4EA4\uFF0C\u6392\u961F\u671F\u95F4\u53EF\u80FD\u90E8\u7F72\u5176\u4ED6\u7248\u672C\uFF0C\u8BF7\u660E\u786E\u786E\u8BA4\u540E\u91CD\u8BD5"),un(e,s.binding),Hn(e,t,s.binding,s);let a=Pe(i,s);T(s.targetRevision!==void 0&&(s.targetRevision===a||e.jobs.some(y=>y.retryOf===s.id&&y.phase==="done"&&y.status==="failed"&&y.targetRevision===a&&yt(y,s))),"\u76EE\u6807\u5DF2\u6709\u66F4\u65B0\u90E8\u7F72\u6216\u7F3A\u5C11\u7248\u672C\u4F9D\u636E\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4");let{binding:c,branch:u,signature:d,configuration:l,accountEpoch:p,serviceKey:f}=s,m=zt(s,t);return{retry:{jobId:s.id,accountKey:o,batchId:m.id,task:m.tasks[0],deadline:Date.now()+I.prepareTimeout},job:Pc(c,u,{...bn(s),signature:d,configuration:l,accountKey:o,accountEpoch:p,serviceKey:f,submissionVersion:we(i,s.serviceId),targetRevision:a},s)}}async function Ju(e,t){let n=await _(void 0,t),r;if("jobId"in e){T(await re("job",e.jobId,n),"\u4EC5\u80FD\u91CD\u8BD5\u5F53\u524D\u8D26\u53F7\u660E\u786E\u5931\u8D25\u7684\u4EFB\u52A1");let c=(await Wt(!0)).batches.find(u=>u.releaseJobId===e.jobId)?.tasks[0]?.service;c&&(r=await je(n,c.id))}let i,o,s;try{let a=await de(async(c,u,d,l,p)=>{T(p,"\u8BF7\u91CD\u65B0\u6838\u5B9E\u8D26\u53F7");let f;if("jobId"in e){T(d.has(e.jobId),"\u4EC5\u80FD\u91CD\u8BD5\u5F53\u524D\u8D26\u53F7\u660E\u786E\u5931\u8D25\u7684\u4EFB\u52A1\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3");let m=c.jobs.find(y=>y.id===e.jobId);T(m?.accountKey&&m.accountEpoch===n.epoch,"\u4EC5\u80FD\u91CD\u8BD5\u5F53\u524D\u8D26\u53F7\u548C\u4F1A\u8BDD\u660E\u786E\u5931\u8D25\u7684\u4EFB\u52A1\uFF0C\u8BF7\u67E5\u770B\u8FD0\u884C\u4E2D\u5FC3");let g=Xy(c,u,e.jobId,e.confirmUnpinned,p,r??m.accountKey);f=g.job,o=g.retry}else{i=await Gm(e.token),T(i.account.subject===n.subject&&i.account.epoch===n.epoch,"\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u786E\u8BA4\u5DF2\u5931\u6548"),Pa(c,i);let m=cn(c,i.bindingId);T(await qu(m)===i.bindingHash,"\u9879\u76EE\u5173\u8054\u5DF2\u53D8\u66F4\uFF0C\u786E\u8BA4\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5"),Hn(c,u,m,i.evidence),Wu(p,m.serviceId,i.evidence.serviceKey,i.evidence),T(i.latest===Ta(c,u,m),"\u5DF2\u6709\u66F4\u65B0\u7684\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),f=Pc(m,i.info.branch,i.evidence)}return T(Number.isSafeInteger(f.submissionVersion+1),"\u63D0\u4EA4\u7248\u672C\u8D85\u51FA\u8303\u56F4\uFF0C\u5DF2\u505C\u6B62\u53D1\u5E03"),s=f.id,Do.add(f.id),c.jobs.unshift(f),f},n.subject,n);return ew(a,n,i,o).catch(()=>{}).finally(()=>Do.delete(a.id)),{jobId:a.id}}catch(a){throw s&&Do.delete(s),a}}function Hu(e,t,n,r){return de((i,o,s,a,c)=>{let u=i.jobs.findIndex(l=>l.id===e.id&&l.phase!=="done"),d=i.jobs[u];if(T(d&&s.has(e.id)&&d.accountKey===e.accountKey&&yt(d,e)&&d.serviceKey===e.serviceKey&&d.submissionVersion===e.submissionVersion&&d.targetRevision===e.targetRevision,"\u53D1\u5E03\u8BB0\u5F55\u5DF2\u6539\u53D8\uFF0C\u5DF2\u505C\u6B62\u64CD\u4F5C"),Wu(c,e.serviceId,e.serviceKey,e),un(i,e.binding),Hn(i,o,e.binding,e,e.id),n&&((e.phase==="source"||e.phase==="merge")&&xa(n),Pa(i,n),T(n.latest===Ta(i,o,e.binding,e.id),"\u5DF2\u6709\u66F4\u65B0\u7684\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4")),e.phase==="submit"&&!e.retryOf&&Ic(i,o,e.binding,e.commit,e.releaseTarget)&&T(n?.repeatCommit===e.commit,"\u8BE5\u7248\u672C\u5DF2\u6210\u529F\u90E8\u7F72\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u662F\u5426\u518D\u6B21\u90E8\u7F72"),e.phase==="submit"&&e.retryOf){let l=i.jobs.find(p=>p.id===e.retryOf);T(r&&l&&s.has(l.id)&&s.has(e.id)&&l.accountEpoch===t.epoch&&e.accountKey===r.accountKey&&l.commit===e.commit&&l.signature===e.signature&&zi(l,i,o),"\u539F\u90E8\u7F72\u8BB0\u5F55\u5DF2\u53D8\u5316\u6216\u6709\u66F4\u65B0\u7684\u8FD0\u884C\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),Rn(r,o)}i.jobs[u]=e},t.subject,t)}async function Vm(e,t,n){await va(e.binding,e,void 0,void 0,n),await _(void 0,n),await Hu(e,n,t),T(await re("job",e.id,n)&&await je(n,e.serviceId)===e.accountKey,"\u767B\u5F55\u8D26\u53F7\u3001\u4F1A\u8BDD\u6216\u6388\u6743\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),xa(t)}async function Zy(e,t,n){let{binding:r,target:i}=e,o=await ut(r.repoId,r.remote,i,!0);Ft(r,o),Co(t.info,o),e.phase="source",J(e,"check","success","\u5DF2\u6838\u5B9E\u4ED3\u5E93\u3001\u76EE\u6807\u3001\u53C2\u6570\u548C\u8FD0\u884C\u6743\u9650"),J(e,"source","running",o.staged?"\u7531 DSH \u63D0\u4EA4\u6682\u5B58\u5E76\u63A8\u9001\u529F\u80FD\u5206\u652F":"\u6838\u5BF9\u672C\u5730\u63D0\u4EA4"),await Vm(e,t,n);let s=await Em(r,o);e.sourceCommit=s.head,J(e,"source","success",(o.staged?"\u5DF2\u6838\u5B9E DSH \u63D0\u4EA4\u548C\u63A8\u9001 ":"\u65E0\u6682\u5B58\uFF0C\u6CBF\u7528\u672C\u5730\u63D0\u4EA4 ")+s.head),e.phase="merge",J(e,"merge","running","\u57FA\u4E8E\u8FDC\u7AEF\u76EE\u6807 "+o.targetHead);let a=await ut(r.repoId,r.remote,i,!0);Ft(r,a),Co(No(s),a),await Vm(e,t,n);let c=await Qe("ksMerge",{info:s,target:i});return T(ce(c.commit)&&typeof c.skipped=="boolean"&&c.skipped===(c.commit===o.targetHead),"\u672A\u80FD\u6838\u5B9E\u5408\u5E76\u548C\u63A8\u9001\u7ED3\u679C\uFF0C\u8BF7\u6838\u5BF9\u8FDC\u7AEF\u7248\u672C"),e.commit=c.commit,e.skipped=c.skipped,J(e,"merge",c.skipped?"skipped":"success",(c.skipped?"\u76EE\u6807\u5DF2\u5305\u542B\u529F\u80FD\u63D0\u4EA4\uFF0C\u6CBF\u7528 ":"\u5DF2\u63A8\u9001 ")+c.commit),s}async function ew(e,t,n,r){let i=!1,o=!1,s;try{let{binding:a}=e,c;T(await re("job",e.id,t),"\u767B\u5F55\u8D26\u53F7\u6216\u4F1A\u8BDD\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),n?c=await Zy(e,n,t):(T(r,"\u7F3A\u5C11\u539F\u90E8\u7F72\u4F9D\u636E\uFF0C\u8BF7\u6838\u5BF9\u8FD0\u884C\u4E2D\u5FC3"),T(await re("batch",r.batchId,t)&&await re("job",r.jobId,t),"\u8BF7\u6838\u5BF9\u539F\u4EFB\u52A1\u6240\u5C5E\u8D26\u53F7"),Rn(r,(await Wt(!0)).batches),c=await ut(a.repoId,a.remote,a.target,!1),await Mu(e,c),J(e,"check","success","\u5DF2\u6838\u5BF9\u539F\u5173\u8054\u548C\u76EE\u6807\u7248\u672C")),e.phase="verify",J(e,"verify","running","\u9884\u671F\u63D0\u4EA4 "+e.commit),await Hu(e,t,n);let u=await va(a,e,e.commit,r,t);e.retryOf&&T(e.signature===u.signature,"\u539F\u90E8\u7F72\u53C2\u6570\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4"),Object.assign(e,Lu(u)),await Mu(e,c),r?.originalDigest&&await Gs(r,u),J(e,"verify","success","\u8FDC\u7AEF\u76EE\u6807\u4E0E\u9884\u671F\u63D0\u4EA4\u4E00\u81F4\uFF0C\u5DF2\u590D\u6838\u6743\u9650\u548C\u914D\u7F6E"),e.phase="submit",J(e,"submit","running"),await Hu(e,t,n,r),i=!0,e.batchId=await op(e,r,()=>Ap(u,e.id))}catch(a){o=a instanceof ae,s=Bt(a),i||rt(e,s,a instanceof qn?"unverified":"failed")}await de((a,c)=>{let u=a.jobs.findIndex(d=>d.id===e.id);if(!(u<0)){if(o&&r){let d=a.jobs.find(l=>l.id===r.jobId&&l.batchId===r.batchId);d&&(d.canRetry=!1)}i&&dr(e,c,s),a.jobs[u]=e}})}function Er(e){let{expectedSubject:t,expectedEpoch:n}=e;return T(typeof t=="string"&&/^[a-f0-9]{64}$/.test(t)&&typeof n=="string"&&n.trim(),"\u8BF7\u5148\u540C\u6B65\u76EE\u5F55\uFF0C\u6838\u5B9E\u5F53\u524D\u767B\u5F55\u8D26\u53F7\u548C\u4F1A\u8BDD"),{subject:t,epoch:n}}function Ia(e,t,n){T(!e.jobs.some(i=>i.bindingId===t&&i.phase!=="done"),"\u8BE5\u5173\u8054\u6B63\u5728\u53D1\u5E03\uFF0C\u7ED3\u675F\u540E\u518D\u4FEE\u6539\u6216\u5220\u9664");let r=cn(e,t);return T(Number.isSafeInteger(n)&&n===(r.revision??0),"\u9879\u76EE\u5173\u8054\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u6838\u5BF9\u6700\u65B0\u8BBE\u7F6E\u540E\u91CD\u8BD5"),r}async function Qm(e,t){let n=await vs(["connection","catalog","preferences"]),r={...In(n),batches:[]};return T(e&&Me(e,r)&&B(r,t),"\u767B\u5F55\u8D26\u53F7\u3001\u4F1A\u8BDD\u6216\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u76EE\u5F55"),r}async function Xm(e,t,n,r){let i=await Qm(e,t),o=n.serviceId,s=i.services.filter(u=>u.id===o);T(s.length===1&&Ee(s[0])===Ee(r.service)&&s[0].repositoryHost===n.host&&s[0].repository===n.repository&&we(i,o)===r.submissionVersion,"\u76EE\u5F55\u3001\u4ED3\u5E93\u5730\u5740\u6216\u53D1\u5E03\u8BB0\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u5E76\u6D4B\u8BD5\u5173\u8054");let a=i.revokedServices?.[o],c=await z([t.subject,t.epoch,"direct",...a?[o,a]:[]]);T(r.accountKey===c,"\u8FD0\u884C\u6743\u9650\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6D4B\u8BD5\u5173\u8054")}async function tw(e,t,n){let r=e?.id?await de(c=>Ia(c,e.id,e.revision),n.subject,n):void 0,{binding:i,info:o,preview:s}=await Oo(e,n);async function a(c){return await _(void 0,n),de(async(u,d,l,p,f)=>(r&&(un(u,r),Ia(u,r.id,e.revision)),await Xm(f,n,i,s),t||await Nm(i.repoId),c?(r?(r.repoId!==i.repoId&&await _u(r),i.revision=(r.revision??0)+1,u.bindings[u.bindings.indexOf(cn(u,r.id))]=i):(i.id=crypto.randomUUID(),i.revision=1,u.bindings.push(i)),i):{info:an(o)}),n.subject,n)}if(t||!xm(o))return a(!t);await a(!1);try{return await Tm(i.repoId),await a(!0)}catch(c){throw new Error(Bt(c)+"\u3002\u4FDD\u5B58\u672A\u5B8C\u6210\uFF0C\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u6838\u5BF9\u5173\u8054\u548C\u672C\u673A\u6388\u6743\uFF0C\u64A4\u9500\u672A\u4F7F\u7528\u7684\u6388\u6743\u3002")}}var Zm=(e,t)=>z(["release.review",e,t]);async function nw(e,t,n){let r=await de(s=>Ia(s,e,t),n.subject,n),{info:i,preview:o}=await Oo(r,n);return await _(void 0,n),de(async(s,a,c,u,d)=>{un(s,r),Hn(s,a,r,o),await Xm(d,n,r,o);let{controls:l,releaseTarget:p,imageTargets:f,supportsPin:m,versionMode:g}=o;return{info:an(i),controls:l??[],releaseTarget:p,imageTargets:f,supportsPin:m,versionMode:g,permissionVersion:await Zm(e,o.accountKey)}},n.subject,n)}async function eg(e,t={}){switch(T(!Object.hasOwn(t,"verifyOnly"),"\u8BF7\u52FF\u5728\u9762\u677F\u6307\u5B9A\u7248\u672C\u6838\u9A8C\u65B9\u5F0F"),e){case"release.storage":return _l();case"release.clearCatalog":{let{confirmed:n,revision:r}=t;T(n===!0&&typeof r=="string"&&/^[a-f0-9]{64}$/.test(r),"\u8BF7\u5148\u6838\u5BF9\u5B58\u50A8\u7528\u91CF\u5E76\u786E\u8BA4\u4EC5\u6E05\u7406\u76EE\u5F55\u5FEB\u7167");let i=await _(void 0,Er(t));return xt(()=>Nf(i,r))}case"release.read":return Cm(t.expectedSubject,t.expectedEpoch);case"release.settings":{let{confirm:n,settingsRevision:r}=t;T(typeof n=="boolean","\u8BF7\u9009\u62E9\u662F\u5426\u9700\u8981\u4E8C\u6B21\u786E\u8BA4");let i=await _(void 0,Er(t));return de(async(o,s,a,c,u)=>{await Qm(u,i),T(typeof r=="number"&&Number.isSafeInteger(r)&&r>=0&&r<Number.MAX_SAFE_INTEGER&&r===(o.settingsRevision??0),"\u5176\u4ED6\u7A97\u53E3\u5DF2\u4FEE\u6539\u4E8C\u6B21\u786E\u8BA4\u8BBE\u7F6E\uFF0C\u8BF7\u5237\u65B0\u540E\u6838\u5BF9"),o.confirm!==n&&(o.settingsRevision=r+1),o.confirm=n},i.subject,i)}case"release.grants":return $m();case"release.revoke":return Km(t);case"release.clean":return _m(t);case"release.choose":return Tt(async()=>{let n=await Pm();return n&&an(n)});case"release.inspect":{let n=le(t.repoId,"\u672C\u673A\u76EE\u5F55"),r=t.remote===void 0?void 0:le(t.remote,"\u8FDC\u7A0B\u540D\u79F0"),i=t.target===void 0?void 0:le(t.target,"\u76EE\u6807\u5206\u652F");return Tt(async()=>an(await ut(n,r,i)))}case"release.test":case"release.save":{let n=Er(t);return Tt(()=>tw(t.binding,e==="release.test",n))}case"release.remove":return de(async n=>{let r=Ia(n,le(t.id,"\u9879\u76EE\u5173\u8054"),t.revision);await _u(r),n.bindings.splice(n.bindings.indexOf(r),1)});case"release.impact":return Tt(()=>Bm(le(t.id,"\u9879\u76EE\u5173\u8054"),t.revision,t.trial,Er(t)),!0);case"release.compare":return Tt(()=>nw(le(t.id,"\u9879\u76EE\u5173\u8054"),t.revision,Er(t)),!0);case"release.prepare":{let n=Er(t),r=le(t.id,"\u9879\u76EE\u5173\u8054");return Tt(async()=>{let i=await Ym(r,n),o=await je(n,i.binding.serviceId);return{...i,permissionVersion:await Zm(r,o)}})}case"release.start":return T(Object.keys(t).length===1,"\u8BF7\u53EA\u63D0\u4EA4\u786E\u8BA4\u4EE4\u724C"),Tt(()=>Ju({token:le(t.token,"\u786E\u8BA4\u4EE4\u724C")}));case"release.retry":{T(Object.keys(t).every(r=>["jobId","confirmUnpinned","expectedSubject","expectedEpoch"].includes(r)),"\u8BF7\u53EA\u63D0\u4EA4\u539F\u4EFB\u52A1\u7F16\u53F7\u3001\u8D26\u53F7\u548C\u7248\u672C\u98CE\u9669\u786E\u8BA4");let n=Er(t);return Tt(()=>Ju({jobId:le(t.jobId,"\u539F\u4EFB\u52A1\u7F16\u53F7"),confirmUnpinned:t.confirmUnpinned===!0},n))}default:throw new Error("\u672A\u77E5\u7684\u9884\u53D1\u5E03\u64CD\u4F5C")}}var tg;function ng(){return tg??=Promise.resolve().then(()=>(tg=void 0,bt()))}async function Gu({expectedSubject:e,expectedEpoch:t,includeAccount:n}){let r=await it(),{connection:i,warning:o,lastSync:s,projects:a,services:c,workloads:u,batches:d}=r,l=Xi(r,e,t);if(l==="changed")return{subjectChanged:!0,connection:i,warning:"",lastSync:0,projects:[],services:[],workloads:[],batches:[]};let p=n===!0&&l==="current"&&i==="online"&&r.accountSubject&&r.accountEpoch?{accountSubject:r.accountSubject,accountEpoch:r.accountEpoch}:{},f=l==="current"&&i==="online"&&!!r.accountSubject&&"catalogCleared"in r&&r.catalogCleared===!0,m=l==="readonly"&&i==="online"&&!!e&&r.accountPageSubject===e&&!!s;return{...p,connection:i,warning:o,lastSync:s,projects:a,services:c,workloads:u,batches:l==="current"?d:[],...m&&{pageReadOnly:!0},...f&&{catalogCleared:!0,warning:"\u5DF2\u6E05\u7406\u670D\u52A1\u76EE\u5F55\u5FEB\u7167\u3002\u8BF7\u5728\u670D\u52A1\u8BBE\u7F6E\u4E2D\u70B9\u51FB\u300C\u5237\u65B0\u300D\u91CD\u65B0\u540C\u6B65\u3002"}}}function rg({target:e,checks:t={}}){if(e!=="test"&&e!=="pre"&&e!=="package")throw new h("\u4EC5\u652F\u6301\u6D4B\u8BD5\u90E8\u7F72\u3001\u9884\u751F\u4EA7\u90E8\u7F72\u6216\u751F\u4EA7\u6253\u5305",400);if(w(t)!==t||Object.entries(w(t)).some(([n,r])=>!["sonar","semgrep","arm"].includes(n)||typeof r!="boolean"))throw new h("\u68C0\u67E5\u9879\u548C\u6784\u5EFA\u5F00\u5173\u5FC5\u987B\u4E3A\u6709\u6548\u9009\u9879",400);return{...w(t),pre:e==="pre",test:e==="test"}}function Cr({expectedSubject:e,expectedEpoch:t}){if(typeof e!="string"||!/^[a-f0-9]{64}$/.test(e)||typeof t!="string"||!t)throw new h("\u8BF7\u91CD\u65B0\u6838\u5B9E\u9762\u677F\u7684\u767B\u5F55\u8D26\u53F7\u548C\u4F1A\u8BDD\uFF0C\u518D\u540C\u6B65\u76EE\u5F55",409);return{subject:e,epoch:t}}function ig(e){if(typeof e!="string"||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(e))throw new h("\u8BF7\u63D0\u4F9B\u5B8C\u6574\u7684\u76EE\u6807\u63D0\u4EA4\u53F7",400);return e}function rw(e,t){let n=new Map;if(t===void 0)return n;if(w(t)!==t)throw new h("\u8BF7\u6309\u670D\u52A1\u7F16\u53F7\u63D0\u4F9B\u6307\u5B9A\u63D0\u4EA4",400);for(let[r,i]of Object.entries(w(t))){if(!e.includes(r))throw new h("\u6307\u5B9A\u63D0\u4EA4\u5305\u542B\u672A\u9009\u62E9\u7684\u670D\u52A1",400);n.set(r,ig(i))}return n}async function iw(e){let{ids:t,target:n}=e,r=rg(e),i=n==="package"?"package":"deploy",o=N(e.branch).trim();if(!Array.isArray(t)||!t.length||t.length>30||new Set(t).size!==t.length||t.some(g=>typeof g!="string"||!g))throw new h("\u8BF7\u9009\u62E9 1 \u5230 30 \u4E2A\u4E0D\u540C\u7684\u670D\u52A1",400);if(i==="package"&&o!=="release")throw new h("\u751F\u4EA7\u6253\u5305\u53EA\u5141\u8BB8 release \u5206\u652F",400);let s=["target","branch","ids","checks","expectedCommits","expectedSubject","expectedEpoch","compareOnly","wave"];if(Object.keys(e).some(g=>!s.includes(g)))throw new h("\u9884\u89C8\u542B\u4E0D\u652F\u6301\u7684\u9009\u9879",400);let a=rw(t,e.expectedCommits),c=await tn();_n(c);let u=Date.now()+I.prepareTimeout,d=[],l=await Oe(t,async g=>{try{let y=Cr(e),v=Bn(c,g),b=a.get(g),{preview:S,authorize:k,candidateRun:R}=await vi({service:v,mode:i,branch:o,checks:{},options:r,expectedCommit:b,requirePin:!!b},void 0,{expected:y,catalog:c,deadline:u}),{signature:P,controls:x,duplicate:O,buildStages:L,deployStages:K,versionPinned:U,supportsPin:E,versionMode:C,releaseTarget:D,imageTargets:Q,armRequested:Z,mandatoryScans:It}=S,Wn=S.branches.filter(F=>!$t(F)),st=U?[]:[E?"\u6309\u5206\u652F\u53D6\u4EE3\u7801\uFF0C\u6392\u961F\u671F\u95F4\u5206\u652F\u53EF\u80FD\u53D8\u5316\u3002":"\u65E7\u6D41\u6C34\u7EBF\u65E0\u6CD5\u9501\u5B9A\u63D0\u4EA4\uFF0C\u6309\u5206\u652F\u53D6\u4EE3\u7801\uFF0C\u6392\u961F\u671F\u95F4\u5206\u652F\u53EF\u80FD\u53D8\u5316\u3002"];D?.action==="restart"&&st.push("\u53EA\u91CD\u542F\u5DE5\u4F5C\u8D1F\u8F7D\uFF0C\u672A\u6307\u5B9A\u66F4\u65B0\u955C\u50CF\u3002");let W={id:g,branch:o,branches:Wn,controls:x,signature:P,duplicate:O,buildStages:L,deployStages:K,scanStages:S.scanStages,armRequested:Z,mandatoryScans:It,releaseTarget:D,imageTargets:Q,versionPinned:U,supportsPin:E,versionMode:C,expectedCommit:b,warnings:st,submissionVersion:S.submissionVersion,targetRevision:S.targetRevision};return S.error?{...W,error:S.error}:(wt(c,v),await k(),d.push({...S,params:[]}),{...W,candidateRun:O?void 0:R,candidateStatus:!O&&R?"unverified":void 0})}catch(y){return{id:g,branch:o,branches:[],signature:"",error:We(y)}}});d.sort((g,y)=>t.indexOf(g.service.id)-t.indexOf(y.service.id));let p=Xr(d),f=e.wave,m=f&&d.length===t.length&&!p.size?await go(d,f,Cr(e)):void 0;return m&&await ho(m.dependencies,Cr(e),u),xt(async()=>{if(f&&m&&(await go(d,f,Cr(e))).proof!==m.proof)throw new h("\u539F\u6279\u6B21\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);let g=await tn();for(let y of d)try{if(y.submissionVersion!==we(g,y.service.id)||y.targetRevision!==Pe(g,y))throw new h("\u9884\u89C8\u671F\u95F4\u5DF2\u6709\u5176\u4ED6\u7A97\u53E3\u63D0\u4EA4\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);if(wt(g,y.service),ei(g,y),e.compareOnly){if(!Fe(y,y.mode))throw new h("\u7F3A\u5C11\u5B8C\u6574\u53D1\u5E03\u8BA1\u5212\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8",409);await Pr(g,y)}}catch(v){p.has(y.service.id)||p.set(y.service.id,We(v))}return e.compareOnly||d.length!==t.length||p.size?{token:"",expires:0,items:l.map(y=>p.has(y.id)?{...y,error:p.get(y.id)}:y)}:{...await Rp(d,g,f,m?.proof),items:l}})}async function ow(e){if(Object.keys(e).some(n=>n!=="token"))throw new h("\u8BF7\u53EA\u63D0\u4EA4\u9884\u89C8\u7F16\u53F7",400);let t=await xp(N(e.token));return Pp(t,async n=>{let r=await _();return n&&(await t(await tn()),n.checkDependencies=await ho(n.dependencies,r,t.expires)),xt(async()=>{let i=await t(await tn());return{batchId:await ra(i,void 0,void 0,n)}})})}async function og(e,t){if(!Fo(e,t)){let o=e==="release.retry"?"\u8BF7\u53EA\u63D0\u4EA4\u539F\u4EFB\u52A1\u7F16\u53F7\u548C\u7248\u672C\u98CE\u9669\u786E\u8BA4":e==="preview"?"\u9884\u89C8\u683C\u5F0F\u9519\u8BEF\u6216\u542B\u4E0D\u652F\u6301\u7684\u9009\u9879":e==="submit"?"\u8BF7\u53EA\u63D0\u4EA4\u9884\u89C8\u7F16\u53F7":e==="release.start"?"\u8BF7\u53EA\u63D0\u4EA4\u786E\u8BA4\u4EE4\u724C":e==="recheck"?"\u53EA\u80FD\u6309\u539F\u6279\u6B21\u548C\u670D\u52A1\u6838\u9A8C":"\u670D\u52A1\u8BF7\u6C42\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u5237\u65B0\u540E\u6838\u5BF9\u64CD\u4F5C";throw new h(o,400)}let n=N(t.id),r=Object.hasOwn(t,"expectedSubject")||Object.hasOwn(t,"expectedEpoch"),i=()=>Js(r?Cr(t):void 0);switch(e){case"read":return Gu(t);case"sync":return await ou(),await xr(),Gu(t);case"poll":return await xr(),Gu(t);case"login":{let o=await ef();return o==="console"&&(await hi(),await xr()),o}case"favorite":if(typeof t.favorite!="boolean")throw new h("\u8BF7\u9009\u62E9\u6536\u85CF\u72B6\u6001",400);return Cf(n,t.favorite,Cr(t));case"latest":{let o=N(t.cluster);if(![q,$,ye].includes(o))throw new h("\u8BF7\u9009\u62E9\u5177\u4F53\u7684\u73AF\u5883\u67E5\u770B\u8FD0\u884C\u8BB0\u5F55",400);let s=await ng();return yi(Bn(s,n),o,s)}case"history":{let o=await ng();return(await wn(Bn(o,n),void 0,void 0,o)).map(ge)}case"watch":return Rf(t,Cr(t));case"diagnose":return Nu(t);case"observe":return Hs(t.request);case"preview":return iw(t);case"submit":return ow(t);case"packageHistory":{let o=await i(),{page:s,runName:a,expectedRun:c,expectedSignature:u}=t,d=t.expectedCommit===void 0?void 0:ig(t.expectedCommit);if(s!==void 0&&typeof s!="number"||a!==void 0&&typeof a!="string"||u!==void 0&&typeof u!="string"||c!==void 0&&(!a||w(c)!==c))throw new h("\u8BF7\u6838\u5BF9\u9875\u7801\u548C\u8FD0\u884C\u8D44\u6E90\u540D",400);let l=await bt();return o.checkOwner(l),Rm(Bn(l,n),void 0,{page:s,runName:a,expectedCommit:d,expectedSignature:u,expectedRun:c,legacyByName:!r&&!!a&&!c&&u===void 0&&!d},rg({target:"package",checks:t.checks}),o)}case"resolve":{let{runName:o}=t;if(o!==void 0&&(typeof o!="string"||!o))throw new h("\u8BF7\u586B\u5199\u6709\u6548\u7684\u8FD0\u884C\u8D44\u6E90\u540D",400);let s=await i();return hp(N(t.batchId),n,s,o,t.expectedStarted,t.expectedRunName)}case"recheck":{let o=await i(),s=await yp(N(t.batchId),n,o);return o.checkOwner(),await Ii(),await o.verify(),s}default:if(e.startsWith("release."))return eg(e,t);throw new h("\u4E0D\u652F\u6301\u7684\u670D\u52A1\u64CD\u4F5C",400)}}function Aa(e){let t=chrome.runtime.getURL("popup.html");return e.id===chrome.runtime.id&&(!e.documentLifecycle||e.documentLifecycle==="active")&&e.url?.split("#")[0]===t&&(!e.tab?.url||e.tab.url.split("#")[0]===t)&&(e.frameId===void 0||e.frameId===0)&&(!e.origin||e.origin==="chrome-extension://"+chrome.runtime.id)}function sw(e){if(!(e instanceof h))return"unknown";let t={400:"invalid",401:"login",403:"denied",404:"missing",405:"unsupported",408:"timeout",409:"conflict",422:"invalid",429:"rateLimit",504:"timeout"};if(t[e.code])return t[e.code];for(let n of["network","timeout","invalid"])if(e.message===Mt[n])return n;return"unknown"}function aw(e,t){let n=t.startsWith("release.")&&e instanceof Error?e.message:We(e);return!/[\u4e00-\u9fff]/.test(n)||/:\/\/|[\w.-]+@[\w.-]+:|[\r\n]|bearer\s|(?:token|password|secret|cookie|authorization)\s*[:= ]|[a-f0-9]{64}|(?:^|\s)\/(?:Users|home|tmp)\//i.test(n)?"\u65E0\u6CD5\u5B8C\u6210\u6B64\u64CD\u4F5C\uFF0C\u8BF7\u6838\u5BF9\u767B\u5F55\u72B6\u6001\u548C\u8FD0\u884C\u8BB0\u5F55":n.slice(0,500)}chrome.runtime.onMessage.addListener((e,t,n)=>{if(typeof e?.lookup=="string")return"type"in e||"ks"in e||!(e.lookup==="open"?Dp(t):Aa(t))?!1:(Hp(e,t).then(a=>n({ok:!0,value:a}),a=>n({ok:!1,error:a instanceof Tr?a.message:"\u65E0\u6CD5\u6838\u5B9E\u8D26\u53F7\u6216\u539F\u9875\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65\u76EE\u5F55\u5E76\u6355\u83B7\u8BF7\u6C42"})),!0);if(typeof e?.ks!="string"||"type"in e||!Aa(t))return!1;let{ks:r,payload:i={}}=e,o=i?.request?.action,s=r==="observe"&&typeof o=="string"&&/^[a-z]{1,24}$/.test(o)?"observe."+o:/^[a-zA-Z.]{1,40}$/.test(r)?r:"panel";if(Object.keys(e).some(a=>!["ks","payload"].includes(a))||!i||typeof i!="object"||Array.isArray(i)){let a=Ni(s,"invalid","\u670D\u52A1\u8BF7\u6C42\u683C\u5F0F\u65E0\u6548",!1);return n({ok:!1,error:a.message,detail:a}),!1}return og(r,i).then(a=>n({ok:!0,value:a}),a=>{a instanceof h&&a.code===401&&r!=="observe"&&Xe(vr("panel"));let c=sw(a),u=r==="submit"&&a instanceof wo,d=Ni(s,c,aw(a,r),!u&&!(a instanceof h&&a.code===400));u&&(d.rejectedBatchId=a.batchId),n({ok:!1,error:d.message,detail:d})}),!0});chrome.runtime.onConnect?.addListener(e=>Lp(e,Aa));chrome.runtime.onConnect?.addListener(e=>Op(e,Aa));zp();function Xe(e){e.catch(()=>console.warn("\u670D\u52A1\u72B6\u6001\u66F4\u65B0\u4E2D\u65AD\uFF0C\u8BF7\u5237\u65B0\u8FD0\u884C\u4E2D\u5FC3\u6838\u5BF9\u539F\u4EFB\u52A1"))}async function cw(e){let{connection:t}=await Qt();e?(["login","recovering"].includes(t)||await vr("console"),await ve()):t!=="online"&&(await hi(),await xr())}chrome.tabs.onUpdated.addListener((e,t,n)=>{if(n.status!=="complete"||!(t.status==="complete"||t.url)||!n.url?.startsWith(xe+"/"))return;let r=Ts(n.url);(n.active||!r)&&Xe(cw(r))});async function uw(e){let t=e.slice(Xt.length),n=await _();if(t.startsWith("release-")){let o=t.slice(8);return await re("job",o,n)?o:void 0}let{batches:r}=await it(),i=r.find(o=>o.id===t)??r.find(o=>o.tasks.some((s,a)=>t===o.id+"-"+a));if(!i)return zl(t,n);if(await re("batch",i.id,n))return i.releaseJobId&&await re("job",i.releaseJobId,n)?i.releaseJobId:i.id}chrome.notifications.onClicked.addListener(e=>{if(e.startsWith(hr)){Xe(xf(e.slice(hr.length)).then(t=>t?Gp(t):void 0).finally(()=>chrome.notifications.clear(e)));return}e.startsWith(Xt)&&Xe(uw(e).catch(()=>{}).then(Jp).then(()=>chrome.notifications.clear(e)))});var Vu;function Ea(e="wake"){Vu??=wp().finally(()=>so(e).catch(()=>{})).finally(Ii).finally(()=>{Vu=void 0}),Xe(Vu)}chrome.runtime.onInstalled.addListener(()=>Ea("startup"));chrome.runtime.onStartup.addListener(()=>Ea("startup"));chrome.alarms?.onAlarm?.addListener(e=>{e.name===js?Xe(Ks()):e.name===oo?Xe(ve()):e.name===io?Ea("wake"):e.name===wr&&Xe(so("timer"))});chrome.storage.onChanged.addListener((e,t)=>{t==="local"&&(Wl(e)&&Xe(Ii()),(e["ks.connection"]?.newValue||e["ks.connection.next"]?.newValue)&&(Xe(eu()),Xe(Ks())))});Xe(eu());Xe(Ks());Ea("wake");})();

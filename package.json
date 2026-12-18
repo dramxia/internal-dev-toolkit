@@ -6,9 +6,9 @@
   "scripts": {
     "icons": "node scripts/gen-icons.js",
     "build": "node scripts/build.js",
-    "check": "npm run build && node --check content.js && node --check popup.js && node --check background.js && node --check component-inspector.js && node --check component-document-ready.js && node --check mock-hook.js && node --check devtools/toast.js && node --check devtools/panel.js && node --check native-host/host.cjs && node --check native-host/lib.cjs && node -e \"JSON.parse(require('fs').readFileSync('manifest.json','utf8'))\"",
+    "check": "npm run build && node --check content.js && node --check popup.js && node --check background.js && node --check services.js && node --check ks-session.js && node --check component-inspector.js && node --check component-document-ready.js && node --check mock-hook.js && node --check devtools/toast.js && node --check devtools/panel.js && node --check native-host/host.cjs && node --check native-host/lib.cjs && node --check scripts/test-ks.js && node -e \"JSON.parse(require('fs').readFileSync('manifest.json','utf8'))\" && npm run check:ks",
     "test:environment:browser": "npm run build && node tests/environment-settings-browser.test.js",
-    "test": "node tests/plugin-cache.test.js && node tests/admin-environment.test.js && node tests/settings.test.js && node tests/relation-targets.test.js && node tests/toast-surfaces.test.js && node tests/admin-login.test.js && node tests/admin-login-history.test.js && node tests/storage-migration.test.js && node tests/quick-login-reload.test.js && node tests/admin-token-injection.test.js && node tests/app-login.test.js && node tests/popup-toast.test.js && node tests/workspace-ui.test.js && node tests/quick-login-state.test.js && node tests/quick-login-ui.test.js && node tests/teacher-departments.test.js && node tests/teacher-scope-filter.test.js && node tests/quick-login-recent.test.js && node tests/quick-login-open-tab.test.js && node tests/mock-panel-toggle.test.js && node tests/mock-conflict-resolution.test.js && node tests/mock-captured-delete.test.js && node tests/tenant-class-teacher.test.js && node tests/messages.test.js && node tests/project-feature-navigation.test.js && node tests/side-panel.test.js && npm run test:component",
+    "test": "node tests/plugin-cache.test.js && node tests/admin-environment.test.js && node tests/settings.test.js && node tests/relation-targets.test.js && node tests/toast-surfaces.test.js && node tests/admin-login.test.js && node tests/admin-login-history.test.js && node tests/storage-migration.test.js && node tests/quick-login-reload.test.js && node tests/admin-token-injection.test.js && node tests/app-login.test.js && node tests/popup-toast.test.js && node tests/workspace-ui.test.js && node tests/quick-login-state.test.js && node tests/quick-login-ui.test.js && node tests/teacher-departments.test.js && node tests/teacher-scope-filter.test.js && node tests/quick-login-recent.test.js && node tests/quick-login-open-tab.test.js && node tests/mock-panel-toggle.test.js && node tests/mock-conflict-resolution.test.js && node tests/mock-captured-delete.test.js && node tests/tenant-class-teacher.test.js && node tests/messages.test.js && node tests/project-feature-navigation.test.js && node tests/side-panel.test.js && node tests/token-refresh.test.js && npm run test:component && npm run test:ks",
     "test-server": "node test-server.js",
     "test:user-card": "node tests/user-card.test.js && node tests/user-card-page.test.js",
     "test:quick-login:reload": "npm run build && node tests/quick-login-reload.test.js",
@@ -16,7 +16,12 @@
     "test:teacher-scope:browser": "npm run build && node tests/teacher-scope-lifecycle.test.js",
     "test:component": "node tests/component-settings.test.js && node tests/component-ui.test.js && node tests/component-interaction.test.js && node tests/component-h5.test.js && node tests/component-native.test.js && node --test tests/component-copy.test.js tests/component-chatgpt.test.js tests/component-cache.test.js tests/component-vscode.test.js tests/component-termrelay.test.js && node tests/component-state.test.js && node tests/component-watch.test.js && node tests/component-reload.test.js && node tests/component-source.test.js && node tests/component-vue-source.test.js && node tests/component-installation.test.js && node tests/component-update.test.js",
     "test:component:browser": "npm run build && node tests/component-browser.test.js",
-    "test:component:desktop": "node --test tests/component-agent-desktop.test.js"
+    "test:component:desktop": "node --test tests/component-agent-desktop.test.js",
+    "check:ks": "tsc --noEmit -p tsconfig.ks.json",
+    "test:ks": "node scripts/test-ks.js platform",
+    "test:ks:native": "node scripts/test-ks.js native",
+    "test:ks:browser": "node scripts/test-ks.js browser",
+    "test:ks:e2e": "node scripts/test-ks.js e2e"
   },
   "keywords": [
     "chrome-extension",
@@ -28,6 +33,9 @@
   "devDependencies": {
     "@jridgewell/trace-mapping": "^0.3.31",
     "@playwright/test": "^1.64.1",
+    "@types/chrome": "0.2.2",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
     "@vue/compiler-dom": "3.5.44",
     "acorn": "^8.19.0",
     "esbuild": "^0.28.2",
@@ -36,6 +44,7 @@
     "react-dom": "^19.3.1",
     "react-dom18": "npm:react-dom@^18.3.1",
     "react18": "npm:react@^18.3.1",
+    "typescript": "6.0.3",
     "vue": "^3.5.44",
     "vue2": "npm:vue@2.7.16"
   }

@@ -5,6 +5,7 @@
   'use strict';
 
   const ns = (globalThis.InternalDevToolkitBg = globalThis.InternalDevToolkitBg || {});
+  const { stripAiToken } = globalThis.InternalDevToolkit?.token || require('../common/token.js');
 
   const CRED_KEY = 'appLoginCredentials';
   const TOKEN_KEY = 'appLoginToken';
@@ -112,17 +113,18 @@
 
   function normalizeToken(value = {}) {
     const userDetail = value.userDetail && typeof value.userDetail === 'object'
-      ? value.userDetail
+      ? stripAiToken(value.userDetail)
       : null;
     const placement = extractStudentPlacement(userDetail);
     return {
       ...(value.siteUrl ? { siteUrl: normalizeSiteUrl(value.siteUrl), account: value.account || '' } : {}),
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
-      user: value.user && typeof value.user === 'object' ? value.user : null,
+      user: value.user && typeof value.user === 'object' ? stripAiToken(value.user) : null,
       userDetail,
       gradeName: placement.gradeName || String(value.gradeName || '').trim(),
       className: placement.className || String(value.className || '').trim(),
+      ...(value.manual === true ? { manual: true } : {}),
     };
   }
 
@@ -178,6 +180,7 @@
       chrome.storage.local.get(key, (items) => {
         if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
         const stored = items[key];
+        if (options?.storedOnly) return resolve(normalizeCreds(stored || {}));
         if (!stored) return resolve(defaultCredentials());
         const form = normalizeCreds(stored);
         // 旧版空地址表示尚未配置。新版明确记录用户清空地址的选择。
@@ -233,6 +236,7 @@
       updatedAt: Date.now(),
       user,
       userDetail,
+      ...(options?.manual === true ? { manual: true } : {}),
     });
     if (!hasChromeStorage()) return next;
     const key = await storageKey(TOKEN_KEY, options);
@@ -272,9 +276,9 @@
     const account = String(item.account || '').trim();
     const password = typeof item.password === 'string' ? item.password : '';
     const at = typeof item.at === 'number' ? item.at : Date.now();
-    const user = item.user && typeof item.user === 'object' ? item.user : null;
+    const user = item.user && typeof item.user === 'object' ? stripAiToken(item.user) : null;
     const userDetail = item.userDetail && typeof item.userDetail === 'object'
-      ? item.userDetail
+      ? stripAiToken(item.userDetail)
       : null;
     const placement = extractStudentPlacement(userDetail);
     return {
@@ -413,30 +417,37 @@
     }
 
     await checkRelation(options.context);
+    const silent = options.context?.silent;
+    if (silent && !await isNonProductionAppSite(origin, options.context)) {
+      throw new Error('生产环境禁止自动刷新');
+    }
     const res = await fetch(url, {
       method: 'POST',
-      ...(options.context?.source === 'relations' ? { redirect: 'error' } : {}),
+      ...(silent || options.context?.source === 'relations' ? { redirect: 'error' } : {}),
       credentials: 'include',
       headers,
       body: JSON.stringify(body ?? {}),
     });
 
-    if (!res.ok) {
-      if (options.context?.source === 'relations') throw new Error('学生 APP 请求失败，HTTP ' + res.status);
-      let extra = '';
-      try {
-        extra = await res.text();
-      } catch (_) {}
-      throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + extra.slice(0, 200) : ''}`);
-    }
-
     const text = await res.text();
     await checkRelation(options.context);
-    try {
-      return text ? JSON.parse(text) : {};
-    } catch (_) {
-      return { _raw: text };
+    let response;
+    try { response = text ? JSON.parse(text) : {}; }
+    catch (_) { response = { _raw: text }; }
+
+    const detail = path === '/huayun-ai/app/user/detail';
+    if (silent && !detail) {
+      const failure = ns.tokenRefresh.loginFailure(response, res.status, text);
+      if (failure) throw Object.assign(new Error('学生 APP 登录验证失败'), failure);
     }
+    const authFailed = detail && ns.tokenRefresh?.isAuthFailureResponse(res.status, response, text);
+    if (!res.ok || authFailed) {
+      const message = options.context?.source === 'relations'
+        ? '学生 APP 请求失败，HTTP ' + res.status
+        : 'HTTP ' + res.status + ': ' + res.statusText + (text ? ' | ' + text.slice(0, 200) : '');
+      throw Object.assign(new Error(res.ok ? '用户详情登录已失效（401）' : message), { isAuthFailure: authFailed });
+    }
+    return response;
   }
 
   function extractErrorMessage(response) {
@@ -498,11 +509,10 @@
   function extractUserInfo(response) {
     if (!response || typeof response !== 'object') return null;
     const data = response.data ?? response.result ?? response;
-    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+    return data && typeof data === 'object' && !Array.isArray(data) ? stripAiToken(data) : null;
   }
 
-  function extractUserSummary(response) {
-    const data = response?.data;
+  function extractUserSummary(data) {
     if (!data || typeof data !== 'object') return null;
     return {
       userId: data.userId || '',
@@ -541,6 +551,19 @@
     return { siteUrl: finalSiteUrl, schools, defaultSchoolName: DEFAULT_SCHOOL_NAME };
   }
 
+  async function isNonProductionAppSite(siteUrl, context) {
+    if (context?.source === 'relations' &&
+        !await ns.tokenRefresh?.isNonProductionAdmin(context.scope, context.baseUrl)) return false;
+    return Boolean(await ns.tokenRefresh?.isNonProductionSiteUrl(siteUrl));
+  }
+
+  function isAppAuthFailureError(err) {
+    if (!err) return false;
+    if (err.isAuthFailure === true) return true;
+    const msg = String(err.message || '');
+    return /^HTTP 401\b/.test(msg) || /HTTP 401\b/.test(msg);
+  }
+
   async function fetchUserDetail(siteUrl, token, userInfo, context) {
     const detailId = String(userInfo?.studentId ?? userInfo?.id ?? '').trim();
     if (!detailId) {
@@ -558,6 +581,9 @@
         accept: '*/*',
       },
     );
+    if (!response || typeof response !== 'object' || response._raw != null) {
+      throw new Error('获取用户详情失败：非 JSON 响应');
+    }
     const responseCode = response?.code;
     if (
       response?.success === false ||
@@ -566,6 +592,61 @@
       throw new Error(extractErrorMessage(response) || '获取用户详情失败');
     }
     return response;
+  }
+
+  async function authenticateStudent({ siteUrl, account, password, tenantId, context, relation }) {
+    const captcha = await postJson(siteUrl, '/huayun-ai/app/auth/getCaptcha', {}, { context });
+    if (captcha && captcha.success === false) {
+      throw new Error(extractErrorMessage(captcha) || '获取验证码失败');
+    }
+
+    const ticket = extractTicket(captcha);
+    if (!ticket) {
+      throw new Error('getCaptcha 未返回 ticket');
+    }
+    const moveLength = extractMoveLength(captcha);
+    const captchaValidation = await postJson(
+      siteUrl,
+      `/huayun-ai/app/auth/getCaptcha?moveLength=${encodeURIComponent(moveLength)}&ticket=${encodeURIComponent(ticket)}`,
+      {
+        params: {
+          moveLength,
+          ticket: String(ticket),
+        },
+      },
+      { context },
+    );
+    if (captchaValidation && captchaValidation.success === false) {
+      throw new Error(extractErrorMessage(captchaValidation) || '验证码校验失败');
+    }
+
+    const passwordHash = await encryptPassword(password);
+
+    const loginRes = await postJson(siteUrl, '/huayun-ai/app/auth/studentLogin', {
+      account,
+      password: passwordHash,
+      tenantId,
+      moveLength,
+      ticket: String(ticket),
+    }, { context });
+
+    if (loginRes?.success === false || (relation && loginRes?.code != null && ![0, 200].includes(Number(loginRes.code)))) {
+      const error = new Error(extractErrorMessage(loginRes) || '登录失败');
+      error.authRejected = true;
+      throw error;
+    }
+
+    const token = extractAccessToken(loginRes);
+    if (!token) {
+      throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 token');
+    }
+
+    const userInfo = extractUserInfo(loginRes);
+    if (!userInfo) {
+      throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 userInfo');
+    }
+    const user = extractUserSummary(userInfo);
+    return { captcha, captchaValidation, loginRes, token, userInfo, user };
   }
 
   // APP 一键登录：验证码 → studentLogin → user/detail
@@ -597,56 +678,37 @@
       password: finalPassword,
     }, context);
 
-    const captcha = await postJson(finalSiteUrl, '/huayun-ai/app/auth/getCaptcha', {}, { context });
-    if (captcha && captcha.success === false) {
-      throw new Error(extractErrorMessage(captcha) || '获取验证码失败');
-    }
-
-    const ticket = extractTicket(captcha);
-    if (!ticket) {
-      throw new Error('getCaptcha 未返回 ticket');
-    }
-    const moveLength = extractMoveLength(captcha);
-    const captchaValidation = await postJson(
-      finalSiteUrl,
-      `/huayun-ai/app/auth/getCaptcha?moveLength=${encodeURIComponent(moveLength)}&ticket=${encodeURIComponent(ticket)}`,
-      {
-        params: {
-          moveLength,
-          ticket: String(ticket),
-        },
-      },
-      { context },
-    );
-    if (captchaValidation && captchaValidation.success === false) {
-      throw new Error(extractErrorMessage(captchaValidation) || '验证码校验失败');
-    }
-
-    const passwordHash = await encryptPassword(finalPassword);
-
-    const loginRes = await postJson(finalSiteUrl, '/huayun-ai/app/auth/studentLogin', {
+    let auth = await authenticateStudent({
+      siteUrl: finalSiteUrl,
       account: finalAccount,
-      password: passwordHash,
+      password: finalPassword,
       tenantId: finalTenantId,
-      moveLength,
-      ticket: String(ticket),
-    }, { context });
+      context,
+      relation,
+    });
 
-    if (loginRes?.success === false || (relation && loginRes?.code != null && ![0, 200].includes(Number(loginRes.code)))) {
-      throw new Error(extractErrorMessage(loginRes) || '登录失败');
+    let userDetail;
+    try {
+      userDetail = await fetchUserDetail(finalSiteUrl, auth.token, auth.userInfo, context);
+    } catch (err) {
+      // 仅在非生产环境且 fetchUserDetail 明确遭遇 401/失效时静默重试 1 次；正常 200 零额外请求。
+      if (isAppAuthFailureError(err) && await isNonProductionAppSite(finalSiteUrl, context)) {
+        const retryContext = { ...context, silent: true };
+        auth = await authenticateStudent({
+          siteUrl: finalSiteUrl,
+          account: finalAccount,
+          password: finalPassword,
+          tenantId: finalTenantId,
+          context: retryContext,
+          relation,
+        });
+        userDetail = await fetchUserDetail(finalSiteUrl, auth.token, auth.userInfo, retryContext);
+      } else {
+        throw err;
+      }
     }
 
-    const token = extractAccessToken(loginRes);
-    if (!token) {
-      throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 token');
-    }
-
-    const userInfo = extractUserInfo(loginRes);
-    if (!userInfo) {
-      throw new Error(extractErrorMessage(loginRes) || '登录接口未返回 userInfo');
-    }
-    const user = extractUserSummary(loginRes);
-    const userDetail = await fetchUserDetail(finalSiteUrl, token, userInfo, context);
+    const { token, user, userInfo, loginRes, captcha, captchaValidation } = auth;
     const placement = extractStudentPlacement(userDetail);
     if (relation) {
       const detail = userDetail?.data ?? userDetail?.result ?? userDetail;
@@ -675,6 +737,321 @@
       captcha,
       captchaValidation,
     };
+  }
+
+  function readStorageLocal(keys) {
+    if (!hasChromeStorage()) return Promise.resolve({});
+    return new Promise((resolve, reject) => {
+      try {
+        let settled = false;
+        const finish = (items) => {
+          if (settled) return;
+          settled = true;
+          resolve(items && typeof items === 'object' ? items : {});
+        };
+        const maybePromise = chrome.storage.local.get(keys, (items) => {
+          if (chrome.runtime?.lastError) {
+            if (!settled) {
+              settled = true;
+              reject(new Error(chrome.runtime.lastError.message));
+            }
+            return;
+          }
+          finish(items);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function writeStorageLocal(values) {
+    if (!hasChromeStorage()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      try {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const maybePromise = chrome.storage.local.set(values, () => {
+          if (chrome.runtime?.lastError) {
+            if (!settled) {
+              settled = true;
+              reject(new Error(chrome.runtime.lastError.message));
+            }
+            return;
+          }
+          finish();
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function resolveStoredTenantId(tokenState, historyRecords, siteUrl, account) {
+    const direct = String(
+      tokenState?.user?.tenantId ??
+      tokenState?.userDetail?.data?.tenantId ??
+      tokenState?.userDetail?.result?.tenantId ??
+      tokenState?.userDetail?.tenantId ??
+      '',
+    ).trim();
+    if (direct) return direct;
+    if (Array.isArray(historyRecords)) {
+      const matched = historyRecords.find((item) => (
+        item &&
+        normalizeSiteUrl(item.siteUrl) === siteUrl &&
+        String(item.account || '').trim() === account &&
+        String(item.tenantId || '').trim()
+      ));
+      if (matched) return String(matched.tenantId).trim();
+    }
+    return '';
+  }
+
+  // 仅供非生产环境保活巡检使用：只更新存储态的 appLoginToken / relations:appLoginToken，
+  // 绝不注入页面、绝不打开/跳转标签页、绝不修改 appLoginHistory 或 appLoginCredentials。
+  async function silentRefreshStoredToken(options = {}) {
+    if (!hasChromeStorage()) return { ok: false, reason: 'unavailable' };
+    const relation = options.source === 'relations';
+
+    if (relation) {
+      const common = globalThis.InternalDevToolkit;
+      const env = common?.adminEnvironment;
+      if (!env || !options.scope || options.scope.environment !== 'test') {
+        return { ok: false, reason: 'production' };
+      }
+      let active;
+      try {
+        active = await env.capture({
+          scope: options.scope,
+          sessionId: options.adminSessionId ?? options.sessionId,
+          baseUrl: options.baseUrl,
+        });
+      } catch (err) {
+        return { ok: false, reason: 'context-changed', error: err?.message || String(err) };
+      }
+      if (!await isNonProductionAppSite(active.baseUrl, { source: 'relations', scope: active.scope, baseUrl: active.baseUrl })) {
+        return { ok: false, reason: 'production' };
+      }
+
+      const credKey = env.key('relations:' + CRED_KEY, active.scope);
+      const tokenKey = env.key('relations:' + TOKEN_KEY, active.scope);
+      const historyKey = env.key('relations:' + HISTORY_KEY, active.scope);
+      const items = await readStorageLocal([credKey, tokenKey, historyKey]);
+      const storedCreds = normalizeCreds(items[credKey] || {});
+      const storedToken = normalizeToken(items[tokenKey] || {});
+      const storedHistory = Array.isArray(items[historyKey]) ? items[historyKey] : [];
+
+      if (!storedToken.token) return { ok: false, reason: 'no-token' };
+      if (storedToken.manual === true) return { ok: false, reason: 'manual-token' };
+      if (!storedCreds.siteUrl || !storedCreds.account || !storedCreds.password) {
+        return { ok: false, reason: 'no-credentials' };
+      }
+      if (!await isNonProductionAppSite(storedCreds.siteUrl, { source: 'relations', scope: active.scope, baseUrl: active.baseUrl })) {
+        return { ok: false, reason: 'production' };
+      }
+      if (storedToken.siteUrl && storedToken.siteUrl !== storedCreds.siteUrl) {
+        return { ok: false, reason: 'no-credentials' };
+      }
+      if (storedToken.account && storedToken.account !== storedCreds.account) {
+        return { ok: false, reason: 'no-credentials' };
+      }
+      const tenantId = resolveStoredTenantId(storedToken, storedHistory, storedCreds.siteUrl, storedCreds.account);
+      if (!tenantId) return { ok: false, reason: 'missing-tenant' };
+
+      const snapshot = {
+        siteUrl: storedCreds.siteUrl,
+        account: storedCreds.account,
+        password: storedCreds.password,
+        token: storedToken.token,
+        updatedAt: storedToken.updatedAt,
+      };
+      const reqContext = {
+        source: 'relations', scope: active.scope, adminSessionId: active.sessionId, baseUrl: active.baseUrl, silent: true,
+      };
+
+      try {
+        let auth = await authenticateStudent({
+          siteUrl: storedCreds.siteUrl,
+          account: storedCreds.account,
+          password: storedCreds.password,
+          tenantId,
+          context: reqContext,
+          relation: true,
+        });
+        let userDetail;
+        try {
+          userDetail = await fetchUserDetail(storedCreds.siteUrl, auth.token, auth.userInfo, reqContext);
+        } catch (err) {
+          if (isAppAuthFailureError(err)) {
+            auth = await authenticateStudent({
+              siteUrl: storedCreds.siteUrl,
+              account: storedCreds.account,
+              password: storedCreds.password,
+              tenantId,
+              context: reqContext,
+              relation: true,
+            });
+            userDetail = await fetchUserDetail(storedCreds.siteUrl, auth.token, auth.userInfo, reqContext);
+          } else {
+            throw err;
+          }
+        }
+
+        const commit = async () => {
+          await env.capture({ scope: active.scope, sessionId: active.sessionId, baseUrl: active.baseUrl });
+          const latest = await readStorageLocal([credKey, tokenKey]);
+          const latestCreds = normalizeCreds(latest[credKey] || {});
+          const latestToken = normalizeToken(latest[tokenKey] || {});
+          if (
+            latestCreds.siteUrl !== snapshot.siteUrl ||
+            latestCreds.account !== snapshot.account ||
+            latestCreds.password !== snapshot.password ||
+            latestToken.token !== snapshot.token ||
+            latestToken.updatedAt !== snapshot.updatedAt
+          ) {
+            return { ok: false, reason: 'storage-changed' };
+          }
+          const nextTokenState = normalizeToken({
+            token: auth.token,
+            user: auth.userInfo,
+            userDetail,
+            updatedAt: Date.now(),
+          });
+          await writeStorageLocal({ [tokenKey]: nextTokenState });
+          return {
+            ok: true,
+            token: nextTokenState.token,
+            user: nextTokenState.user,
+            userDetail: nextTokenState.userDetail,
+            siteUrl: storedCreds.siteUrl,
+            account: storedCreds.account,
+          };
+        };
+        return env.exclusive ? env.exclusive(commit) : commit();
+      } catch (err) {
+        return {
+          ok: false,
+          reason: err?.requiresVerification ? 'requires-verification' : err?.authRejected ? 'auth-rejected' : 'refresh-failed',
+          requiresVerification: Boolean(err?.requiresVerification),
+          authRejected: Boolean(err?.authRejected),
+          error: err?.message || String(err),
+        };
+      }
+    }
+
+    // 独立 APP 页静默保活
+    const creds = await getCredentials({ storedOnly: true });
+    const tokenState = await getToken();
+    if (!tokenState.token) return { ok: false, reason: 'no-token' };
+    if (tokenState.manual === true) return { ok: false, reason: 'manual-token' };
+    if (!creds.siteUrl || !creds.account || !creds.password) {
+      return { ok: false, reason: 'no-credentials' };
+    }
+    if (!await isNonProductionAppSite(creds.siteUrl)) {
+      return { ok: false, reason: 'production' };
+    }
+    if (tokenState.siteUrl && tokenState.siteUrl !== creds.siteUrl) {
+      return { ok: false, reason: 'no-credentials' };
+    }
+    if (tokenState.account && tokenState.account !== creds.account) {
+      return { ok: false, reason: 'no-credentials' };
+    }
+    const historyRecords = await getHistory().catch(() => []);
+    const tenantId = resolveStoredTenantId(tokenState, historyRecords, creds.siteUrl, creds.account);
+    if (!tenantId) return { ok: false, reason: 'missing-tenant' };
+
+    const snapshot = {
+      siteUrl: creds.siteUrl,
+      account: creds.account,
+      password: creds.password,
+      token: tokenState.token,
+      updatedAt: tokenState.updatedAt,
+    };
+
+    try {
+      let auth = await authenticateStudent({
+        siteUrl: creds.siteUrl,
+        account: creds.account,
+        password: creds.password,
+        tenantId,
+        context: { silent: true },
+        relation: false,
+      });
+      let userDetail;
+      try {
+        userDetail = await fetchUserDetail(creds.siteUrl, auth.token, auth.userInfo, { silent: true });
+      } catch (err) {
+        if (isAppAuthFailureError(err)) {
+          auth = await authenticateStudent({
+            siteUrl: creds.siteUrl,
+            account: creds.account,
+            password: creds.password,
+            tenantId,
+            context: { silent: true },
+            relation: false,
+          });
+          userDetail = await fetchUserDetail(creds.siteUrl, auth.token, auth.userInfo, { silent: true });
+        } else {
+          throw err;
+        }
+      }
+
+      const latestCreds = await getCredentials({ storedOnly: true });
+      const latestToken = await getToken();
+      if (
+        latestCreds.siteUrl !== snapshot.siteUrl ||
+        latestCreds.account !== snapshot.account ||
+        latestCreds.password !== snapshot.password ||
+        latestToken.token !== snapshot.token ||
+        latestToken.updatedAt !== snapshot.updatedAt ||
+        (latestToken.siteUrl && latestToken.siteUrl !== snapshot.siteUrl) ||
+        (latestToken.account && latestToken.account !== snapshot.account)
+      ) {
+        return { ok: false, reason: 'storage-changed' };
+      }
+
+      const saved = await saveToken(auth.token, auth.userInfo, userDetail, {
+        siteUrl: creds.siteUrl,
+        account: creds.account,
+      });
+      return {
+        ok: true,
+        token: saved.token,
+        user: saved.user,
+        userDetail: saved.userDetail,
+        siteUrl: creds.siteUrl,
+        account: creds.account,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err?.requiresVerification ? 'requires-verification' : err?.authRejected ? 'auth-rejected' : 'refresh-failed',
+        requiresVerification: Boolean(err?.requiresVerification),
+        authRejected: Boolean(err?.authRejected),
+        error: err?.message || String(err),
+      };
+    }
   }
 
   function queryTabs(queryInfo) {
@@ -817,6 +1194,7 @@
     deleteHistory,
     listSchools,
     doLogin,
+    silentRefreshStoredToken,
     findSiteTab,
     injectSiteSessionAndNavigateToRoot,
     loginAndInject,

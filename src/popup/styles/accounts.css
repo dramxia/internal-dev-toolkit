@@ -153,13 +153,51 @@
   opacity: 1;
   cursor: wait;
 }
-#appHistoryFilters select { min-width: 0; min-height: 31px; font-size: 11.5px; text-overflow: ellipsis; }
 #appHistoryPager select {
-  font-family: var(--mono);
-  background: transparent;
-  border: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  height: 28px;
   min-height: 28px;
+  max-width: 100%;
+  padding: 0 22px 0 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background-color: var(--subtle);
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 7px center;
+  background-size: 11px 11px;
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
+  transition: background-color 150ms var(--ease-silk), border-color 150ms var(--ease-silk),
+    box-shadow 150ms var(--ease-silk), color 150ms var(--ease-silk);
+}
+#appHistoryPager select:hover:not(:disabled):not(:focus) {
+  background-color: var(--subtle-hover);
+  border-color: var(--hair-2);
+  color: var(--ink);
+  background-image: var(--select-arrow-hover);
+}
+#appHistoryPager select:focus {
+  outline: none;
+  border: 1.25px solid transparent;
+  color: var(--ink);
+  background:
+    var(--select-arrow-hover) right 7px center / 11px 11px no-repeat,
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    var(--aura-grad) border-box;
+  box-shadow: var(--aura-glow);
+}
+#appHistoryPager select:disabled {
+  opacity: 1;
+  color: var(--muted);
+  background-image: var(--select-arrow-disabled);
+  cursor: not-allowed;
 }
 #otherTeacherLoadMore { margin-top: 8px; }
 #otherLoginSection.show-teachers .section-content > :not(#otherTeacherSection),
@@ -172,6 +210,47 @@
 }
 
 /* 学校联想保留输入框焦点，以方向键选择、回车确认。 */
+#appSchoolSearch {
+  padding-right: 28px;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px 12px;
+}
+#appSchoolSearch:hover:not(:disabled):not(:focus) {
+  border-color: #C7C4BE;
+  background-image: var(--select-arrow-hover);
+}
+#appSchoolSearch[aria-expanded="true"] {
+  background-image: var(--select-arrow-up);
+}
+#appSchoolSearch[aria-expanded="true"]:hover:not(:disabled):not(:focus) {
+  border-color: #C7C4BE;
+  background-image: var(--select-arrow-up-hover);
+}
+#appSchoolSearch:focus {
+  outline: none;
+  border: 1.25px solid transparent;
+  background:
+    var(--select-arrow-hover) right 9px center / 12px 12px no-repeat,
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    var(--aura-grad) border-box;
+  box-shadow: var(--aura-glow);
+}
+#appSchoolSearch[aria-expanded="true"]:focus {
+  background:
+    var(--select-arrow-up-hover) right 9px center / 12px 12px no-repeat,
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    var(--aura-grad) border-box;
+}
+#appSchoolSearch:disabled {
+  opacity: 1;
+  background-color: var(--subtle);
+  border-color: var(--hair);
+  color: var(--muted);
+  background-image: var(--select-arrow-disabled);
+  cursor: not-allowed;
+}
 #appSchoolList, #appSchoolEmpty {
   margin-top: 5px;
   border: 1px solid var(--hair-2);

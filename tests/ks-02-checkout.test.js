@@ -1,6 +1,7 @@
+const { deploy, oneClick, verifyCandidate } = require('./ks-result-fixture.test')
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { fixture, Server, target, serviceId, expected } = require('./ks-02-fixture')
+const { fixture, Server, target, serviceId, expected, replaceOnce } = require('./ks-02-fixture')
 const pack = { ids: [serviceId], branch: 'release', target: 'package' }
 const pre = { ids: [serviceId], branch: 'develop', target: 'pre' }
 const right = 'https://git.invalid/ai/api.git'
@@ -11,7 +12,7 @@ const switched = '+ ' + checkout + '\n+ ' + head + '\n' + wrong
 
 async function setup(step) {
   const s = new Server()
-  if (step) s.file = s.file.replace('stages {', "stages {\nstage('拉取代码') { steps { " + step + ' } }')
+  if (step) s.file = replaceOnce(s.legacy().file, 'stages {', "stages {\nstage('拉取代码') { steps { " + step + ' } }')
   const f = await fixture(s)
   await f.ok('sync')
   return f
@@ -40,7 +41,8 @@ for (const [label, step] of [
   test(label + ' 在关联测试与提交前均拒绝', async () => {
     const f = await setup(step)
     await assert.rejects(f.ks.preparePre({ ...target, expectedCommit: undefined }), /检出/)
-    await assert.rejects(f.ks.preparePre(target), /检出/)
+    await assert.rejects(f.ks.preparePre({ ...target, verifyOnly: true, policySignature: 'invalid' }), /检出/)
+    await assert.rejects(f.ks.preparePre(target), /锁版/)
     assert.equal((await f.ok('preview', pre)).token, '')
     assert.equal(f.server.posts.length, 0)
   })
@@ -61,7 +63,7 @@ test('R04 R05 允许同源、参数化检出，忽略注释和 echo 中的示例
     "sh 'git clone --depth=1 --branch develop " + right + " .'",
   ]) {
     const f = await setup(step)
-    await f.ks.submitPre(await f.ks.preparePre(target), 'job-good')
+    await oneClick(f)
     assert.equal((await f.done()).phase, 'success', step)
   }
 })
@@ -91,11 +93,12 @@ for (const [label, command, packaging = false, step] of [
   test(label + ' 使切换前的检出证据失效', async () => {
     const f = await setup(step)
     const log = f.server.log.bind(f.server)
-    f.server.log = (r) => log(r).replace('[Pipeline]', command + '\n[Pipeline]')
+    f.server.log = (r) => replaceOnce(log(r), '[Pipeline]', command + '\n[Pipeline]')
     if (packaging) {
       const { token } = await f.ok('preview', pack)
       await f.ok('submit', { token })
-    } else await f.ks.submitPre(await f.ks.preparePre(target), 'job-change')
+    } else if (step || label === 'X01 一键完整路径') await oneClick(f)
+    else await deploy(f)
     const t = await f.done()
     assert.equal(t.phase, 'unverified')
     assert.notEqual(t.checkedOutCommit, expected)
@@ -103,7 +106,7 @@ for (const [label, command, packaging = false, step] of [
     if (packaging) {
       const detail = await f.ok('packageHistory', { id: serviceId, runName: t.run.runName })
       assert.notEqual(detail.run.verification.status, 'complete')
-      assert.equal((await f.ok('preview', pack)).items[0].reusable, undefined)
+      assert.notEqual((await verifyCandidate(f, pack)).verification.status, 'complete')
     }
     assert.equal(f.server.posts.length, 1)
   })
@@ -113,8 +116,8 @@ test('R06 同版本 Jenkins 检出和只读查询不妨碍正常上线', async (
   const f = await setup()
   const log = f.server.log.bind(f.server)
   const steps = '> git checkout -f ' + expected + ' # timeout=10\nHEAD is now at aaaaaaa same\n+ git --no-pager log -1'
-  f.server.log = (r) => log(r).replace('[Pipeline]', steps + '\n[Pipeline]')
-  await f.ks.submitPre(await f.ks.preparePre(target), 'job-read')
+  f.server.log = (r) => replaceOnce(log(r), '[Pipeline]', steps + '\n[Pipeline]')
+  await deploy(f)
   assert.equal((await f.done()).phase, 'success')
 })
 
@@ -133,7 +136,7 @@ test('X01 Y02 同仓库检出后读到完整版本，允许正常预发布', asy
       const initial = usesDefault ? original.slice(0, original.indexOf('[Pipeline]')) : ''
       return initial + '+ ' + script.replaceAll('\n', '\n+ ') + '\n+ ' + head + '\n' + expected + '\n' + build
     }
-    await f.ks.submitPre(await f.ks.preparePre(target), 'job-proof')
+    await oneClick(f)
     const task = await f.done()
     assert.equal(task.phase, 'success', script)
     assert.equal(task.checkedOutCommit, expected)
@@ -155,13 +158,17 @@ test('X01 只读参数中的 Git 命令名和推送后的读回不改变构建�
     '+ git rev-parse --short HEAD',
     expected.slice(0, 7),
   ]
-  f.server.log = (r) => log(r).replace('[Pipeline]', reads.join('\n') + '\n[Pipeline]')
-    .replace('Finished:', '+ ' + head + '\n' + wrong + '\nFinished:')
+  f.server.log = (r) => {
+    const traced = replaceOnce(log(r), '[Pipeline]', reads.join('\n') + '\n[Pipeline]')
+    return replaceOnce(traced, 'Finished:', '+ ' + head + '\n' + wrong + '\nFinished:')
+  }
   await f.ok('submit', { token: (await f.ok('preview', pack)).token })
   const task = await f.done()
   assert.equal(task.phase, 'success')
   assert.equal(task.checkedOutCommit, expected)
-  assert.equal((await f.ok('preview', pack)).items[0].reusable.commit, expected)
+  const { verification } = await verifyCandidate(f, pack)
+  assert.equal(verification.status, 'complete')
+  assert.equal(verification.checkedOutCommit, expected)
 })
 
 test('X01 浅克隆后只读短号或先切到其他提交再切回，均无唯一可复用的版本', async () => {
@@ -171,11 +178,13 @@ test('X01 浅克隆后只读短号或先切到其他提交再切回，均无唯�
   ]) {
     const f = await setup()
     const log = f.server.log.bind(f.server)
-    f.server.log = (r) => log(r).replace(/^.*\n.*\n/, '+ git clone --depth=1 -b release ' + right + ' .\n' + evidence + '\n')
+    f.server.log = (r) => replaceOnce(log(r),
+      'Cloning repository ' + right + '\nChecking out Revision ' + expected + ' (origin/release)\n',
+      '+ git clone --depth=1 -b release ' + right + ' .\n' + evidence + '\n')
     await f.ok('submit', { token: (await f.ok('preview', pack)).token })
     const task = await f.done()
     assert.equal(task.phase, 'unverified')
-    assert.equal((await f.ok('preview', pack)).items[0].reusable, undefined)
+    assert.notEqual((await verifyCandidate(f, pack)).verification.status, 'complete')
     assert.equal(f.server.posts.length, 1)
   }
 })

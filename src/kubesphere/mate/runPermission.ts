@@ -10,7 +10,6 @@ export type RunPermission =
   | 'pipeline'
   | 'project'
   | 'workspace'
-  | 'page'
   | 'unconfirmed'
   | 'session'
   | 'restricted'
@@ -102,8 +101,7 @@ export async function probeRunPermission(
     if (Date.now() >= until || reply.status === 408 || reply.issue === 'timeout') return 'timeout'
     if (reply.status === 401 || reply.authFailure) return 'session'
     if (reply.status === 403) return 'restricted'
-    // 旧控制台未提供接口时才走兼容路径，接口异常不能触发另一种提交。
-    if (reply.status === 404 || reply.status === 405) return 'page'
+    if (reply.status === 404 || reply.status === 405) return 'unconfirmed'
     if (reply.status !== 200) return 'unavailable'
   }
   const identity = await read('/oauth/userinfo')
@@ -126,7 +124,7 @@ export async function probeRunPermission(
   for (let page = 1; ; page++) {
     const directory = await read(directoryPath(service) + '?page=' + page + '&limit=' + POLICY.pageSize)
     const directoryError = failure(directory)
-    if (directoryError) return directoryError === 'page' ? 'unconfirmed' : directoryError
+    if (directoryError) return directoryError
     const { items, totalItems } = object(directory.data)
     if (!Array.isArray(items) || !items.length || items.length > POLICY.pageSize) return 'unconfirmed'
     for (const item of items) {
@@ -152,7 +150,7 @@ export async function probeRunPermission(
     `/kapis/iam.kubesphere.io/v1alpha2/workspaces/${service.workspace}/workspacemembers/${user}/workspaceroles`,
   )
   const parentError = failure(parent)
-  if (parentError) return parentError === 'page' ? 'unconfirmed' : parentError
+  if (parentError) return parentError
   if (!Array.isArray(parent.data)) return 'unconfirmed'
   return allowsCreation(parent.data, service) ? 'workspace' : 'unconfirmed'
 }

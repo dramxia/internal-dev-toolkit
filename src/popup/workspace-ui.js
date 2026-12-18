@@ -117,11 +117,20 @@
     return result;
   }
 
-  function selectInitialWorkspace(items, currentProjectId, storedWorkspaceId) {
+  function selectInitialWorkspace(items, currentProjectId, storedWorkspaceId, hash) {
     const source = Array.isArray(items) ? items : [];
+    if (isServiceRoute(hash)) {
+      const service = source.find((item) => item.workspaceId === 'global:service');
+      if (service) return service;
+    }
     const stored = source.find((item) => item.workspaceId === storedWorkspaceId) || null;
     if (stored) return stored;
     return source.find((item) => item.projectId === currentProjectId) || source[0] || null;
+  }
+
+  // 与服务面板的运行和请求入口保持一致。这里只判断入口，目标编号交给面板解码。
+  function isServiceRoute(hash) {
+    return /^#service-watch\/[a-f0-9-]{36}$/.test(hash) || /^#service-runs(?:\/[^/]+)?$/.test(hash) || /^#service-lookup\/[a-f0-9]{24}$/.test(hash);
   }
 
   function registerFeatureLifecycle(feature, lifecycle) {
@@ -149,7 +158,7 @@
 
   function warmInactiveFeatures(activeFeature) {
     const queue = [...new Set(definitions.map((item) => item.feature))]
-      .filter((feature) => feature !== activeFeature);
+      .filter((feature) => feature !== activeFeature && feature !== 'service');
     const scheduleNext = () => {
       if (!queue.length) return;
       const run = () => {
@@ -506,6 +515,10 @@
     if (!workspace) return false;
     const main = $('workspaceMain');
     if (activeWorkspace && main) workspaceScroll.set(activeWorkspace.workspaceId, panelScroll());
+    // 离开运行中心后，刷新或再次点击同一条通知都应以当前页面为准。
+    if (activeWorkspace?.feature === 'service' && workspace.feature !== 'service' && isServiceRoute(location.hash)) {
+      history.replaceState(history.state, '', location.pathname + location.search);
+    }
     if (activeWorkspace?.feature !== workspace.feature) featureLifecycles.get(activeWorkspace?.feature)?.deactivate?.();
     ns.ui?.closeActionMenu?.(false);
     ns.userCard?.closeMenu();
@@ -731,6 +744,11 @@
   function bindShell() {
     if (shellBound) return;
     shellBound = true;
+    window.addEventListener('hashchange', () => {
+      if (activeWorkspace && activeWorkspace.feature !== 'service' && isServiceRoute(location.hash)) {
+        switchWorkspace('global:service');
+      }
+    });
     new MutationObserver(syncHeader).observe($('startupStatus'), { childList: true });
     const quickHeader = $('quickLoginHeader');
     new MutationObserver(() => {
@@ -801,11 +819,12 @@
     try {
       storedWorkspaceId = await readStoredWorkspace();
     } catch (_) {}
-    const workspace = selectInitialWorkspace(definitions, currentProjectId,
-      globalThis.location?.hash === '#service-runs' ? 'global:service' : storedWorkspaceId);
+    const workspace = selectInitialWorkspace(definitions, currentProjectId, storedWorkspaceId, globalThis.location?.hash);
     renderDock();
     createUtilityScreens();
     bindShell();
+    // 只登记当前窗口。进入服务工作区后才加载界面并读取请求摘要。
+    ns.serviceLoader?.listen?.();
     $('startupStatus').hidden = true;
     // 连接完成时装好来源页，已打开的设置和当前焦点保持原样。
     commitWorkspace(workspace, { transition: false });

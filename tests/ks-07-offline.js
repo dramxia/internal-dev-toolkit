@@ -10,6 +10,7 @@ const os = require('node:os')
 const path = require('node:path')
 const run = require('node:util').promisify(execFile)
 const { chromium } = require('@playwright/test')
+const { aggregate } = require('./helpers/ks-storage')
 const root = path.resolve(__dirname, '..')
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 
@@ -23,7 +24,8 @@ async function snapshot(t) {
   const ignored = new Set(['.git', '.orca', 'dist', 'test-results', 'node_modules'])
   const inputs = ['src', 'scripts', 'devtools', 'docs', 'icons', 'native-host', 'devtools.html',
     'devtools.js', 'popup.html', 'styles.css', 'README.md', 'THIRD_PARTY_NOTICES.md', 'package.json',
-    'pnpm-lock.yaml', 'tests/ks-02-fixture.js', 'tests/ks-07-offline.js', 'tests/ks-07-extension.test.js']
+    'pnpm-lock.yaml', 'tests/helpers/ks-storage.js', 'tests/ks-02-fixture.js', 'tests/ks-07-offline.js', 'tests/ks-07-extension.test.js',
+    'tests/ks-07-review.test.js']
   const hashes = new Map()
   const hashList = list => sha(list.map(file => hashes.get(file) + '  ' + file + '\n').join(''))
   t.after(async () => {
@@ -107,7 +109,9 @@ function sandbox(origin) {
   globalThis.fetch = async (url, init = {}) => {
     if (String(url).startsWith(chrome.runtime.getURL(''))) return local(url, init)
     if (new URL(url).origin !== origin || !['GET', 'POST'].includes(init.method)) {
-      blocked.push('fetch')
+      // 只标出已知的离线登录页初始化，其余被拒请求不保留地址或请求内容。
+      blocked.push(init.method === 'POST' && String(url) === 'http://localhost:5173/huayun-ai/client/tenant/educationList'
+        ? 'APP_LIST_SCHOOLS' : 'fetch')
       throw Error('非测试请求')
     }
     const { method, body, credentials } = init
@@ -130,7 +134,8 @@ function sandbox(origin) {
   chrome.tabs.create = async () => { blocked.push('tabs.create'); throw Error('测试禁止打开其他页面') }
   chrome.notifications.create = async (id, value) => { notices.push({ id, title: value.title }); return id }
   chrome.runtime.onMessage.addListener(({ ks, payload }, sender) => {
-    if (ks) messages.push({ ks, url: sender.url, keys: Object.keys(payload || {}), jobId: payload?.jobId })
+    if (ks) messages.push({ ks, url: sender.url, keys: Object.keys(payload || {}), jobId: payload?.jobId,
+      compareOnly: payload?.compareOnly, section: ks === 'diagnose' ? payload.section : undefined })
     return false
   })
 }
@@ -157,7 +162,11 @@ async function browser(copy, handle) {
   await context.route(/^https?:/, route => { errors.push('外部页面请求'); return route.abort() })
   const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', { timeout: 10000 })
   const url = new URL('popup.html', worker.url()).href
-  const storage = () => worker.evaluate(() => chrome.storage.local.get(['ksRelease', 'mate']))
+  const storage = async () => aggregate(await worker.evaluate(async () => {
+    const raw = await chrome.storage.local.get(null)
+    return Object.fromEntries(Object.entries(raw).filter(([k]) =>
+      k.startsWith('ks.') || k === 'mate' || k === 'ksRelease'))
+  }))
   const trace = () => worker.evaluate(() => {
     const { messages, notices, blocked } = globalThis.ksOffline
     return { messages, notices, blocked }
@@ -284,13 +293,18 @@ async function repository({ home, env, dist, api }) {
   const actions = []
   const infos = new Map()
   const hostPushes = []
-  let dshCalls = 0
+  let dshCalls = 0, failRemoval = false
   function execute(file, args, opts) {
     if (file === '/usr/bin/osascript') {
       assert.match(args[1], /choose folder/)
       return Promise.resolve({ stdout: repo + '/\n' })
     }
     assert.ok(realpathSync(opts.cwd).startsWith(home + '/') && [dsh, '/usr/bin/git'].includes(file))
+    // 只在指定用例中拒绝一次自动移除工作树，后续手动清理仍须经过真实辅助程序与沙箱。
+    if (failRemoval && file === '/usr/bin/git' && args.includes('worktree') && args.includes('remove')) {
+      failRemoval = false
+      throw Error('模拟工作树移除失败')
+    }
     if (file === dsh) {
       dshCalls++
       assert.notEqual(opts.cwd, repo)
@@ -316,7 +330,10 @@ async function repository({ home, env, dist, api }) {
   const host = createHost({ installation: { dataDir }, environment, platform: 'darwin', run: execute })
   async function native(data) {
     const { id, action } = data
-    assert.ok(['status', 'ksChoose', 'ksInspect', 'ksCommit', 'ksMerge', 'ksVerify'].includes(action))
+    assert.ok([
+      'status', 'ksChoose', 'ksInspect', 'ksCommit', 'ksMerge', 'ksVerify',
+      'ksListGrants', 'ksConfirmGrant', 'ksRevokeGrant', 'ksListResidues', 'ksCleanResidue', 'ksImpact',
+    ].includes(action))
     actions.push(data)
     try {
       const result = await host.handle(data)
@@ -338,11 +355,32 @@ async function repository({ home, env, dist, api }) {
     assert.ok(!(await fs.readdir(home)).some(n => n.startsWith('idt-release-')))
     assert.ok(!(await fs.readdir(path.join(dataDir, 'git-projects'))).some(n => n.endsWith('.lock')))
   }
-  return { native, actions, infos, repo, branch, target, start, prior, ahead, tip, git, stage, enableFakeDsh,
+  async function grant(id) {
+    assert.match(id, /^[0-9a-f]{64}$/)
+    const name = path.join(dataDir, 'git-projects', id)
+    try {
+      const { record } = JSON.parse(await fs.readFile(name, 'utf8'))
+      assert.equal(record.root, repo)
+      return record
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+  return { native, grant, actions, infos, repo, branch, target, start, prior, ahead, tip, git, stage, enableFakeDsh,
     continueEditing, unchanged, pushes, hostPushes,
     relayCommit: async () => (await fs.readFile(path.join(home, 'relay-commit'), 'utf8')).trim(),
     count: name => actions.filter(a => a.action === name).length,
-    dshCount: () => dshCalls }
+    failNextRemoval() { failRemoval = true }, dshCount: () => dshCalls }
 }
 
-module.exports = { snapshot, browser, repository }
+async function platform(server, data) {
+  try {
+    const result = await server.fetch(data.url, data)
+    return { status: result.status, headers: Object.fromEntries(result.headers), body: await result.text() }
+  } catch (error) {
+    if (data.method === 'POST' && server.dropReply && error.message === 'network failure') return { offline: true }
+    throw error
+  }
+}
+
+module.exports = { snapshot, browser, repository, platform }

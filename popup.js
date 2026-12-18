@@ -212,13 +212,82 @@ if (typeof module !== 'undefined' && module.exports) {
     return project?.adminEnvironments?.[scope.environment] || project?.baseUrl || '';
   }
 
-  function environmentFor(baseUrl, projectId) {
-    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
-    const origin = new URL(baseUrl).origin;
-    return environments.find((name) => addresses?.[name] && new URL(addresses[name]).origin === origin);
+  // URL 已消去 HTTP/HTTPS 默认端口。根点只影响写法，不改变站点归属。
+  function normalizeOrigin(value) {
+    try {
+      const url = new URL(value);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+      const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+      return host ? url.protocol + '//' + host + (url.port ? ':' + url.port : '') : '';
+    } catch (_) { return ''; }
   }
 
-  // 默认后台域名有明确归属，自定义域名可以由用户指定。
+  const productionKey = name => /^customBaseUrl:.+:production$/.test(name);
+  const customProduction = new Map();
+  function updateProduction(name, value) {
+    const origin = normalizeOrigin(value?.baseUrl ?? value);
+    if (origin) customProduction.set(name, origin);
+    else customProduction.delete(name);
+  }
+
+  // 同步表单校验使用当前快照。自动请求前重新读取，覆盖其他窗口及已移除的项目。
+  globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== 'local') return;
+    for (const [name, change] of Object.entries(changes)) {
+      if (productionKey(name)) updateProduction(name, change.newValue);
+    }
+  });
+
+  async function loadProductionOrigins() {
+    const local = chrome.storage.local;
+    const keys = local.getKeys ? (await local.getKeys()).filter(productionKey) : null;
+    const data = await local.get(keys);
+    customProduction.clear();
+    for (const [name, value] of Object.entries(data)) {
+      if (productionKey(name)) updateProduction(name, value);
+    }
+    const origins = new Set(customProduction.values());
+    for (const project of ns.projects?.PROJECTS || []) {
+      const origin = normalizeOrigin(project.adminEnvironments?.production);
+      if (origin) origins.add(origin);
+    }
+    return origins;
+  }
+
+  async function isNonProductionSiteUrl(value) {
+    const origin = normalizeOrigin(value);
+    if (!origin) return false;
+    try { return !(await loadProductionOrigins()).has(origin); }
+    catch (_) { return false; }
+  }
+
+  function environmentFor(baseUrl, projectId) {
+    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
+    const origin = normalizeOrigin(baseUrl);
+    if (!origin) return undefined;
+    if ([...customProduction.values()].includes(origin)) return 'production';
+    const owner = environments.find(name => normalizeOrigin(addresses?.[name]) === origin);
+    if (owner) return owner;
+    if (ns.projects.PROJECTS?.some(project => normalizeOrigin(project.adminEnvironments?.production) === origin)) {
+      return 'production';
+    }
+    return undefined;
+  }
+
+  function isAuthFailureResponse(status, json, text = '') {
+    if (Number(status) === 401) return true;
+    if (!json && text) {
+      try { json = JSON.parse(text); } catch (_) {}
+    }
+    const layers = [json, json?.data, json?.result];
+    if (layers.some(item => Number(item?.code) === 401 || Number(item?.status) === 401)) return true;
+    const expired = /token.*(?:过期|失效|无效)|(?:过期|失效|无效).*token|未登录|登录.*(?:过期|失效|超时)|会话.*(?:过期|失效)|unauthorized|token.*expired|invalid.*token/i;
+    const matches = msg => typeof msg === 'string' && expired.test(msg);
+    return layers.some(item => [item?.msg, item?.message, item?.error, item?.errorMessage].some(matches)) ||
+      matches(json?._raw) || matches(json) || ((!json || Number(status) >= 400) && matches(text));
+  }
+
+  // 生产自定义地址和登记的生产地址都不能再用作测试后台。
   function validateAddress(value, scope = current()) {
     const url = ns.adminLoginHistory.normalizeBaseUrl(value);
     const owner = environmentFor(url, scope.projectId);
@@ -257,6 +326,7 @@ if (typeof module !== 'undefined' && module.exports) {
   function load() {
     return exclusive(async () => {
       const id = ns.currentProject.getCachedProjectId();
+      await loadProductionOrigins();
       const data = await chrome.storage.local.get([selectionKey(id),
         ...environments.map((name) => key('customBaseUrl', create(id, name)))]);
       const scope = storedScope(data, id);
@@ -268,6 +338,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const id = ns.currentProject.getCachedProjectId();
     return exclusive(async () => {
       if (expectedScope) await assertCurrent(expectedScope);
+      await loadProductionOrigins();
       const scope = create(id, environment, crypto.randomUUID());
       const data = await chrome.storage.local.get(['currentProjectId', key('customBaseUrl', scope)]);
       if ((data.currentProjectId || ns.projects.DEFAULT_PROJECT_ID) !== id) throw new Error('项目已切换，请重试');
@@ -323,6 +394,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   ns.adminEnvironment = {
+    normalizeOrigin, loadProductionOrigins, isNonProductionSiteUrl, isAuthFailureResponse,
     current, create, load, switchTo, key, selectionKey, defaultBaseUrl, environmentFor,
     validateAddress, resolve, isCurrent, assertCurrent, assertMessage, capture, exclusive, resetSession,
   };
@@ -1101,15 +1173,165 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   function normalize(value = {}) {
-    return {
+    const result = {
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
       baseUrl: typeof value.baseUrl === 'string' ? value.baseUrl : '',
       origin: typeof value.origin === 'string' ? value.origin : '',
       siteToken: typeof value.siteToken === 'string' ? value.siteToken : '',
       userInfo: value.userInfo && typeof value.userInfo === 'object' && !Array.isArray(value.userInfo)
-        ? value.userInfo : null,
+        ? stripAiToken(value.userInfo) : null,
     };
+    if (typeof value.refreshedForSessionId === 'string' && value.refreshedForSessionId) {
+      result.refreshedForSessionId = value.refreshedForSessionId;
+      if (value.refreshNonce) result.refreshNonce = value.refreshNonce;
+    }
+    return result;
+  }
+
+  // 只截断当前路径上的环，兄弟节点共享的对象仍保留完整字段。
+  function stripAiToken(value, parents = new WeakSet()) {
+    if (!value || typeof value !== 'object') return value;
+    if (parents.has(value)) return null;
+    parents.add(value);
+    const clean = Array.isArray(value)
+      ? value.map(item => stripAiToken(item, parents))
+      : Object.fromEntries(Object.entries(value)
+        .filter(([key]) => key !== 'aiToken')
+        .map(([key, item]) => [key, stripAiToken(item, parents)]));
+    parents.delete(value);
+    return clean;
+  }
+
+  // 同一进程内的存储事件可能在 set 返回前到达，两处监听共用本次已算出的摘要。
+  const committing = new Map();
+  async function sha256Hex(text) {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  // 收据独立于可编辑的 Token，旧版运行环境只在当前进程中保留。
+  const receipts = new Map();
+  const adminReceiptKey = scope => namespace.adminEnvironment.key('adminTokenRefreshReceipt', scope);
+  const otherReceiptKey = 'otherLoginTokenRefreshReceipt';
+
+  async function writeReceipt(key, receipt) {
+    const store = chrome.storage.session;
+    if (store) {
+      if (!receipt && store.remove) await store.remove(key);
+      else await store.set({ [key]: receipt });
+    } else if (receipt) receipts.set(key, receipt);
+    else receipts.delete(key);
+  }
+
+  async function readReceipt(key) {
+    const store = chrome.storage.session;
+    return store ? (await store.get(key))[key] : receipts.get(key);
+  }
+
+  // 主动保存直接撤销。异步校验失败时只撤销当时读到的收据，避免迟到的监听误删后续续期。
+  function revokeReceipt(key, expected) {
+    if (!expected) return writeReceipt(key, null);
+    return namespace.adminEnvironment.exclusive(async () => {
+      const current = await readReceipt(key);
+      if (current && current.refreshNonce === expected.refreshNonce) await writeReceipt(key, null);
+    });
+  }
+
+  function clearRefreshReceipt(scope, expected) {
+    return revokeReceipt(adminReceiptKey(scope), expected);
+  }
+
+  function clearOtherReceipt(expected) {
+    return revokeReceipt(otherReceiptKey, expected);
+  }
+
+  // 按键串行处理变更，即使外部连续写入替换值和旧值，后一次也必须看到前一次的撤销。
+  // 在收到事件时就读取收据，排队期间若已签发另一张收据，旧事件不得撤销它。
+  const pendingChecks = new Map();
+  async function verifyReceipt(key, matches, clear) {
+    const previous = pendingChecks.get(key);
+    const snapshot = readReceipt(key);
+    const check = (async () => {
+      const receipt = await snapshot;
+      if (!receipt) return false;
+      if (previous) {
+        await previous.catch(() => {});
+        if ((await readReceipt(key))?.refreshNonce !== receipt.refreshNonce) return false;
+      }
+      if (await matches(receipt)) return true;
+      await clear(receipt);
+      return false;
+    })();
+    pendingChecks.set(key, check);
+    try { return await check; }
+    finally { if (pendingChecks.get(key) === check) pendingChecks.delete(key); }
+  }
+
+  function hasRefreshMarker(value, sessionId) {
+    return Boolean(sessionId && value?.token && value.refreshNonce && value.refreshedForSessionId === sessionId);
+  }
+
+  function sameRefresh(a, b) {
+    return a?.refreshNonce === b?.refreshNonce && a?.token === b?.token;
+  }
+
+  async function verifySilentRefresh(scope, sessionId, value) {
+    if (!scope?.storageId) return false;
+    const env = namespace.adminEnvironment;
+    const sessionKey = env.key('adminSession', scope);
+    const tokenKey = env.key(KEY_PREFIX, scope);
+    const marked = hasRefreshMarker(value, sessionId);
+    const cachedHash = marked && committing.get(sessionId + '\0' + value.token);
+    // 记录收到事件时的存储值。外部覆盖后立即回放旧记录，不能把中间的覆盖误认成迟到的续期。
+    const initial = marked ? chrome.storage.local.get(tokenKey).catch(() => null) : null;
+    async function matches(candidate, receipt, hash) {
+      if (!hasRefreshMarker(candidate, sessionId) || scope.environment !== 'test' ||
+          receipt.sessionId !== sessionId || receipt.refreshNonce !== candidate.refreshNonce ||
+          receipt.tokenHash !== (hash || await sha256Hex(sessionId + '\0' + candidate.token))) return false;
+      const stored = await chrome.storage.local.get([sessionKey, tokenKey]);
+      const token = stored[tokenKey];
+      return stored[sessionKey]?.id === sessionId && sameRefresh(token, candidate) &&
+        token.refreshedForSessionId === sessionId;
+    }
+    return verifyReceipt(adminReceiptKey(scope), receipt => matches(value, receipt, cachedHash), async receipt => {
+      const current = (await initial)?.[tokenKey];
+      if (current && !sameRefresh(current, value) && await matches(current, receipt)) return;
+      await clearRefreshReceipt(scope, receipt);
+    });
+  }
+
+  // 仅供处理存储通知。旧事件本身仍然无法通过严格校验。
+  async function isSilentRefreshOrSuperseded(scope, sessionId, value) {
+    if (await verifySilentRefresh(scope, sessionId, value)) return true;
+    if (!scope?.storageId || !hasRefreshMarker(value, sessionId)) return false;
+    const key = namespace.adminEnvironment.key(KEY_PREFIX, scope);
+    const current = (await chrome.storage.local.get(key))[key];
+    return Boolean(current && !sameRefresh(current, value) && await verifySilentRefresh(scope, sessionId, current));
+  }
+
+  function otherTokenHash(value) {
+    return sha256Hex([value.siteUrl, value.account, value.token].join('\0'));
+  }
+
+  async function recordOtherRefresh(value) {
+    const refreshNonce = crypto.randomUUID();
+    const tokenHash = await otherTokenHash(value);
+    await namespace.adminEnvironment.exclusive(() => writeReceipt(otherReceiptKey, { refreshNonce, tokenHash }));
+    return refreshNonce;
+  }
+
+  async function verifyOtherRefresh({ oldValue, newValue }) {
+    return verifyReceipt(otherReceiptKey, async receipt => {
+      if (!newValue?.refreshNonce || !newValue.token || !newValue.siteUrl || !newValue.account ||
+          newValue.siteUrl !== oldValue?.siteUrl || newValue.account !== oldValue.account ||
+          receipt.refreshNonce !== newValue.refreshNonce || receipt.tokenHash !== await otherTokenHash(newValue)) return false;
+      const { otherLoginToken: token, otherLoginCredentials: creds } =
+        await chrome.storage.local.get(['otherLoginToken', 'otherLoginCredentials']);
+      return creds?.siteUrl === newValue.siteUrl && creds.account === newValue.account &&
+        token?.refreshNonce === receipt.refreshNonce && token.token === newValue.token &&
+        token.siteUrl === newValue.siteUrl && token.account === newValue.account;
+    }, clearOtherReceipt);
   }
 
   function assertSource(value, baseUrl) {
@@ -1142,12 +1364,13 @@ if (typeof module !== 'undefined' && module.exports) {
     const scope = env.resolve(target);
     const baseUrl = namespace.currentProject.getBaseUrl();
     if (details.origin || details.baseUrl) assertSource({ origin: new URL(baseUrl).origin, ...details }, baseUrl);
-    const next = normalize({ ...details, baseUrl, origin: new URL(baseUrl).origin,
+    const next = normalize({ ...details, refreshedForSessionId: '', baseUrl, origin: new URL(baseUrl).origin,
       token: String(token || '').trim(), updatedAt: Date.now() });
     if (!hasChromeStorage()) return next;
     return env.exclusive(async () => {
       const context = await env.capture({ scope, baseUrl, sessionId: details.adminSessionId ?? details.sessionId });
       const account = await namespace.adminLoginHistory.sessionAccount(context);
+      await clearRefreshReceipt(scope);
       const reset = env.resetSession(scope, account, baseUrl);
       await chrome.storage.local.set({
         ...reset,
@@ -1157,11 +1380,90 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
+  async function refreshTokenInPlace(details = {}, target, expectedSessionId) {
+    const env = namespace.adminEnvironment;
+    const scope = env.resolve(target);
+    if (scope.environment !== 'test') {
+      throw new Error('生产环境禁止自动刷新 Token');
+    }
+    if (typeof expectedSessionId !== 'string' || !expectedSessionId) {
+      throw new Error('缺少有效的后台会话信息');
+    }
+    const cleanToken = String(details.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!cleanToken) {
+      throw new Error('缺少有效的刷新 Token');
+    }
+    const baseUrl = details.baseUrl
+      ? namespace.adminLoginHistory.normalizeBaseUrl(details.baseUrl)
+      : namespace.currentProject.getBaseUrl();
+    if (!await env.isNonProductionSiteUrl(baseUrl)) {
+      throw new Error('生产环境地址禁止自动刷新 Token');
+    }
+    if (details.origin || details.baseUrl) {
+      assertSource({ origin: new URL(baseUrl).origin, ...details }, baseUrl);
+    }
+    const next = normalize({
+      ...details,
+      baseUrl,
+      origin: new URL(baseUrl).origin,
+      token: cleanToken,
+      siteToken: typeof details.siteToken === 'string' && details.siteToken.trim()
+        ? details.siteToken.trim()
+        : `Bearer ${cleanToken}`,
+      updatedAt: typeof details.updatedAt === 'number' && details.updatedAt > 0 ? details.updatedAt : Date.now(),
+      refreshedForSessionId: expectedSessionId,
+    });
+    if (!hasChromeStorage()) return { ...next, adminSessionId: expectedSessionId };
+    return env.exclusive(async () => {
+      const context = await env.capture({ scope, baseUrl, sessionId: expectedSessionId });
+      if (context.scope.environment !== 'test' || !await env.isNonProductionSiteUrl(context.baseUrl)) {
+        throw new Error('生产环境禁止自动刷新 Token');
+      }
+      const tokenKey = env.key(KEY_PREFIX, context.scope);
+      const writes = { [tokenKey]: next };
+      const account = String(details.account || '').trim();
+      const history = namespace.adminLoginHistory;
+      if (account && history?.patchHistoryToken) {
+        const historyKey = env.key(history.KEY_PREFIX, context.scope);
+        const existingRecords = (await chrome.storage.local.get(historyKey))[historyKey];
+        const patched = history.patchHistoryToken(existingRecords, {
+          account,
+          baseUrl: context.baseUrl,
+          tokenState: next,
+        });
+        if (patched.updated) {
+          writes[historyKey] = patched.records;
+        }
+      }
+      next.refreshNonce = crypto.randomUUID();
+      const tokenHash = await sha256Hex(expectedSessionId + '\0' + next.token);
+      // 外部编辑可能只改 Token，不会跟着更新会话编号。
+      if (details.expectedToken !== undefined) {
+        const current = (await chrome.storage.local.get(tokenKey))[tokenKey];
+        if (current?.token !== details.expectedToken) throw new Error('后台 Token 已更改');
+      }
+      await writeReceipt(adminReceiptKey(scope), { sessionId: expectedSessionId, refreshNonce: next.refreshNonce, tokenHash });
+      const input = expectedSessionId + '\0' + next.token;
+      committing.set(input, tokenHash);
+      try { await chrome.storage.local.set(writes); }
+      catch (error) {
+        await clearRefreshReceipt(scope);
+        throw error;
+      } finally { committing.delete(input); }
+      return { ...next, adminSessionId: expectedSessionId };
+    });
+  }
+
   async function clearToken(target, sessionId) {
     return saveToken('', target, { adminSessionId: sessionId });
   }
 
-  namespace.token = { EMPTY, assertSource, getToken, hasToken, saveToken, clearToken };
+  namespace.token = {
+    EMPTY, assertSource, getToken, hasToken, saveToken, clearToken, refreshTokenInPlace,
+    sha256Hex, stripAiToken, sanitizeUserInfo: stripAiToken, clearRefreshReceipt, verifySilentRefresh,
+    isSilentRefreshOrSuperseded, recordOtherRefresh, verifyOtherRefresh, clearOtherReceipt,
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = namespace.token;
 })();
 
 
@@ -1311,6 +1613,7 @@ if (typeof module !== 'undefined' && module.exports) {
       const account = String(record.account || '').trim();
       const password = String(record.password || '');
       const token = String(record.token || '').replace(/^Bearer\s+/i, '').trim();
+      await env.loadProductionOrigins();
       const baseUrl = env.validateAddress(record.baseUrl, scope);
       if (!account || !password || !token) throw new Error('登录记录缺少账号、密码或 Token，请重新登录');
       if (record.origin && normalizeBaseUrl(record.origin) !== new URL(baseUrl).origin) {
@@ -1322,7 +1625,7 @@ if (typeof module !== 'undefined' && module.exports) {
         updatedAt: record.updatedAt || now,
         origin: new URL(baseUrl).origin,
         siteToken: record.siteToken || `Bearer ${token}`,
-        userInfo: record.userInfo || null,
+        userInfo: ns.token.stripAiToken(record.userInfo || null),
       };
       const saved = {
         ...tokenState, id: identity(account, baseUrl), account, password, baseUrl, lastUsedAt: now,
@@ -1331,9 +1634,10 @@ if (typeof module !== 'undefined' && module.exports) {
       const session = { id: crypto.randomUUID(), account, baseUrl };
       await env.assertCurrent(scope, sessionId);
       const override = env.defaultBaseUrl(scope) === baseUrl ? '' : baseUrl;
+      await ns.token.clearRefreshReceipt(scope);
       // 一次写入完整账号信息，避免新域名与旧 Token 混用。
       await chrome.storage.local.set({
-        [env.key(KEY_PREFIX, scope)]: [saved, ...records.filter((item) => item.id !== saved.id)],
+        [env.key(KEY_PREFIX, scope)]: [saved, ...ns.token.stripAiToken(records.filter(item => item.id !== saved.id))],
         [env.key(SESSION_KEY_PREFIX, scope)]: session,
         [env.key('adminCredentials', scope)]: { account, password, baseUrl },
         [env.key('adminToken', scope)]: tokenState,
@@ -1345,7 +1649,43 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate };
+  function patchHistoryToken(records, { account, baseUrl, tokenState } = {}) {
+    if (!Array.isArray(records) || !records.length) return { records: Array.isArray(records) ? records : [], updated: false };
+    const cleanAccount = String(account || '').trim();
+    const cleanToken = String(tokenState?.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!cleanAccount || !baseUrl || !cleanToken) return { records, updated: false };
+    let normalizedUrl;
+    try {
+      normalizedUrl = normalizeBaseUrl(baseUrl);
+    } catch (_) {
+      return { records, updated: false };
+    }
+    const targetId = identity(cleanAccount, normalizedUrl);
+    const index = records.findIndex((item) => item && item.id === targetId);
+    if (index < 0) return { records, updated: false };
+    const existing = records[index];
+    const nextItem = {
+      ...existing,
+      token: cleanToken,
+      baseUrl: normalizedUrl,
+      origin: new URL(normalizedUrl).origin,
+      siteToken: typeof tokenState.siteToken === 'string' && tokenState.siteToken.trim()
+        ? tokenState.siteToken.trim()
+        : `Bearer ${cleanToken}`,
+      userInfo: tokenState.userInfo ?? existing.userInfo ?? null,
+      updatedAt: typeof tokenState.updatedAt === 'number' && tokenState.updatedAt > 0
+        ? tokenState.updatedAt
+        : Date.now(),
+    };
+    const nextRecords = records.slice();
+    nextRecords[index] = nextItem;
+    return { records: ns.token.stripAiToken(nextRecords), updated: true };
+  }
+
+  ns.adminLoginHistory = {
+    KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt,
+    patchHistoryToken, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.adminLoginHistory;
 })();
 
@@ -2495,12 +2835,20 @@ if (typeof module !== 'undefined' && module.exports) {
   async function clear(scope = currentScope(), adminSessionId, tokenChange) {
     if (!hasChromeStorage()) return;
     const key = await getStorageKey(scope);
+    const tokenKey = scope && tokenChange && namespace.adminEnvironment.key('adminToken', scope);
+    const matchesChange = current => current?.token === tokenChange.newValue?.token &&
+      current?.refreshNonce === tokenChange.newValue?.refreshNonce &&
+      current?.updatedAt === tokenChange.newValue?.updatedAt;
+    // 校验失败时撤销收据也需要同一把锁，先在锁外校验，进锁后再确认仍是同一笔写入。
+    if (tokenKey) {
+      const current = await read(tokenKey);
+      if (!matchesChange(current)) return;
+      if (current?.refreshNonce && current.refreshedForSessionId === adminSessionId &&
+          await namespace.token.verifySilentRefresh(scope, adminSessionId, current)) return;
+    }
     return exclusive(async () => {
       await assertContext({ scope, adminSessionId });
-      if (scope && tokenChange) {
-        const current = await read(namespace.adminEnvironment.key('adminToken', scope));
-        if (current?.token !== tokenChange.newValue?.token) return;
-      }
+      if (tokenKey && !matchesChange(await read(tokenKey))) return;
       await storage('remove', key);
     });
   }
@@ -3527,7 +3875,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   // 同一版编辑只提交一次。离开超时只结束导航等待，原请求继续跟踪到后台确认。
-  function bindTokenEditor({ input, saved, show, apply, saveType, clearType, credentials, copyButton, clearButton, getType, storageKey }) {
+  function bindTokenEditor({ input, saved, show, apply, onRefresh, saveType, clearType, credentials, copyButton, clearButton, getType, storageKey }) {
     let revision = 0;
     let editedAt = 0;
     let dirty = false;
@@ -3656,11 +4004,28 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     let copyRevision = 0;
-    chrome.storage.onChanged.addListener((changes, area) => {
+    chrome.storage.onChanged.addListener(async (changes, area) => {
       const change = changes[storageKey];
       if (area !== 'local' || !change) return;
-      readVersion++;
+      const read = ++readVersion;
       const state = change.newValue || {};
+      // 即使覆盖值已移除标记，仍须撤销旧收据。手动保存事件继续同步处理。
+      const verification = onRefresh && (state.refreshNonce || change.oldValue?.refreshNonce)
+        ? ns.token.verifyOtherRefresh(change).catch(() => false) : null;
+      if (verification && state.refreshNonce && !pending && credentials.matches(state)) {
+        const valid = await verification;
+        if (read !== readVersion) return;
+        if (valid && credentials.matches(state)) {
+          copyRevision++;
+          if (dirty || pending) uncertain = true;
+          else {
+            seen = state;
+            conflict = retryBase = null;
+            onRefresh(state);
+          }
+          return;
+        }
+      }
       // 回执先到时，识别已经显示过的本次保存，保留等待中的复制操作。
       if (!pending && state.updatedAt && state.updatedAt === seen.updatedAt &&
           state.token === seen.token && credentials.matches(state) && !dirty) {
@@ -3862,11 +4227,20 @@ if (typeof module !== 'undefined' && module.exports) {
     return result;
   }
 
-  function selectInitialWorkspace(items, currentProjectId, storedWorkspaceId) {
+  function selectInitialWorkspace(items, currentProjectId, storedWorkspaceId, hash) {
     const source = Array.isArray(items) ? items : [];
+    if (isServiceRoute(hash)) {
+      const service = source.find((item) => item.workspaceId === 'global:service');
+      if (service) return service;
+    }
     const stored = source.find((item) => item.workspaceId === storedWorkspaceId) || null;
     if (stored) return stored;
     return source.find((item) => item.projectId === currentProjectId) || source[0] || null;
+  }
+
+  // 与服务面板的运行和请求入口保持一致。这里只判断入口，目标编号交给面板解码。
+  function isServiceRoute(hash) {
+    return /^#service-watch\/[a-f0-9-]{36}$/.test(hash) || /^#service-runs(?:\/[^/]+)?$/.test(hash) || /^#service-lookup\/[a-f0-9]{24}$/.test(hash);
   }
 
   function registerFeatureLifecycle(feature, lifecycle) {
@@ -3894,7 +4268,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
   function warmInactiveFeatures(activeFeature) {
     const queue = [...new Set(definitions.map((item) => item.feature))]
-      .filter((feature) => feature !== activeFeature);
+      .filter((feature) => feature !== activeFeature && feature !== 'service');
     const scheduleNext = () => {
       if (!queue.length) return;
       const run = () => {
@@ -4251,6 +4625,10 @@ if (typeof module !== 'undefined' && module.exports) {
     if (!workspace) return false;
     const main = $('workspaceMain');
     if (activeWorkspace && main) workspaceScroll.set(activeWorkspace.workspaceId, panelScroll());
+    // 离开运行中心后，刷新或再次点击同一条通知都应以当前页面为准。
+    if (activeWorkspace?.feature === 'service' && workspace.feature !== 'service' && isServiceRoute(location.hash)) {
+      history.replaceState(history.state, '', location.pathname + location.search);
+    }
     if (activeWorkspace?.feature !== workspace.feature) featureLifecycles.get(activeWorkspace?.feature)?.deactivate?.();
     ns.ui?.closeActionMenu?.(false);
     ns.userCard?.closeMenu();
@@ -4476,6 +4854,11 @@ if (typeof module !== 'undefined' && module.exports) {
   function bindShell() {
     if (shellBound) return;
     shellBound = true;
+    window.addEventListener('hashchange', () => {
+      if (activeWorkspace && activeWorkspace.feature !== 'service' && isServiceRoute(location.hash)) {
+        switchWorkspace('global:service');
+      }
+    });
     new MutationObserver(syncHeader).observe($('startupStatus'), { childList: true });
     const quickHeader = $('quickLoginHeader');
     new MutationObserver(() => {
@@ -4546,11 +4929,12 @@ if (typeof module !== 'undefined' && module.exports) {
     try {
       storedWorkspaceId = await readStoredWorkspace();
     } catch (_) {}
-    const workspace = selectInitialWorkspace(definitions, currentProjectId,
-      globalThis.location?.hash === '#service-runs' ? 'global:service' : storedWorkspaceId);
+    const workspace = selectInitialWorkspace(definitions, currentProjectId, storedWorkspaceId, globalThis.location?.hash);
     renderDock();
     createUtilityScreens();
     bindShell();
+    // 只登记当前窗口。进入服务工作区后才加载界面并读取请求摘要。
+    ns.serviceLoader?.listen?.();
     $('startupStatus').hidden = true;
     // 连接完成时装好来源页，已打开的设置和当前焦点保持原样。
     commitWorkspace(workspace, { transition: false });
@@ -4596,6 +4980,109 @@ if (typeof module !== 'undefined' && module.exports) {
       createNavigationGate,
     };
   }
+})();
+
+
+/* ===== src/popup/service-loader.js ===== */
+/* 服务脚本首次进入时才加载。成功后由同一个 React 根节点保留面板状态。 */
+(() => {
+  'use strict';
+
+  const ns = globalThis.InternalDevToolkit;
+  let loading = false;
+
+  let listening = false;
+  function listen() {
+    if (listening || !chrome.runtime.connect || !chrome.windows?.getCurrent) return;
+    listening = true;
+    let delay = 250;
+    let current;
+    let timer;
+    let stopped = false;
+    function retry() {
+      if (stopped || timer || !chrome.runtime.id) return;
+      timer = setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 10000);
+    }
+    async function connect() {
+      timer = undefined;
+      try {
+        // 独立标签页由地址中的短号定位。只给真正的侧栏登记同窗端口。
+        if (await chrome.tabs?.getCurrent?.()) return;
+        const { id: windowId } = await chrome.windows.getCurrent();
+        if (stopped || !Number.isSafeInteger(windowId) || windowId < 0) return;
+        const port = chrome.runtime.connect({ name: 'ks.service-lookup' });
+        current = port;
+        port.onDisconnect.addListener(() => {
+          void chrome.runtime.lastError;
+          if (port !== current) return;
+          current = undefined;
+          retry();
+        });
+        port.onMessage.addListener(message => {
+          if (stopped || current !== port || !message || Object.keys(message).length !== 1 ||
+            typeof message.id !== 'string' || !/^[a-f0-9]{24}$/.test(message.id)) return;
+          delay = 250;
+          const hash = '#service-lookup/' + message.id;
+          if (location.hash === hash) window.dispatchEvent(new Event('hashchange'));
+          else location.hash = hash;
+        });
+        port.postMessage({ windowId });
+      } catch (_) {
+        current?.disconnect();
+        current = undefined;
+        retry();
+      }
+    }
+    window.addEventListener('pagehide', () => {
+      stopped = true;
+      clearTimeout(timer);
+      current?.disconnect();
+      listening = false;
+    }, { once: true });
+    window.addEventListener('pageshow', event => { if (event.persisted) listen(); }, { once: true });
+    connect();
+  }
+
+  function activate() {
+    if (loading || ns.workspaceUi.activeFeature !== 'service') return;
+    if (typeof ns.servicesUi?.activate === 'function') return ns.servicesUi.activate();
+
+    loading = true;
+    const status = document.getElementById('serviceLoading');
+    const error = document.getElementById('serviceLoadError');
+    status.hidden = false;
+    error.hidden = true;
+    const script = document.createElement('script');
+    function fail() {
+      loading = false;
+      script.remove();
+      status.hidden = true;
+      error.hidden = false;
+    }
+    script.onerror = fail;
+    script.onload = () => {
+      if (typeof ns.servicesUi?.activate !== 'function') return fail();
+      script.onload = script.onerror = null;
+      loading = false;
+      // 等待期间可以反复切换工作区。只在此刻仍选中服务时挂载。
+      if (ns.workspaceUi.activeFeature === 'service') ns.servicesUi.activate();
+    };
+    try {
+      script.src = chrome.runtime.getURL('services.js');
+      document.head.appendChild(script);
+    } catch {
+      fail();
+    }
+  }
+
+  ns.serviceLoader = {
+    listen,
+    init() { document.getElementById('serviceLoadRetry').addEventListener('click', activate); },
+    activate,
+    deactivate() { ns.servicesUi?.deactivate?.(); },
+    getStatus: () => ns.servicesUi?.getStatus?.() || 'KubeSphere',
+  };
 })();
 
 
@@ -6641,16 +7128,56 @@ IDT_COMPONENT_SETUP
     return state.adminTokenAvailable;
   }
 
+  function buildClientSessionUser(source, fallbackTenant) {
+    if (!source || typeof source !== 'object') return undefined;
+    const tenantId = String(source.tenantId || fallbackTenant?.tenantId || '').trim();
+    const id = String(source.loginId || source.id || '').trim();
+    if (!tenantId || !id) return undefined;
+    const rawIndustry = source.industry ?? fallbackTenant?.industry;
+    const industry = rawIndustry !== undefined && rawIndustry !== null && rawIndustry !== '' ? rawIndustry : 1;
+    return { tenantId, id, industry };
+  }
+
+  function matchesClientSessionUser(target, sessionUser, fallbackTenant) {
+    if (!target || !sessionUser) return false;
+    const targetTenantId = String(target.tenantId || fallbackTenant?.tenantId || '').trim();
+    const targetId = String(target.loginId || target.id || '').trim();
+    return Boolean(targetTenantId && targetId &&
+      targetTenantId === String(sessionUser.tenantId || '').trim() &&
+      targetId === String(sessionUser.id || '').trim());
+  }
+
+  function applyRefreshedClientSession(sessionUser, refreshed) {
+    if (!sessionUser || !refreshed || typeof refreshed !== 'object') return;
+    const aiToken = typeof refreshed.aiToken === 'string' ? refreshed.aiToken.trim() : '';
+    const origin = typeof refreshed.origin === 'string' ? refreshed.origin.trim() : '';
+    if (!aiToken) return;
+    const t = state.teacher;
+    if (t.selectedUser && matchesClientSessionUser(t.selectedUser, sessionUser, t.selectedTenant)) {
+      t.selectedUser.aiToken = aiToken;
+      if (origin) t.selectedUser.origin = origin;
+    }
+    const s = state.student;
+    if (s.selectedAccount?.session && matchesClientSessionUser(s.selectedAccount, sessionUser)) {
+      s.selectedAccount.session.aiToken = aiToken;
+      if (origin) s.selectedAccount.session.origin = origin;
+    }
+  }
+
   async function request(type, payload) {
     const epoch = sessionEpoch;
     const owner = context();
     if (!isCurrent(epoch)) throw new Error('后台环境已切换，请重新查询');
-    if (activeScope) payload = { ...payload, ...owner };
-    const response = await messages.sendToBackground({ type, payload, ...owner });
+    const requestPayload = activeScope ? { ...payload, ...owner } : payload;
+    const response = await messages.sendToBackground({ type, payload: requestPayload, ...owner });
     if (!isCurrent(epoch)) throw new Error('后台环境或账号已切换，请重新查询');
     if (activeScope) await ns.quickLoginStateStorage.assertContext(owner);
     if (!isCurrent(epoch)) throw new Error('后台环境或账号已切换，请重新查询');
     if (!response || !response.ok) throw new Error(response?.error || '请求失败');
+    const refreshedSession = response._refreshedSession || response.res?._refreshedSession;
+    if (refreshedSession && requestPayload?.sessionUser && isCurrent(epoch)) {
+      applyRefreshedClientSession(requestPayload.sessionUser, refreshedSession);
+    }
     return response.res ?? response;
   }
 
@@ -6849,13 +7376,16 @@ IDT_COMPONENT_SETUP
       throw new Error('AI 平台登录地址无效');
     }
     // 保留登录链接中的完整 token，与 AI 平台 getToken() 的跳转参数一致。
-    const token = login.searchParams.get('token');
-    if (!token?.trim()) throw new Error('登录链接中未找到 AI 平台 token');
+    const original = login.searchParams.get('token');
+    if (!original?.trim()) throw new Error('登录链接中未找到 AI 平台 token');
+    const refreshed = response?._refreshedSession;
+    const token = refreshed?.aiToken
+      ? (original.match(/^Bearer\s+/i)?.[0] || '') + refreshed.aiToken : original;
     const app = tenant.extractListData(response).find((item) => item?.name === 'AI评价系统');
     if (typeof app?.linkUrl !== 'string' || !app.linkUrl.trim()) throw new Error('当前账号未配置 AI评价系统链接');
     let target;
     try {
-      target = new URL(app.linkUrl, login.origin);
+      target = new URL(app.linkUrl, refreshed?.origin || login.origin);
     } catch (_) {
       throw new Error('AI评价系统链接无效');
     }
@@ -7126,9 +7656,11 @@ IDT_COMPONENT_SETUP
     if (!user.aiToken || !user.origin) throw new Error('请重新选择教师，再刷新学生列表后重试');
     let page;
     try {
+      const sessionUser = buildClientSessionUser(user, t.selectedTenant);
       page = pageFrom(await request('FETCH_STUDENTS', {
         origin: user.origin, aiToken: user.aiToken, current: 1, size: 100,
         account: student.account, code: student.account ? '' : student.code, clazzId: student.classId,
+        ...(sessionUser ? { sessionUser } : {}),
       }));
     } catch (_) {
       throw new Error(retry);
@@ -7654,9 +8186,11 @@ IDT_COMPONENT_SETUP
     t.teacherError = '';
     renderTeacherShell();
     try {
+      const sessionUser = buildClientSessionUser(t.selectedUser, t.selectedTenant);
       const response = await request('FETCH_TEACHERS', {
         origin: t.selectedUser.origin,
         aiToken: t.selectedUser.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         current: t.teacherPage.current,
         size: t.teacherPage.size,
         name: t.teacherNameKeyword,
@@ -7800,9 +8334,11 @@ IDT_COMPONENT_SETUP
     resetTeacherScope(t);
     renderTeacherStudentArea('加载教师教学班级中...');
     try {
+      const sessionUser = buildClientSessionUser(t.selectedUser, t.selectedTenant);
       const detailResponse = await request('FETCH_TEACHER_DETAIL', {
         origin: t.selectedUser.origin,
         aiToken: t.selectedUser.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         id: teacherItem.id,
       });
       if (requestId !== t.teacherDetailRequestId) return;
@@ -7811,6 +8347,7 @@ IDT_COMPONENT_SETUP
       const treeResponse = await request('FETCH_SCHOOL_DEPT_TREE', {
         origin: t.selectedUser.origin,
         aiToken: t.selectedUser.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         semesterId,
       });
       if (requestId !== t.teacherDetailRequestId) return;
@@ -7867,7 +8404,12 @@ IDT_COMPONENT_SETUP
       if (requestId !== state.teacher.studentRequestId || detailRequestId !== state.teacher.teacherDetailRequestId) {
         return { stale: true, records: [] };
       }
+      const activeUser = state.teacher.selectedUser;
+      const useActiveUser = activeUser && matchesClientSessionUser(activeUser, payload.sessionUser, state.teacher.selectedTenant) &&
+        activeUser.origin && activeUser.aiToken;
       const response = await request('FETCH_STUDENTS', Object.assign({}, payload, {
+        origin: useActiveUser ? activeUser.origin : payload.origin,
+        aiToken: useActiveUser ? activeUser.aiToken : payload.aiToken,
         current,
         size,
         clazzId: '',
@@ -8098,9 +8640,11 @@ IDT_COMPONENT_SETUP
         .map((id) => String(id || ''));
       return values.some((id) => id && classIds.has(id));
     };
+    const sessionUser = buildClientSessionUser(t.selectedUser, t.selectedTenant);
     const requestPayload = {
       origin: t.selectedUser.origin,
       aiToken: t.selectedUser.aiToken,
+      ...(sessionUser ? { sessionUser } : {}),
       current: t.studentPage.current,
       size: t.studentPage.size,
       name: t.studentNameKeyword,
@@ -8705,7 +9249,7 @@ IDT_COMPONENT_SETUP
     persistStateSoon();
   }
 
-  async function fetchStudentPageAll(session, query, requestId) {
+  async function fetchStudentPageAll(session, query, requestId, sessionUser) {
     const records = [];
     let current = 1;
     let total = 0;
@@ -8713,9 +9257,14 @@ IDT_COMPONENT_SETUP
     const maxPages = 50;
     do {
       if (requestId !== state.student.relationRequestId) return records;
+      const activeAccount = state.student.selectedAccount;
+      const activeSession = activeAccount?.session && matchesClientSessionUser(activeAccount, sessionUser) &&
+        activeAccount.session.origin && activeAccount.session.aiToken
+        ? activeAccount.session : session;
       const response = await request('FETCH_STUDENTS', Object.assign({
-        origin: session.origin,
-        aiToken: session.aiToken,
+        origin: activeSession.origin,
+        aiToken: activeSession.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         current,
         size,
       }, query || {}));
@@ -8735,6 +9284,7 @@ IDT_COMPONENT_SETUP
   }
 
   async function fetchStudentCandidates(account, session, requestId) {
+    const sessionUser = buildClientSessionUser(account);
     const queries = [];
     if (account.account) queries.push({ account: account.account });
     if (account.username) queries.push({ name: account.username });
@@ -8745,7 +9295,7 @@ IDT_COMPONENT_SETUP
       try {
         // 不同 AI 平台版本对 account/code 等可选筛选字段支持不一致；
         // 单个精确筛选被拒绝时继续尝试其它字段，最后仍会做一次无筛选扫描。
-        records = await fetchStudentPageAll(session, query, requestId);
+        records = await fetchStudentPageAll(session, query, requestId, sessionUser);
       } catch (error) {
         continue;
       }
@@ -8762,7 +9312,7 @@ IDT_COMPONENT_SETUP
     if (requestId !== state.student.relationRequestId) return { matches: [], matchedBy: '' };
     let fallback;
     try {
-      fallback = await fetchStudentPageAll(session, {}, requestId);
+      fallback = await fetchStudentPageAll(session, {}, requestId, sessionUser);
     } catch (error) {
       // 全量扫描失败时抛出实际错误，供 UI 展示。
       throw error;
@@ -8799,9 +9349,11 @@ IDT_COMPONENT_SETUP
     clearRelationTeacherResult('正在加载班级与教师关系…');
     renderStudentRelationShell();
     try {
+      const sessionUser = buildClientSessionUser(account);
       const semesterResponse = await request('FETCH_SEMESTERS', {
         origin: session.origin,
         aiToken: session.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         current: 1,
         size: 999,
       });
@@ -8813,15 +9365,18 @@ IDT_COMPONENT_SETUP
       s.semesters = semesters;
       s.semesterId = tenant.resolveSemesterId(semesters, preferredSemesterId);
 
+      const activeSession = getStudentSession() || session;
       const [treeResponse, teacherResponse] = await Promise.all([
         request('FETCH_SCHOOL_DEPT_TREE', {
-          origin: session.origin,
-          aiToken: session.aiToken,
+          origin: activeSession.origin,
+          aiToken: activeSession.aiToken,
+          ...(sessionUser ? { sessionUser } : {}),
           semesterId: s.semesterId,
         }),
         request('FETCH_CLASS_TEACHERS', {
-          origin: session.origin,
-          aiToken: session.aiToken,
+          origin: activeSession.origin,
+          aiToken: activeSession.aiToken,
+          ...(sessionUser ? { sessionUser } : {}),
           semesterId: s.semesterId,
         }),
       ]);
@@ -8829,7 +9384,7 @@ IDT_COMPONENT_SETUP
       s.classes = tenant.extractClassOptions(treeResponse);
       s.classTeacherMap = tenant.buildClassTeacherMap(teacherResponse);
       if (!s.classes.length) throw new Error('该学期暂无班级数据');
-      const candidates = await fetchStudentCandidates(account, session, requestId);
+      const candidates = await fetchStudentCandidates(account, getStudentSession() || activeSession, requestId);
       if (requestId !== s.relationRequestId) return;
       s.matchedStudents = candidates.matches || [];
       s.matchedBy = candidates.matchedBy || '';
@@ -9325,7 +9880,12 @@ IDT_COMPONENT_SETUP
       else if (action === 'aiReview') {
         const session = tenant.parseVirtualLoginUrl(url);
         if (!session.origin || !session.token) throw new Error('未能从登录链接中解析 AI 平台会话');
-        const apps = await request('FETCH_OTHER_APPS', { origin: session.origin, aiToken: session.token });
+        const sessionUser = buildClientSessionUser(meta, mode === 'teacher' ? state.teacher.selectedTenant : null);
+        const apps = await request('FETCH_OTHER_APPS', {
+          origin: session.origin,
+          aiToken: session.token,
+          ...(sessionUser ? { sessionUser } : {}),
+        });
         target = buildAiReviewUrl(url, apps, targetLocalPort);
       } else target = buildDirectUrl(url, targetLocalPort);
       if (!valid()) throw new Error('租户选择已更改，请重新打开');
@@ -10226,27 +10786,54 @@ IDT_COMPONENT_SETUP
       const session = changes[key('adminSession')];
       const token = changes[key('adminToken')];
       const cleared = changes.pluginCacheRevision;
-      if (!cleared && !session && token?.oldValue?.token === token?.newValue?.token) return;
+      if (!cleared && !session && token?.oldValue?.token === token?.newValue?.token &&
+          token?.oldValue?.refreshNonce === token?.newValue?.refreshNonce) return;
       const previous = context();
       const edits = dirtyPreferences;
       const site = pendingSiteEdit;
-      // 换账号后可能紧接着撤下凭证。异步恢复前也要保留新会话编号，供下一次清理核对。
-      resetState(session ? session.newValue : { id: previous.adminSessionId }, token && !token.newValue?.token ? false : null);
-      const epoch = sessionEpoch;
-      const notify = relationFeedback(true);
-      const reset = async () => {
-        if (cleared && !session) {
-          if (Object.keys(edits).length) await ns.quickLoginStateStorage.savePreferences(previous, edits);
-          if (site) await ns.quickLoginStateStorage.saveRelationSite(previous, site);
-        }
-        // 单独改 Token 仍撤掉原查询。迁移一次提交新会话和快照，按持久化会话及清理版本重读，
-        // 不依赖另一个窗口何时收到环境切换通知。普通登录同时写入空快照。
-        if (token && !session) await ns.quickLoginStateStorage?.clear(previous.scope, previous.adminSessionId, token);
-        if (isCurrent(epoch)) await restoreContext(!cleared, notify);
+      const runReset = () => {
+        // 换账号后可能紧接着撤下凭证。异步恢复前也要保留新会话编号，供下一次清理核对。
+        resetState(session ? session.newValue : { id: previous.adminSessionId }, token && !token.newValue?.token ? false : null);
+        const epoch = sessionEpoch;
+        const notify = relationFeedback(true);
+        const reset = async () => {
+          if (cleared && !session) {
+            if (Object.keys(edits).length) await ns.quickLoginStateStorage.savePreferences(previous, edits);
+            if (site) await ns.quickLoginStateStorage.saveRelationSite(previous, site);
+          }
+          // 单独改 Token 仍撤掉原查询。迁移一次提交新会话和快照，按持久化会话及清理版本重读，
+          // 不依赖另一个窗口何时收到环境切换通知。普通登录同时写入空快照。
+          if (token && !session) await ns.quickLoginStateStorage?.clear(previous.scope, previous.adminSessionId, token);
+          if (isCurrent(epoch)) await restoreContext(!cleared, notify);
+        };
+        reset().catch((error) => {
+          if (isCurrent(epoch)) notify('关系页更新失败。' + error.message, 'err');
+        });
       };
-      reset().catch((error) => {
-        if (isCurrent(epoch)) notify('关系页更新失败。' + error.message, 'err');
-      });
+      // 每次续期都签发新的随机值。复制旧标记替换 Token 时立即作废在途请求。
+      if (!cleared && !session && token?.newValue?.token && adminSessionId &&
+          token.newValue.refreshNonce && token.newValue.refreshNonce !== token.oldValue?.refreshNonce &&
+          typeof token.newValue.refreshedForSessionId === 'string' &&
+          token.newValue.refreshedForSessionId === adminSessionId) {
+        const epoch = sessionEpoch;
+        const expectedScope = activeScope;
+        const expectedSessionId = adminSessionId;
+        ns.token.isSilentRefreshOrSuperseded(expectedScope, expectedSessionId, token.newValue).then(valid => {
+          if (!isCurrent(epoch) || activeScope !== expectedScope || adminSessionId !== expectedSessionId) return;
+          if (!valid) return runReset();
+          state.adminTokenAvailable = true;
+          renderAuthAvailability();
+        }).catch(() => {
+          if (!isCurrent(epoch) || activeScope !== expectedScope || adminSessionId !== expectedSessionId) return;
+          runReset();
+        });
+        return;
+      }
+      // 外部覆盖没有续期标记时也要撤销旧收据。界面仍立即清空，不等待异步校验。
+      if (!session && token?.oldValue?.refreshNonce) {
+        ns.token.verifySilentRefresh(activeScope, adminSessionId, token.newValue).catch(() => {});
+      }
+      runReset();
     });
   }
 
@@ -10873,7 +11460,7 @@ IDT_COMPONENT_SETUP
         total: Number(res.total) || 0,
         current: Number(res.current) || nextPage,
         size: Number(res.size) || TEACHER_PAGE_SIZE,
-        siteUrl, token,
+        siteUrl, token: lastSavedToken,
         defaultPassword: res.defaultPassword || DEFAULT_TEACHER_PASSWORD,
       };
       renderTeacherList(reset ? '暂无教师数据' : '暂无更多教师');
@@ -10986,6 +11573,11 @@ IDT_COMPONENT_SETUP
         clearButton: $('otherClearTokenToolBtn'), show: showToken,
         copyButton: $('copyTokenBtn'), getType: 'OTHER_GET_TOKEN', storageKey: 'otherLoginToken',
         credentials, input: tokenEl, saved: () => lastSavedToken,
+        onRefresh(result) {
+          // 同站点同账号续期时保留名单和正在进行的查询，只更新后续操作使用的凭证。
+          showToken(result);
+          if (teacherState.siteUrl === result.siteUrl) teacherState.token = lastSavedToken;
+        },
         apply(result) {
           showToken(result);
           if (!loading) {
@@ -12811,6 +13403,29 @@ IDT_COMPONENT_SETUP
     }
   }
 
+  async function syncSilentAdminTokenRefresh(scope, expectedSessionId, nextTokenValue) {
+    const requestRevision = revision;
+    const requestRefreshId = refreshId;
+    if (!env.isCurrent(scope) || sessionId !== expectedSessionId) return;
+    if (!await ns.token.verifySilentRefresh(scope, expectedSessionId, nextTokenValue)) return;
+    const [token, records] = await Promise.all([
+      ns.token.getToken(scope),
+      ns.adminLoginHistory.getRecords(scope),
+    ]);
+    if (!env.isCurrent(scope) || sessionId !== expectedSessionId ||
+        requestRevision !== revision || requestRefreshId !== refreshId) return;
+    // 同值续期也有独立收据，迟到的事件由最新一笔的监听负责展示。
+    if (!token?.token || token.token !== nextTokenValue.token || token.refreshNonce !== nextTokenValue.refreshNonce) return;
+    if (adminLoginPending || activeSave) return;
+    if (!edited.has('tokenValue')) {
+      renderToken(token);
+      renderAdminHistory(records);
+      ns.workspaceUi?.syncHeader();
+    } else {
+      renderAdminHistory(records);
+    }
+  }
+
   function bindEnvironment() {
     $('adminEnvironmentOptions').addEventListener('click', (event) => {
       const option = event.target.closest('button[data-environment]');
@@ -12826,11 +13441,21 @@ IDT_COMPONENT_SETUP
         reloadEnvironment();
         return;
       }
-      if (!adminInitialized || !changes[env.key('adminSession', scope)]) return;
-      const notify = adminFeedback(scope, { passive: true });
-      refreshAdminSession(scope).catch((error) => {
-        if (env.isCurrent(scope)) notify(`账号信息刷新失败，请重试。${error.message}`, 'err');
-      });
+      if (!adminInitialized) return;
+      if (changes[env.key('adminSession', scope)]) {
+        const notify = adminFeedback(scope, { passive: true });
+        refreshAdminSession(scope).catch((error) => {
+          if (env.isCurrent(scope)) notify(`账号信息刷新失败，请重试。${error.message}`, 'err');
+        });
+        return;
+      }
+      const tokenChange = changes[env.key('adminToken', scope)];
+      if (tokenChange?.newValue?.token && sessionId &&
+          tokenChange.newValue.refreshNonce && tokenChange.newValue.refreshNonce !== tokenChange.oldValue?.refreshNonce &&
+          typeof tokenChange.newValue.refreshedForSessionId === 'string' &&
+          tokenChange.newValue.refreshedForSessionId === sessionId) {
+        syncSilentAdminTokenRefresh(scope, sessionId, tokenChange.newValue).catch(() => {});
+      }
     });
   }
 
@@ -12865,7 +13490,7 @@ IDT_COMPONENT_SETUP
     ns.workspaceUi?.registerFeatureLifecycle('otherLogin', ns.otherLoginUi);
     ns.workspaceUi?.registerFeatureLifecycle('appLogin', ns.appLoginUi);
     ns.workspaceUi?.registerFeatureLifecycle('componentInspector', ns.componentInspectorUi);
-    ns.workspaceUi?.registerFeatureLifecycle('service', ns.servicesUi);
+    ns.workspaceUi?.registerFeatureLifecycle('service', ns.serviceLoader);
     await ns.workspaceUi?.init();
     ns.ui.observeActions?.();
     ns.workspaceUi?.syncHeader();

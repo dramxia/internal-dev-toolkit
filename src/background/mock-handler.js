@@ -225,25 +225,19 @@
         return { ok: false, error: 'tabId required' };
       }
 
-      // 向 content script 请求日志
-      const logResult = await new Promise((resolve) => {
-        chrome.tabs.sendMessage(tabId, { type: 'GET_REQUEST_LOG' }, (response) => {
-          if (chrome.runtime?.lastError) {
-            // Tab 未加载 content script（页面在扩展安装/重载前就已打开，或 URL 不匹配）
-            // 显式标记 csReady:false，让 Panel 提示刷新，而非显示为"暂无记录"
-            resolve({ ok: true, requests: [], csReady: false, reason: 'no_content_script' });
-            return;
-          }
-          // response 为空也视为 content script 未就绪
-          if (!response) {
-            resolve({ ok: true, requests: [], csReady: false, reason: 'no_response' });
-            return;
-          }
-          resolve({ ok: true, requests: response.requests || [], csReady: true });
-        });
-      });
-
-      return logResult;
+      const missing = { ok: true, requests: [], csReady: false, reason: 'no_content_script' };
+      const main = () => chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+      const frame = await main();
+      if (!frame?.documentId || frame.documentLifecycle !== 'active') return missing;
+      const log = await chrome.tabs.sendMessage(tabId, { type: 'GET_REQUEST_LOG' },
+        { documentId: frame.documentId }).catch(() => null);
+      const current = await main();
+      if (!log?.ok || current?.documentId !== frame.documentId || current.url !== frame.url ||
+          current.documentLifecycle !== 'active') return missing;
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.url !== frame.url || tab.pendingUrl) return missing;
+      return { ok: true, requests: log.requests || [], csReady: true,
+        documentId: frame.documentId, windowId: tab.windowId };
     } catch (err) {
       return { ok: false, error: err.message };
     }

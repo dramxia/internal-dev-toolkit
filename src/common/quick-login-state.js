@@ -233,12 +233,20 @@
   async function clear(scope = currentScope(), adminSessionId, tokenChange) {
     if (!hasChromeStorage()) return;
     const key = await getStorageKey(scope);
+    const tokenKey = scope && tokenChange && namespace.adminEnvironment.key('adminToken', scope);
+    const matchesChange = current => current?.token === tokenChange.newValue?.token &&
+      current?.refreshNonce === tokenChange.newValue?.refreshNonce &&
+      current?.updatedAt === tokenChange.newValue?.updatedAt;
+    // 校验失败时撤销收据也需要同一把锁，先在锁外校验，进锁后再确认仍是同一笔写入。
+    if (tokenKey) {
+      const current = await read(tokenKey);
+      if (!matchesChange(current)) return;
+      if (current?.refreshNonce && current.refreshedForSessionId === adminSessionId &&
+          await namespace.token.verifySilentRefresh(scope, adminSessionId, current)) return;
+    }
     return exclusive(async () => {
       await assertContext({ scope, adminSessionId });
-      if (scope && tokenChange) {
-        const current = await read(namespace.adminEnvironment.key('adminToken', scope));
-        if (current?.token !== tokenChange.newValue?.token) return;
-      }
+      if (tokenKey && !matchesChange(await read(tokenKey))) return;
       await storage('remove', key);
     });
   }

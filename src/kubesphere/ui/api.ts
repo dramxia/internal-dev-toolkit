@@ -1,129 +1,95 @@
-import type { RunControl, RunSummary, Store } from '../mate/types'
-import type { CardRun } from '../mate/deployedBranch'
-import type { Observation, PipelineIndex } from '../mate/observation'
-import type { Deployment, RunningImage } from '../mate/deployments'
-import type { PackageEvidence } from '../mate/packageEvidence'
+import { subscribe, supportsDisplay, target, type Display } from '../display/client'
+import { failure, type Failure, type AccountFields, type Catalog, type Commands, type Observations } from '../commands'
+import type { Observation } from '../mate/observation'
+export type { Binding, Repo, ReleaseJob } from '../release/model'
+export type { Prepared, Releases } from '../release/commands'
+export type { Catalog, Checks, Commands, HistoryResult, PackageRun, Plan, PreviewItem, Target } from '../commands'
 
-export type Catalog = Pick<Store, 'connection' | 'warning' | 'lastSync' | 'projects' | 'services' | 'workloads' | 'batches'>
-export type Target = 'test' | 'pre' | 'package'
-export type Checks = Partial<Record<'sonar' | 'semgrep' | 'arm', boolean>>
-export type PreviewItem = {
-  id: string
-  branch: string
-  branches: string[]
-  signature: string
-  error?: string
-  duplicate?: RunSummary
-  controls?: RunControl[]
-  deployStages?: string[]
-  buildStages?: string[]
-  reusable?: { number: string; runName: string; commit: string }
-}
-export type Plan = { token: string; items: PreviewItem[] }
-export type PackageRun = Pick<RunSummary, 'runName' | 'phase'> & {
-  number: string | null
-  created: number | null
-  match: 'unknown' | 'exact' | 'different'
-  verification?: PackageEvidence
-}
-export type HistoryResult = {
-  serviceId: string
-  pipeline: string
-  repository: string
-  repositoryHost: string | null
-  branch: string
-  signature: string
-  sonar: boolean
-  semgrep: boolean
-  page?: number
-  nextPage?: number
-  runs?: PackageRun[]
-  run?: PackageRun
-}
-export type Binding = {
-  id: string
-  name: string
-  repoId: string
-  path: string
-  host: string
-  repository: string
-  remote: string
-  target: string
-  serviceId: string
-  confirm: 'inherit' | 'always' | 'never'
-}
-export type Repo = Pick<Binding, 'repoId' | 'path' | 'host' | 'repository' | 'remote'> & {
-  remotes: string[]
-  branches: string[]
-  branch: string
-  head: string
-  staged: number
-  unstaged: number
-  untracked: number
-  ahead: number
-  indexTree: string
-  targetHead?: string
-  target?: string
-}
-export type ReleaseJob = {
-  id: string
-  bindingId: string
-  name: string
-  serviceId: string
-  branch: string
-  target: string
-  sourceCommit?: string
-  commit?: string
-  batchId?: string
-  started: number
-  finished?: number
-  status: 'running' | 'success' | 'failed' | 'unverified'
-  steps: { title: string; status: ReleaseJob['status'] | 'pending' | 'skipped'; at?: number; note?: string }[]
-  error?: string
-  canRetry: boolean
-}
-export type Releases = { confirm: boolean; bindings: Binding[]; jobs: ReleaseJob[] }
-export type Prepared = {
-  token: string
-  confirm: boolean
-  info: Repo
-  binding: Binding
-  alreadyDeployed?: boolean
+export class PanelError extends Error {
+  constructor(readonly detail: Failure) { super(detail.message) }
 }
 
-type Commands = {
-  read: [void, Catalog]
-  sync: [void, Catalog]
-  poll: [void, Catalog]
-  login: [void, void]
-  favorite: [{ id: string; favorite: boolean }, void]
-  latest: [{ id: string; cluster: string }, CardRun | null]
-  history: [{ id: string }, RunSummary[]]
-  observe: [{ request: Observation }, Deployment | Deployment[] | RunningImage[] | PipelineIndex | CardRun[]]
-  preview: [{ ids: string[]; target: Target; branch: string; checks?: Checks }, Plan]
-  submit: [{ token: string }, { batchId: string }]
-  packageHistory: [{ id: string; checks: Checks; page?: number; runName?: string }, HistoryResult]
-  resolve: [{ batchId: string; id: string; runName?: string }, void]
-  'release.read': [void, Releases]
-  'release.settings': [{ confirm: boolean }, void]
-  'release.choose': [void, Repo | null]
-  'release.inspect': [{ repoId: string; remote?: string; target?: string }, Repo]
-  'release.test': [{ binding: Binding }, { info: Repo }]
-  'release.save': [{ binding: Binding }, Binding]
-  'release.remove': [{ id: string }, void]
-  'release.prepare': [{ id: string }, Prepared]
-  'release.start': [{ token: string }, { jobId: string }]
-  'release.retry': [{ jobId: string }, { jobId: string }]
+export function accountFields(catalog: Catalog): AccountFields {
+  const { accountSubject, accountEpoch } = catalog
+  if (catalog.connection !== 'online' || typeof accountSubject !== 'string' || !/^[a-f0-9]{64}$/.test(accountSubject) ||
+      typeof accountEpoch !== 'string' || !accountEpoch.trim())
+    throw new PanelError(failure('account', 'conflict', '请先同步目录，核实当前登录账号和会话。'))
+  return { expectedSubject: accountSubject, expectedEpoch: accountEpoch }
 }
 
-// 消息与原有登录功能分流。通信中断时只提示用户核对原任务，绝不重发写请求。
-export async function send<K extends keyof Commands>(ks: K, ...args: Commands[K][0] extends void ? [] : [Commands[K][0]]): Promise<Commands[K][1]> {
-  const reply = await chrome.runtime.sendMessage({ ks, payload: args[0] ?? {} }).catch(() => null)
-  if (!reply) throw new Error('与扩展后台的连接已中断。如已提交，请先到运行中心核对原任务。')
-  if (reply.ok !== true) throw new Error(reply.error || '操作失败，请刷新后重试')
+type Args<K extends keyof Commands> = void extends Commands[K][0]
+  ? [payload?: Commands[K][0]] : [payload: Commands[K][0]]
+
+function validResponse(step: string, value: unknown) {
+  if (step === 'observe.identity') return typeof value === 'string' && (value === '' || /^[a-f0-9]{64}$/.test(value))
+  if (['observe.deployments', 'observe.images', 'observe.history', 'observe.latest', 'history'].includes(step))
+    return Array.isArray(value)
+  const item = value as Record<string, unknown> | null
+  if (step === 'observe.pipelines') return Array.isArray(item?.services) && Array.isArray(item?.warnings) && Array.isArray(item?.projects)
+  if (['read', 'sync', 'poll'].includes(step)) {
+    return !!item && typeof item.connection === 'string' &&
+      ['pending', 'online', 'recovering', 'login', 'denied', 'error'].includes(item.connection) &&
+      Array.isArray(item.projects) && Array.isArray(item.services) && Array.isArray(item.workloads) &&
+      Array.isArray(item.batches) && item.batches.every(b => typeof b?.id === 'string' && Array.isArray(b.tasks)) &&
+      typeof item.warning === 'string' && Number.isFinite(item.lastSync) &&
+      (item.accountSubject === undefined || (typeof item.accountSubject === 'string' && /^[a-f0-9]{64}$/.test(item.accountSubject))) &&
+      (item.accountEpoch === undefined || typeof item.accountEpoch === 'string')
+  }
+  if (step === 'release.read') return Array.isArray(item?.bindings) && Array.isArray(item.jobs) && typeof item.confirm === 'boolean'
+  if (step === 'preview') return Array.isArray(item?.items) && typeof item.token === 'string' && Number.isFinite(item.expires)
+  if (step === 'submit') return typeof item?.batchId === 'string' && !!item.batchId.trim()
+  if (step === 'release.start' || step === 'release.retry') return typeof item?.jobId === 'string' && !!item.jobId.trim()
+  return true
+}
+
+// 消息中断后不重发。旧后台的纯文字错误只作提示，不用于判断权限。
+export function send<R extends Observation>(ks: 'observe', payload: { request: R }): Promise<Observations[R['action']]>
+export function send<K extends keyof Commands>(ks: K, ...args: Args<K>): Promise<Commands[K][1]>
+export async function send(ks: keyof Commands, payload?: Commands[keyof Commands][0]) {
+  const step = ks === 'observe' && payload && 'request' in payload ? 'observe.' + payload.request.action : ks
+  const reply = await chrome.runtime.sendMessage({ ks, payload: payload ?? {} }).catch(() => null)
+  return response(step, reply)
+}
+
+function response(step: string, reply: { ok?: boolean; value?: unknown; detail?: Failure; error?: string } | null) {
+  if (!reply) throw new PanelError(failure(step, 'network', '与扩展后台的连接已中断。如已提交，请先到运行中心核对原任务。'))
+  if (reply.ok !== true) {
+    const detail = reply.detail
+    if (detail && detail.step === step && typeof detail.message === 'string' && typeof detail.category === 'string' &&
+        typeof detail.readRetry === 'boolean' && typeof detail.possiblyAccepted === 'boolean') throw new PanelError(detail)
+    throw new PanelError(failure(step, 'unknown', typeof reply.error === 'string' ? reply.error : '操作失败，请刷新后重试'))
+  }
+  if (!validResponse(step, reply.value))
+    throw new PanelError(failure(step, 'invalid', '后台响应格式异常。如已提交，请先核对原任务。'))
   return reply.value
 }
 
-export function observe<T>(request: Observation) {
-  return send('observe', { request }) as Promise<T>
+async function displayResult(display: Display, ks: string, payload: unknown, step = ks) {
+  if (display.signal.aborted || Date.now() >= display.deadline)
+    throw new PanelError(failure(step, 'timeout', '已停止读取或查询超时', false))
+  const reply = await subscribe(display, ks, payload).catch(() => {
+    if (display.signal.aborted || Date.now() >= display.deadline)
+      throw new PanelError(failure(step, 'timeout', '已停止读取或查询超时', false))
+    throw new PanelError(failure(step, 'network', '与扩展后台的连接已中断，请重试', false))
+  })
+  const value = response(step, reply as Parameters<typeof response>[1])
+  if ((ks === 'latest' && value !== null && typeof (value as { runName?: unknown })?.runName !== 'string') ||
+      (step === 'observe.detail' && (value as { kind?: string })?.kind !== 'deployments'))
+    throw new PanelError(failure(step, 'invalid', '查询结果格式异常，请重新读取', false))
+  return value
+}
+
+export function readCard<K extends 'history' | 'latest'>(display: Display, ks: K,
+  payload: Commands[K][0]): Promise<Commands[K][1]> {
+  if (!supportsDisplay() && !display.signal.aborted && Date.now() < display.deadline)
+    return send(ks, ...[payload] as Args<K>)
+  return displayResult(display, ks, payload) as Promise<Commands[K][1]>
+}
+
+export function observe<R extends Observation>(request: R, display?: Display): Promise<Observations[R['action']]> {
+  if (!display || request.action === 'identity' ||
+      (!supportsDisplay() && !display.signal.aborted && Date.now() < display.deadline))
+    return send('observe', { request })
+  return displayResult(display, 'observe', { request: target(request) }, 'observe.' + request.action) as
+    Promise<Observations[R['action']]>
 }

@@ -1,6 +1,5 @@
 import { ORIGIN } from './mate/defaults'
-import { requestJSON } from './mate/transport'
-import { writableRunPath } from './mate/writeGuard'
+import { requestJSON, runIdentity } from './mate/transport'
 import { isDingTalkLabel, isLoginPage } from './mate/login'
 import { SESSION_PORT } from './mate/page'
 
@@ -19,7 +18,6 @@ function dingTalkEntry() {
 
 if (window.top === window && location.origin === ORIGIN) {
   let launched = false
-  let grant: { url: string; expires: number } | undefined
   chrome.runtime.onConnect.addListener((port) => {
     const { sender } = port
     if (
@@ -30,7 +28,11 @@ if (window.top === window && location.origin === ORIGIN) {
     )
       return
     let consumed = false
+    let disconnected = false
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
     port.onDisconnect.addListener(() => {
+      disconnected = true
+      controller?.abort()
       consumed = true
     })
     const respond = (value: unknown) => {
@@ -68,36 +70,24 @@ if (window.top === window && location.origin === ORIGIN) {
         entry.click()
         return
       }
-      if (message.action === 'ks-request') {
-        if (message.spec?.body) {
-          const approved = grant
-          grant = undefined
-          if (
-            !approved ||
-            approved.url !== location.href ||
-            approved.expires <= Date.now() ||
-            !writableRunPath(message.spec.path, location.pathname)
-          ) {
-            respond({ status: 403 })
-            return
-          }
+      if (message.action === 'ks-request' || message.action === 'ks-scoped-read') {
+        const { spec, subject } = message
+        if (message.action !== 'ks-scoped-read' || !spec || spec.body !== undefined ||
+            typeof spec.path !== 'string' || spec.path === '/oauth/userinfo' ||
+            typeof subject !== 'string' || !/^[a-f0-9]{64}$/.test(subject)) {
+          respond({ status: 403 })
+          return
         }
-        void requestJSON(message.spec, message.spec?.path === '/oauth/userinfo')
-          .then(respond, () => respond({ status: 0 }))
-        return
-      }
-      if (message.action === 'ks-can-run' && message.url === location.href) {
-        const content = document.body.innerText
-        const button = Array.from(document.querySelectorAll('button')).find(
-          (b) => b.innerText.replace(/\s/g, '') === '运行' && b.getClientRects().length,
-        )
-        grant = undefined
-        if (content.includes('登录') && !content.includes('流水线配置')) respond('login')
-        else if (content.includes('没有权限') || content.includes('无权访问')) respond('denied')
-        else if (button && !button.disabled && button.getAttribute('aria-disabled') !== 'true') {
-          grant = { url: location.href, expires: Date.now() + 10_000 }
-          respond('allowed')
-        } else respond('waiting')
+        // 端口只消费一次，身份和业务读取都在创建端口的同一主文档内完成。
+        const scope = { deadline: spec.deadline, signal: controller?.signal }
+        const current = async () => !disconnected && await runIdentity(spec.deadline, scope) === subject &&
+          !disconnected && window.top === window && location.origin === ORIGIN
+        const read = async () => {
+          if (!await current()) return
+          const reply = await requestJSON(spec, false, scope.signal)
+          if (!disconnected && await current()) return { subject, reply }
+        }
+        void read().then(result => respond(result ?? { status: 403 }), () => respond({ status: 0 }))
       }
     })
   })

@@ -33,14 +33,7 @@ export function runServiceId(path: string) {
   return [target[1], target[2], target[3]].join(':')
 }
 
-/** 仅匹配完整的预生产运行集合。转发时还须核对当前页面所属项目和流水线。 */
-export function writableRunPath(path: string, pagePath?: string) {
-  const serviceId = runServiceId(path)
-  if (!serviceId) return false
-  if (pagePath === undefined) return true
-  const [, project, pipeline] = serviceId.split(':')
-  const workspace = pagePath.split('/')[1]
-  if (!isSegment(workspace)) return false
-  const prefix = `/${workspace}/clusters/${DEFAULT_CLUSTER}/devops`
-  return pagePath === `${prefix}/${project}/pipelines/${pipeline}/pipeline`
+/** 只允许直连预生产运行集合，内容脚本没有写入路径。 */
+export function writableRunPath(path: string) {
+  return !!runServiceId(path)
 }

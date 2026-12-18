@@ -1010,16 +1010,56 @@
     return state.adminTokenAvailable;
   }
 
+  function buildClientSessionUser(source, fallbackTenant) {
+    if (!source || typeof source !== 'object') return undefined;
+    const tenantId = String(source.tenantId || fallbackTenant?.tenantId || '').trim();
+    const id = String(source.loginId || source.id || '').trim();
+    if (!tenantId || !id) return undefined;
+    const rawIndustry = source.industry ?? fallbackTenant?.industry;
+    const industry = rawIndustry !== undefined && rawIndustry !== null && rawIndustry !== '' ? rawIndustry : 1;
+    return { tenantId, id, industry };
+  }
+
+  function matchesClientSessionUser(target, sessionUser, fallbackTenant) {
+    if (!target || !sessionUser) return false;
+    const targetTenantId = String(target.tenantId || fallbackTenant?.tenantId || '').trim();
+    const targetId = String(target.loginId || target.id || '').trim();
+    return Boolean(targetTenantId && targetId &&
+      targetTenantId === String(sessionUser.tenantId || '').trim() &&
+      targetId === String(sessionUser.id || '').trim());
+  }
+
+  function applyRefreshedClientSession(sessionUser, refreshed) {
+    if (!sessionUser || !refreshed || typeof refreshed !== 'object') return;
+    const aiToken = typeof refreshed.aiToken === 'string' ? refreshed.aiToken.trim() : '';
+    const origin = typeof refreshed.origin === 'string' ? refreshed.origin.trim() : '';
+    if (!aiToken) return;
+    const t = state.teacher;
+    if (t.selectedUser && matchesClientSessionUser(t.selectedUser, sessionUser, t.selectedTenant)) {
+      t.selectedUser.aiToken = aiToken;
+      if (origin) t.selectedUser.origin = origin;
+    }
+    const s = state.student;
+    if (s.selectedAccount?.session && matchesClientSessionUser(s.selectedAccount, sessionUser)) {
+      s.selectedAccount.session.aiToken = aiToken;
+      if (origin) s.selectedAccount.session.origin = origin;
+    }
+  }
+
   async function request(type, payload) {
     const epoch = sessionEpoch;
     const owner = context();
     if (!isCurrent(epoch)) throw new Error('后台环境已切换，请重新查询');
-    if (activeScope) payload = { ...payload, ...owner };
-    const response = await messages.sendToBackground({ type, payload, ...owner });
+    const requestPayload = activeScope ? { ...payload, ...owner } : payload;
+    const response = await messages.sendToBackground({ type, payload: requestPayload, ...owner });
     if (!isCurrent(epoch)) throw new Error('后台环境或账号已切换，请重新查询');
     if (activeScope) await ns.quickLoginStateStorage.assertContext(owner);
     if (!isCurrent(epoch)) throw new Error('后台环境或账号已切换，请重新查询');
     if (!response || !response.ok) throw new Error(response?.error || '请求失败');
+    const refreshedSession = response._refreshedSession || response.res?._refreshedSession;
+    if (refreshedSession && requestPayload?.sessionUser && isCurrent(epoch)) {
+      applyRefreshedClientSession(requestPayload.sessionUser, refreshedSession);
+    }
     return response.res ?? response;
   }
 
@@ -1218,13 +1258,16 @@
       throw new Error('AI 平台登录地址无效');
     }
     // 保留登录链接中的完整 token，与 AI 平台 getToken() 的跳转参数一致。
-    const token = login.searchParams.get('token');
-    if (!token?.trim()) throw new Error('登录链接中未找到 AI 平台 token');
+    const original = login.searchParams.get('token');
+    if (!original?.trim()) throw new Error('登录链接中未找到 AI 平台 token');
+    const refreshed = response?._refreshedSession;
+    const token = refreshed?.aiToken
+      ? (original.match(/^Bearer\s+/i)?.[0] || '') + refreshed.aiToken : original;
     const app = tenant.extractListData(response).find((item) => item?.name === 'AI评价系统');
     if (typeof app?.linkUrl !== 'string' || !app.linkUrl.trim()) throw new Error('当前账号未配置 AI评价系统链接');
     let target;
     try {
-      target = new URL(app.linkUrl, login.origin);
+      target = new URL(app.linkUrl, refreshed?.origin || login.origin);
     } catch (_) {
       throw new Error('AI评价系统链接无效');
     }
@@ -1495,9 +1538,11 @@
     if (!user.aiToken || !user.origin) throw new Error('请重新选择教师，再刷新学生列表后重试');
     let page;
     try {
+      const sessionUser = buildClientSessionUser(user, t.selectedTenant);
       page = pageFrom(await request('FETCH_STUDENTS', {
         origin: user.origin, aiToken: user.aiToken, current: 1, size: 100,
         account: student.account, code: student.account ? '' : student.code, clazzId: student.classId,
+        ...(sessionUser ? { sessionUser } : {}),
       }));
     } catch (_) {
       throw new Error(retry);
@@ -2023,9 +2068,11 @@
     t.teacherError = '';
     renderTeacherShell();
     try {
+      const sessionUser = buildClientSessionUser(t.selectedUser, t.selectedTenant);
       const response = await request('FETCH_TEACHERS', {
         origin: t.selectedUser.origin,
         aiToken: t.selectedUser.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         current: t.teacherPage.current,
         size: t.teacherPage.size,
         name: t.teacherNameKeyword,
@@ -2169,9 +2216,11 @@
     resetTeacherScope(t);
     renderTeacherStudentArea('加载教师教学班级中...');
     try {
+      const sessionUser = buildClientSessionUser(t.selectedUser, t.selectedTenant);
       const detailResponse = await request('FETCH_TEACHER_DETAIL', {
         origin: t.selectedUser.origin,
         aiToken: t.selectedUser.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         id: teacherItem.id,
       });
       if (requestId !== t.teacherDetailRequestId) return;
@@ -2180,6 +2229,7 @@
       const treeResponse = await request('FETCH_SCHOOL_DEPT_TREE', {
         origin: t.selectedUser.origin,
         aiToken: t.selectedUser.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         semesterId,
       });
       if (requestId !== t.teacherDetailRequestId) return;
@@ -2236,7 +2286,12 @@
       if (requestId !== state.teacher.studentRequestId || detailRequestId !== state.teacher.teacherDetailRequestId) {
         return { stale: true, records: [] };
       }
+      const activeUser = state.teacher.selectedUser;
+      const useActiveUser = activeUser && matchesClientSessionUser(activeUser, payload.sessionUser, state.teacher.selectedTenant) &&
+        activeUser.origin && activeUser.aiToken;
       const response = await request('FETCH_STUDENTS', Object.assign({}, payload, {
+        origin: useActiveUser ? activeUser.origin : payload.origin,
+        aiToken: useActiveUser ? activeUser.aiToken : payload.aiToken,
         current,
         size,
         clazzId: '',
@@ -2467,9 +2522,11 @@
         .map((id) => String(id || ''));
       return values.some((id) => id && classIds.has(id));
     };
+    const sessionUser = buildClientSessionUser(t.selectedUser, t.selectedTenant);
     const requestPayload = {
       origin: t.selectedUser.origin,
       aiToken: t.selectedUser.aiToken,
+      ...(sessionUser ? { sessionUser } : {}),
       current: t.studentPage.current,
       size: t.studentPage.size,
       name: t.studentNameKeyword,
@@ -3074,7 +3131,7 @@
     persistStateSoon();
   }
 
-  async function fetchStudentPageAll(session, query, requestId) {
+  async function fetchStudentPageAll(session, query, requestId, sessionUser) {
     const records = [];
     let current = 1;
     let total = 0;
@@ -3082,9 +3139,14 @@
     const maxPages = 50;
     do {
       if (requestId !== state.student.relationRequestId) return records;
+      const activeAccount = state.student.selectedAccount;
+      const activeSession = activeAccount?.session && matchesClientSessionUser(activeAccount, sessionUser) &&
+        activeAccount.session.origin && activeAccount.session.aiToken
+        ? activeAccount.session : session;
       const response = await request('FETCH_STUDENTS', Object.assign({
-        origin: session.origin,
-        aiToken: session.aiToken,
+        origin: activeSession.origin,
+        aiToken: activeSession.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         current,
         size,
       }, query || {}));
@@ -3104,6 +3166,7 @@
   }
 
   async function fetchStudentCandidates(account, session, requestId) {
+    const sessionUser = buildClientSessionUser(account);
     const queries = [];
     if (account.account) queries.push({ account: account.account });
     if (account.username) queries.push({ name: account.username });
@@ -3114,7 +3177,7 @@
       try {
         // 不同 AI 平台版本对 account/code 等可选筛选字段支持不一致；
         // 单个精确筛选被拒绝时继续尝试其它字段，最后仍会做一次无筛选扫描。
-        records = await fetchStudentPageAll(session, query, requestId);
+        records = await fetchStudentPageAll(session, query, requestId, sessionUser);
       } catch (error) {
         continue;
       }
@@ -3131,7 +3194,7 @@
     if (requestId !== state.student.relationRequestId) return { matches: [], matchedBy: '' };
     let fallback;
     try {
-      fallback = await fetchStudentPageAll(session, {}, requestId);
+      fallback = await fetchStudentPageAll(session, {}, requestId, sessionUser);
     } catch (error) {
       // 全量扫描失败时抛出实际错误，供 UI 展示。
       throw error;
@@ -3168,9 +3231,11 @@
     clearRelationTeacherResult('正在加载班级与教师关系…');
     renderStudentRelationShell();
     try {
+      const sessionUser = buildClientSessionUser(account);
       const semesterResponse = await request('FETCH_SEMESTERS', {
         origin: session.origin,
         aiToken: session.aiToken,
+        ...(sessionUser ? { sessionUser } : {}),
         current: 1,
         size: 999,
       });
@@ -3182,15 +3247,18 @@
       s.semesters = semesters;
       s.semesterId = tenant.resolveSemesterId(semesters, preferredSemesterId);
 
+      const activeSession = getStudentSession() || session;
       const [treeResponse, teacherResponse] = await Promise.all([
         request('FETCH_SCHOOL_DEPT_TREE', {
-          origin: session.origin,
-          aiToken: session.aiToken,
+          origin: activeSession.origin,
+          aiToken: activeSession.aiToken,
+          ...(sessionUser ? { sessionUser } : {}),
           semesterId: s.semesterId,
         }),
         request('FETCH_CLASS_TEACHERS', {
-          origin: session.origin,
-          aiToken: session.aiToken,
+          origin: activeSession.origin,
+          aiToken: activeSession.aiToken,
+          ...(sessionUser ? { sessionUser } : {}),
           semesterId: s.semesterId,
         }),
       ]);
@@ -3198,7 +3266,7 @@
       s.classes = tenant.extractClassOptions(treeResponse);
       s.classTeacherMap = tenant.buildClassTeacherMap(teacherResponse);
       if (!s.classes.length) throw new Error('该学期暂无班级数据');
-      const candidates = await fetchStudentCandidates(account, session, requestId);
+      const candidates = await fetchStudentCandidates(account, getStudentSession() || activeSession, requestId);
       if (requestId !== s.relationRequestId) return;
       s.matchedStudents = candidates.matches || [];
       s.matchedBy = candidates.matchedBy || '';
@@ -3694,7 +3762,12 @@
       else if (action === 'aiReview') {
         const session = tenant.parseVirtualLoginUrl(url);
         if (!session.origin || !session.token) throw new Error('未能从登录链接中解析 AI 平台会话');
-        const apps = await request('FETCH_OTHER_APPS', { origin: session.origin, aiToken: session.token });
+        const sessionUser = buildClientSessionUser(meta, mode === 'teacher' ? state.teacher.selectedTenant : null);
+        const apps = await request('FETCH_OTHER_APPS', {
+          origin: session.origin,
+          aiToken: session.token,
+          ...(sessionUser ? { sessionUser } : {}),
+        });
         target = buildAiReviewUrl(url, apps, targetLocalPort);
       } else target = buildDirectUrl(url, targetLocalPort);
       if (!valid()) throw new Error('租户选择已更改，请重新打开');
@@ -4595,27 +4668,54 @@
       const session = changes[key('adminSession')];
       const token = changes[key('adminToken')];
       const cleared = changes.pluginCacheRevision;
-      if (!cleared && !session && token?.oldValue?.token === token?.newValue?.token) return;
+      if (!cleared && !session && token?.oldValue?.token === token?.newValue?.token &&
+          token?.oldValue?.refreshNonce === token?.newValue?.refreshNonce) return;
       const previous = context();
       const edits = dirtyPreferences;
       const site = pendingSiteEdit;
-      // 换账号后可能紧接着撤下凭证。异步恢复前也要保留新会话编号，供下一次清理核对。
-      resetState(session ? session.newValue : { id: previous.adminSessionId }, token && !token.newValue?.token ? false : null);
-      const epoch = sessionEpoch;
-      const notify = relationFeedback(true);
-      const reset = async () => {
-        if (cleared && !session) {
-          if (Object.keys(edits).length) await ns.quickLoginStateStorage.savePreferences(previous, edits);
-          if (site) await ns.quickLoginStateStorage.saveRelationSite(previous, site);
-        }
-        // 单独改 Token 仍撤掉原查询。迁移一次提交新会话和快照，按持久化会话及清理版本重读，
-        // 不依赖另一个窗口何时收到环境切换通知。普通登录同时写入空快照。
-        if (token && !session) await ns.quickLoginStateStorage?.clear(previous.scope, previous.adminSessionId, token);
-        if (isCurrent(epoch)) await restoreContext(!cleared, notify);
+      const runReset = () => {
+        // 换账号后可能紧接着撤下凭证。异步恢复前也要保留新会话编号，供下一次清理核对。
+        resetState(session ? session.newValue : { id: previous.adminSessionId }, token && !token.newValue?.token ? false : null);
+        const epoch = sessionEpoch;
+        const notify = relationFeedback(true);
+        const reset = async () => {
+          if (cleared && !session) {
+            if (Object.keys(edits).length) await ns.quickLoginStateStorage.savePreferences(previous, edits);
+            if (site) await ns.quickLoginStateStorage.saveRelationSite(previous, site);
+          }
+          // 单独改 Token 仍撤掉原查询。迁移一次提交新会话和快照，按持久化会话及清理版本重读，
+          // 不依赖另一个窗口何时收到环境切换通知。普通登录同时写入空快照。
+          if (token && !session) await ns.quickLoginStateStorage?.clear(previous.scope, previous.adminSessionId, token);
+          if (isCurrent(epoch)) await restoreContext(!cleared, notify);
+        };
+        reset().catch((error) => {
+          if (isCurrent(epoch)) notify('关系页更新失败。' + error.message, 'err');
+        });
       };
-      reset().catch((error) => {
-        if (isCurrent(epoch)) notify('关系页更新失败。' + error.message, 'err');
-      });
+      // 每次续期都签发新的随机值。复制旧标记替换 Token 时立即作废在途请求。
+      if (!cleared && !session && token?.newValue?.token && adminSessionId &&
+          token.newValue.refreshNonce && token.newValue.refreshNonce !== token.oldValue?.refreshNonce &&
+          typeof token.newValue.refreshedForSessionId === 'string' &&
+          token.newValue.refreshedForSessionId === adminSessionId) {
+        const epoch = sessionEpoch;
+        const expectedScope = activeScope;
+        const expectedSessionId = adminSessionId;
+        ns.token.isSilentRefreshOrSuperseded(expectedScope, expectedSessionId, token.newValue).then(valid => {
+          if (!isCurrent(epoch) || activeScope !== expectedScope || adminSessionId !== expectedSessionId) return;
+          if (!valid) return runReset();
+          state.adminTokenAvailable = true;
+          renderAuthAvailability();
+        }).catch(() => {
+          if (!isCurrent(epoch) || activeScope !== expectedScope || adminSessionId !== expectedSessionId) return;
+          runReset();
+        });
+        return;
+      }
+      // 外部覆盖没有续期标记时也要撤销旧收据。界面仍立即清空，不等待异步校验。
+      if (!session && token?.oldValue?.refreshNonce) {
+        ns.token.verifySilentRefresh(activeScope, adminSessionId, token.newValue).catch(() => {});
+      }
+      runReset();
     });
   }
 

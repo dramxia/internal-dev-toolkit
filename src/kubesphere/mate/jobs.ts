@@ -1,24 +1,38 @@
+import { checkBuildOwner } from './buildIdentity'
+import { evidenceScope, type EvidenceScope } from './evidenceScope'
 import * as api from './api'
 import { runUrl } from './catalog'
-import { runningVersion } from './deployments'
-import { deploymentEvidence, verifyPackage } from './packageEvidence'
-import { fingerprint, inSubmissionWindow, locate, plan } from './planner'
-import { deploymentResult, judge, summary } from './runstate'
-import { isTestOnly, taskTargets } from './targets'
-import { testWorkload } from './testWorkload'
-import { change, read, checkLoginSignal, tasksOf } from './store'
+import { inSubmissionWindow, locate, plan } from './planner'
+import { checkRetrySource, RetryConflict, type RetryAttempt, type RetrySource } from './retryHistory'
+import { checkRetryOwner, checkRetryStages } from './retryStageCheck'
+import { canEndTracking, canRecheck, sameRun, summary } from './runstate'
+import { checked, inspect } from './tracking'
+import { activeJobs, changeActive, connectionOnly, matchesAccount, ownsRecord } from './storage'
+import { ownsTask, runAccount, runAccountKey, type AccountScope } from './accountScope'
+import { assertAvailable, completePlan, releasePlan, samePlan, samePolicy } from './reservations'
+import { batchConflicts } from './releaseTargets'
+import { claimHandoff } from '../release/reservations'
+import { targetRevision } from './targetRevision'
+import { verifyDependencies } from './waveDependencies'
+import type { WaveTicket } from './planTicket'
+import { change, submissionVersion, readForPoll, readPanel, checkLoginSignal, tasksOf } from './store'
 import { describeError, KsError, parallel } from './shared'
 import type { RunChannel } from './transport'
 import { POLICY } from './defaults'
 import { checkTarget, sameService } from './mateRequests'
 import { badge, finish, following } from './notices'
-import type { Batch, Mode, Preview, Store, Task } from './types'
+import type { Batch, Mode, Preview, Service, Store, Task } from './types'
 
 const busy = new Set<string>()
 const checking = new Set<string>()
 // 仅在本次后台生命周期内复用已核验的日志。重启后先重查原运行、阶段和实际检出。
-const verifiedForReadiness = new Set<string>()
+const verifiedForReadiness = new Map<string, { epoch: string; revision: number }>()
 const operationKey = (item: Task | Preview) => item.service.id
+
+function sameTarget(service: Service, state: Store) {
+  const matches = state.services.filter(s => s.id === service.id)
+  return matches.length === 1 && sameService(service, matches[0]) && service.workloadMode === matches[0]!.workloadMode
+}
 
 /** 批次入库和实际发送前都核对，避免核权期间会话已失效仍发出运行请求。 */
 export function assertSessionForSubmit(state: Store) {
@@ -29,171 +43,82 @@ export function assertSessionForSubmit(state: Store) {
   if (state.connection !== 'online') throw new KsError('当前连接异常，请重新连接后确认部署或打包', 409)
 }
 
-async function update(batchId: string, task: Task, beforeSend = false) {
-  await change((s) => {
-    if (beforeSend) {
-      assertSessionForSubmit(s)
-      const current = s.services.find((item) => item.id === task.service.id)
-      if (!sameService(task.service, current)) throw new KsError('服务已下线或关联已更新，未发送请求', 409)
-    }
+async function update(
+  batchId: string,
+  task: Task,
+  action: 'poll' | 'outcome' | 'send' | 'resolve' | 'recheck' = 'poll',
+  original?: Task,
+  account?: AccountScope,
+  scope?: EvidenceScope,
+) {
+  // 发送栈只可回填自己创建的请求（下方核对批次、请求号、版本和阶段）。
+  // 身份已变化也要记录未发出或受理待核事实，禁止按新账号回查或通知。
+  scope?.checkOwner()
+  const outcome = action === 'outcome'
+  if (!account || (!outcome && !await ownsRecord('batch', batchId, account))) {
+    if (action === 'poll') return false
+    throw new KsError('登录账号或原任务已变化，请重新核对', 409)
+  }
+  scope?.checkOwner()
+  const beforeSend = action === 'send'
+  let applied: Task | undefined
+  const apply = (s: Pick<Store, 'batches'>) => {
     const b = s.batches.find((x) => x.id === batchId)
     const i = b?.tasks.findIndex((t) => t.service.id === task.service.id) ?? -1
     const old = b?.tasks[i]
-    if (!b || !old || !following(old) || (beforeSend && old.phase !== 'submitting')) {
-      if (beforeSend) throw new KsError('部署或打包任务已失效，未发送请求', 409)
+    if (!b || !old || old.trackingRevision !== task.trackingRevision ||
+        (old.requestId !== task.requestId && !(old.phase === 'submitting' && task.reused)) ||
+        (!beforeSend && old.started !== task.started) ||
+        (action === 'recheck' ? !canRecheck(old) : !following(old)) ||
+        (action === 'resolve' && !canEndTracking(old)) ||
+        (original && (original.run?.runName !== old.run?.runName || original.run?.number !== old.run?.number ||
+          original.phase !== old.phase || original.signature !== old.signature)) ||
+        (beforeSend && (old.phase !== 'submitting' || old.signature !== task.signature ||
+          old.expectedCommit !== task.expectedCommit || !samePlan(old, task)))) {
+      if (action !== 'poll') throw new KsError('当前任务已更新，请重新核对', 409)
       return
     }
-    // 轮询可能早于人工核对取到快照。迟到的查询不能撤销或替换已确认的运行资源名。
-    if (old.run && old.run.runName !== task.run?.runName) {
-      // 只允许撤下首次详情核对时发现的旧回执，记录下来排除后续认领。
-      if (task.run || old.phase !== 'queued' || !task.previous.includes(old.run.runName)) return
+    // 已锁定的运行只允许在首次回执冲突时撤下，绝不替换为另一个运行。
+    if (old.run && old.run.runName !== task.run?.runName &&
+        (task.run || old.phase !== 'queued' || !task.previous.includes(old.run.runName))) return
+    const saved = { ...task, trackingRevision: (old.trackingRevision ?? 0) + 1 }
+    b.tasks[i] = saved
+    finish(b, saved)
+    applied = saved
+  }
+  if (outcome) await changeActive(batches => apply({ batches }))
+  else if (action === 'poll') await changeActive(batches => apply({ batches }), account)
+  else await change(s => {
+    scope?.checkOwner()
+    if (!matchesAccount(s, account)) throw new KsError('登录账号或会话已变化，请重新核对', 409)
+    if (beforeSend) {
+      assertSessionForSubmit(s)
+      if (!sameTarget(task.service, s)) throw new KsError('服务已下线或关联已更新，未发送请求', 409)
     }
-    b.tasks[i] = task
-    finish(b, task)
+    apply(s)
   })
+  if (applied) Object.assign(task, applied)
+  return !!applied
 }
 
-function unverified(task: Task, note: string): Task {
-  return { ...task, phase: 'unverified', note, readinessUntil: undefined }
-}
-
-async function refreshReadiness(task: Task, services: Store['services']): Promise<Task> {
-  const target = taskTargets(task)
-  const test = isTestOnly(target)
-  const next = { ...task, stage: '核对新版本实例' }
-  if (test && !next.testWorkload)
-    next.testWorkload = await testWorkload(task.service, services).catch(() => undefined)
-  const workload = target.pre ? task.service.workload : next.testWorkload
-  if (
-    !workload ||
-    workload.kind !== 'deployments' ||
-    (task.service.namespace && workload.namespace !== task.service.namespace)
-  )
-    return unverified(next, '发布阶段成功，未找到可唯一核实的目标部署，请核对命名空间')
-  if (
-    !next.image ||
-    !next.checkedOutCommit ||
-    !next.deployed ||
-    (next.expectedCommit && next.checkedOutCommit !== next.expectedCommit)
-  )
-    return unverified(next, '缺少本次构建的提交或推送镜像摘要，无法核实运行版本')
-  next.ready = await runningVersion(workload, next.image).catch(() => undefined)
-  if (next.ready === true)
-    return {
-      ...next,
-      phase: 'success',
-      readinessUntil: undefined,
-      note: '已核实构建版本、发布阶段和全部就绪实例的镜像摘要',
-    }
-  if (next.ready === undefined)
-    return unverified(next, '发布阶段成功，当前实例归属、镜像版本或就绪证据不足，请核对是否仍运行旧版本')
-  const until = task.readinessUntil ?? Date.now() + POLICY.readinessTimeout
-  if (Date.now() >= until) return unverified(next, '发布阶段成功，新版本实例未在预期时间内全部就绪')
-  return { ...next, phase: 'running', readinessUntil: until, note: '发布阶段成功，等待新版本实例全部就绪' }
-}
-
-async function track(task: Task, services: Store['services']): Promise<Task> {
-  const readinessUntil = task.readinessUntil
-  if (readinessUntil) {
-    task = { ...task, readinessUntil: undefined, checkedOutCommit: undefined, image: undefined, ready: undefined }
-  }
-  const s = task.service
-  const selected =
-    task.run ??
-    (await locate(
-      task,
-      await api.submissionHistory(s, Date.now() + POLICY.evidenceTimeout, { reconcileSince: task.started - 5000 }),
-    ))
-  if (!selected) return { ...task, phase: 'unknown', note: '未能唯一匹配本次运行，正在回查。请勿重复提交。' }
-  let run
-  try {
-    run = await api.runInfo(s, selected.runName)
-  } catch (error) {
-    if (!task.run || !(error instanceof KsError) || error.code !== 404) throw error
-    const missingCount = (task.missingCount ?? 0) + 1
-    if (missingCount < 3)
-      return { ...task, missingCount, note: '未找到原运行，稍后继续查询，请勿重复提交' }
-    return {
-      ...task,
-      missingCount,
-      phase: 'unknown',
-      note: '连续未找到原运行，仍在查询原记录。请到控制台核实后手动结束跟踪，请勿重复提交。',
-    }
-  }
-  if (!task.reused && !inSubmissionWindow(task, run)) {
-    if (task.phase === 'queued' && !selected.number && run.created)
-      return {
-        ...task,
-        previous: [...task.previous, run.runName],
-        run: undefined,
-        phase: 'unknown',
-        note: '回执时间不符，未能唯一匹配本次运行，正在回查。请勿重复提交。',
-      }
-    return unverified(task, '无法核实原运行的创建时间，请核对运行详情')
-  }
-  const matches =
-    !run.invalidParameters &&
-    !!run.jenkinsfile &&
-    (await fingerprint(run.values, run.jenkinsfile, task.configuration)) === task.signature
-  if (
-    (selected.number && selected.number !== run.number) ||
-    ((run.phase === 'success' || (task.expectedCommit && run.phase === 'failed')) && !matches)
-  )
-    return unverified(
-      { ...task, run: summary(run) },
-      '实际运行编号、定义或参数与确认时不一致，请核对运行详情',
-    )
-  const stages = await api.nodes(s, run.runName).catch(() => [])
-  const next = judge(task, run, stages)
-  delete next.missingCount
-  if (next.mode === 'deploy' && matches) {
-    const deployed = deploymentResult(task, stages)
-    if (task.deployed === true || deployed === true) next.deployed = true
-    else if (deployed === false) next.deployed = false
-    else delete next.deployed
-    if (run.phase === 'failed') {
-      if (next.deployed === true) next.note = '发布阶段已成功，流水线失败，请核对实际版本和实例'
-      else if (deployed === false) next.retrySafe = true
-      else return unverified(next, '流水线失败，无法确认发布阶段是否已生效，请核对原运行')
-    }
-  }
-  if (run.phase !== 'success') return next
-  const deadline = Date.now() + POLICY.evidenceTimeout
-  if (next.mode === 'package') {
-    if (next.phase !== 'success') return next
-    const evidence = await verifyPackage(next, deadline, run)
-    if (evidence.status !== 'complete')
-      return unverified(next, evidence.missingEvidence.join('，') || '无法核实完整的打包提交号')
-    next.checkedOutCommit = evidence.checkedOutCommit!
-    return next
-  }
-
-  // 分别记录阶段和版本，缺证时不把流水线成功暴露为已上线。
-  const evidence = await deploymentEvidence(next, run, deadline).catch(() => undefined)
-  next.checkedOutCommit = evidence?.commit
-  next.image = evidence?.image
-  if (next.phase !== 'success') return next
-  if (!next.checkedOutCommit || !next.buildStages.length)
-    return unverified(next, '发布阶段成功，缺少实际构建的完整检出提交或构建阶段证据')
-  if (task.expectedCommit && next.checkedOutCommit !== task.expectedCommit)
-    return unverified(next, '实际检出提交与指定版本不一致，目标分支可能已被其他人更新')
-  return refreshReadiness({ ...next, readinessUntil }, services)
-}
-
-async function check(batch: string, t: Task, services: Store['services']) {
+async function check(batch: string, t: Task, state: Store) {
   const key = batch + '|' + t.service.id
-  if (t.phase === 'submitting' || busy.has(operationKey(t)) || checking.has(key)) return
+  if (t.phase === 'submitting' || t.manualOnly || busy.has(operationKey(t)) || checking.has(key) ||
+      (t.nextCheckAt && t.nextCheckAt > Date.now())) return
   checking.add(key)
   try {
-    const next = t.readinessUntil && verifiedForReadiness.has(key)
-      ? await refreshReadiness(t, services)
-      : await track(t, services)
-    await update(batch, next)
-    if (next.readinessUntil) verifiedForReadiness.add(key)
+    const account = { subject: state.accountSubject ?? '', epoch: state.accountEpoch ?? '' }
+    if (!await ownsTask('batch', batch, account)) return
+    const verified = verifiedForReadiness.get(key)
+    const readyOnly = !!t.readinessUntil && verified?.epoch === account.epoch &&
+      verified.revision === t.trackingRevision
+    const scope = evidenceScope(account, Math.min(t.readinessUntil ?? Infinity, Date.now() + POLICY.evidenceTimeout))
+    const next = await inspect(t, scope, readyOnly)
+    if (scope.failed || !await ownsTask('batch', batch, account)) return
+    const applied = await update(batch, next, 'poll', t, account)
+    if (applied && next.readinessUntil && !next.checkFailures && next.trackingRevision !== undefined)
+      verifiedForReadiness.set(key, { epoch: account.epoch, revision: next.trackingRevision })
     else verifiedForReadiness.delete(key)
-  } catch (e) {
-    if (e instanceof KsError && e.code === 401) await checkLoginSignal('task').catch(() => {})
-    await update(batch, { ...t, missingCount: undefined, note: describeError(e) + '，稍后继续查询' })
   } finally {
     checking.delete(key)
   }
@@ -213,41 +138,65 @@ export async function poll() {
 }
 
 async function pollOnce(mode: Mode) {
-  const state = await read()
-  if (state.connection === 'recovering' || state.connection === 'login') return
+  const state = await readForPoll()
+  if (state.connection === 'recovering') return
   const live = state.batches
     .filter((b) => b.mode === mode)
     .flatMap((b) => b.tasks.filter(following).map((t) => ({ batch: b.id, t })))
-  await parallel(live, async ({ batch, t }) => check(batch, t, state.services))
+  await parallel(live, async ({ batch, t }) => check(batch, t, state))
 }
 
-async function submitOne(batch: string, task: Task, input: Preview, deadline?: number) {
+async function submitOne({ id: batch, releaseJobId }: Batch, task: Task, input: Preview, account: AccountScope,
+  deadline: number, retry?: RetrySource, dependencies?: WaveTicket['dependencies']) {
+  if (retry) deadline = Math.min(deadline, retry.deadline)
   const checkDeadline = () => {
-    if (deadline && Date.now() >= deadline) throw new KsError('批次准备超时，未发送流水线请求', 408)
+    if (Date.now() >= deadline) throw new KsError('批次准备超时，未发送流水线请求', 408)
   }
   const s = task.service
   let sent = false
+  let refused = false
   try {
     checkDeadline()
+    if (!await ownsRecord('batch', batch, account)) throw new KsError('登录账号或原任务已变化', 409)
+    if (retry) await checkRetryOwner(retry, batch)
     const fresh = await plan({
       service: s,
       branch: task.branch,
       checks: input.checks,
       mode: task.mode,
       options: input.options,
-    })
+      expectedCommit: task.expectedCommit,
+      requestId: task.requestId,
+      verifyOnly: input.verifyOnly,
+      requirePin: input.requirePin,
+    }, undefined, { retry, expected: account, deadline })
     const { preview, template, previous } = fresh
     if (!input.accountKey) throw new KsError('缺少确认时的登录会话，请重新预览', 409)
     if (
       preview.error ||
       preview.signature !== task.signature ||
+      !samePolicy(input, preview) || preview.versionMode !== input.versionMode ||
+      preview.versionPinned !== input.versionPinned || preview.expectedCommit !== task.expectedCommit ||
+      preview.targetContainer !== input.targetContainer ||
       preview.configuration !== input.configuration
     ) {
       throw new KsError(preview.error || '运行参数或流水线定义已变更，请重新确认', 409)
     }
+    const ids = template.params.filter(p => p.name === 'IDT_REQUEST_ID')
+    const commits = template.params.filter(p => p.name === 'EXPECTED_COMMIT')
+    if (ids.length > 1 || (ids.length && ids[0]!.value !== task.requestId) ||
+        (preview.supportsPin ? commits.length !== 1 || commits[0]!.value !== (task.expectedCommit ?? '')
+          : commits.length !== 0))
+      throw new KsError('请求编号或预期版本与运行参数不一致，未提交', 409)
     task = {
       ...task,
       previous,
+      preHistory: fresh.preHistory,
+      ...(task.mode === 'package' && {
+        packageChecks: Object.fromEntries((preview.controls ?? []).flatMap(({ key, value }) =>
+          (key === 'sonar' || key === 'semgrep' || key === 'arm') && typeof value === 'boolean' ? [[key, value]] : [])),
+      }),
+      targetContainer: preview.targetContainer,
       skippedStages: template.skippedStages,
       scanStages: template.scanStages,
       dependencyStages: template.dependencyStages,
@@ -255,7 +204,7 @@ async function submitOne(batch: string, task: Task, input: Preview, deadline?: n
       deployStages: template.deployStages,
     }
     if (preview.duplicate) {
-      if (task.expectedCommit || (input.duplicate && input.duplicate.runName !== preview.duplicate.runName))
+      if (task.expectedCommit || !input.duplicate || !sameRun(input.duplicate, preview.duplicate))
         throw new KsError('在途运行已变化，请核实已有任务，未重复部署', 409)
       await fresh.authorize(input.accountKey, undefined, deadline)
       task = {
@@ -263,6 +212,7 @@ async function submitOne(batch: string, task: Task, input: Preview, deadline?: n
         run: preview.duplicate,
         phase: preview.duplicate.phase,
         reused: true,
+        requestId: undefined,
         note: '已跟踪已有运行',
       }
     } else {
@@ -270,41 +220,80 @@ async function submitOne(batch: string, task: Task, input: Preview, deadline?: n
       checkDeadline()
       const send = async (channel: RunChannel, verify: () => Promise<void>) => {
         checkDeadline()
-        task = { ...task, started: Date.now(), phase: 'unknown', note: '正在核对平台是否已受理' }
+        const intent: Task = { ...task, started: Date.now(), requestTagged: ids.length === 1,
+          phase: 'unknown', note: '正在核对平台是否已受理' }
         // 先落盘意图，后台中断或浏览器意外退出时绝不重发。
-        await update(batch, task, true)
+        await update(batch, intent, 'send', undefined, account)
+        task = intent
+        if (retry) await checkRetryStages(retry, preview, batch)
         await verify()
+        // 登记批次后仍可能排队或重新核权。每次真正发送前，再按同一份冻结任务核实依赖。
+        const check = dependencies?.length ? await verifyDependencies(dependencies, account, deadline) : undefined
+        const state = await readPanel()
+        check?.(state)
+        if (!matchesAccount(state, account) || !await ownsRecord('batch', batch, account) ||
+            input.accountKey !== await runAccountKey(account, s.id))
+          throw new KsError('登录账号或会话已变化，未发送请求', 409)
+        assertSessionForSubmit(state)
+        const recorded = original(state, batch, s.id)
+        if (retry) checkRetrySource(retry, state.batches, batch)
+        if (submissionVersion(state, s.id) !== input.submissionVersion! + 1 ||
+            targetRevision(state, input) !== input.targetRevision! + Number(!releaseJobId) ||
+            !samePlan(recorded, intent) || recorded.signature !== intent.signature ||
+            recorded.expectedCommit !== intent.expectedCommit || recorded.phase !== 'unknown' || recorded.trackingRevision !== intent.trackingRevision ||
+            recorded.requestId !== intent.requestId || !sameTarget(s, state))
+          throw new KsError('服务或原任务已变化，未发送请求', 409)
         checkDeadline()
         sent = true
-        const name = await api.createRun(s, template.params, channel)
+        let receipt: Task['run']
+        const name = await api.createRun(s, template.params, channel, run => {
+          if (!run.invalidEvidence && !run.invalidParameters && inSubmissionWindow(task, run)) {
+            receipt = { runName: run.runName, number: run.number, phase: 'queued', uid: run.uid,
+              created: run.created, missingCreation: run.missingCreation }
+          }
+        }).catch(error => {
+          // 仅实际提交接口给出的明确拒绝才可解除受理疑问。回执写盘失败同样不得重发。
+          refused = error instanceof KsError && [400, 403, 404, 422, 429].includes(error.code)
+          throw error
+        })
         if (name && !previous.includes(name))
           task = {
             ...task,
             phase: 'queued',
             note: undefined,
-            run: { runName: name, number: '', phase: 'queued', created: task.started },
+            run: receipt ?? { runName: name, number: '', phase: 'queued', created: 0, missingCreation: true },
           }
       }
       await fresh.authorize(input.accountKey, send, deadline)
     }
-    await update(batch, task)
+    await update(batch, task, 'outcome', undefined, account)
   } catch (e) {
     const code = e instanceof KsError ? e.code : 0
-    const uncertain = sent && ![400, 403, 404, 422, 429].includes(code)
+    const uncertain = sent && !refused
+    // 查重冲突能证明本次请求未发出，同时必须关闭重试入口。
+    const noAcceptance = !sent ? 'unsent' : refused ? 'refused' : undefined
     if (code === 401) await checkLoginSignal('task').catch(() => {})
-    await update(batch, {
+    const redirect = retry && noAcceptance && !(e instanceof RetryConflict)
+    const failed: RetryAttempt = {
       ...task,
       phase: uncertain ? 'unknown' : 'failed',
-      retrySafe: !uncertain,
-      note: describeError(e) + (uncertain ? '，正在核实是否已受理' : ''),
-    })
+      retrySafe: !retry && !uncertain && !(e instanceof RetryConflict),
+      ...(redirect && { retrySourceBatch: retry.batchId }),
+      noAcceptance: task.expectedCommit && !task.run ? noAcceptance : undefined,
+      note: describeError(e) + (uncertain ? '，正在核实是否已受理' : redirect ? '，请从原任务重新核对后重试' : ''),
+    }
+    await update(batch, failed, 'outcome', undefined, account)
   } finally {
     busy.delete(operationKey(task))
   }
 }
 
-/** 普通批次在共用队列内调用，一键批次已持有对应 job 的服务占用。 */
-export async function submit(previews: Preview[], releaseJobId?: string) {
+/** 三种入口都已持有共享队列。这里只核对本机数据，实时身份及重试网络复核在队列外。 */
+export async function submit(previews: Preview[], releaseJobId?: string, retry?: RetrySource, ticket?: WaveTicket) {
+  if (ticket && (releaseJobId || retry || previews[0]?.mode !== 'deploy'))
+    throw new KsError('分批确认只适用于普通部署', 400)
+  if (retry && (!releaseJobId || (retry.task.run && !retry.originalDigest)))
+    throw new RetryConflict('缺少原运行历史核对依据')
   const mode = previews[0]?.mode
   if (
     !mode ||
@@ -321,13 +310,31 @@ export async function submit(previews: Preview[], releaseJobId?: string) {
       previews[0]!.options?.test)
   )
     throw new KsError('一键发布只能提交已核实目标版本的单项预生产部署', 400)
+  const conflict = batchConflicts(previews).values().next().value
+  if (conflict) throw new KsError(conflict, 409)
+  const session = await connectionOnly()
+  const account = { subject: session.accountSubject ?? '', epoch: session.accountEpoch ?? '' }
+  const jobs = await activeJobs()
+  if (releaseJobId) {
+    if (!await ownsRecord('job', releaseJobId, account))
+      throw new KsError('缺少当前账号的一键任务，请重新确认', 409)
+    claimHandoff(releaseJobId, jobs, previews[0]!, retry)
+  }
+  if (retry && (!await ownsRecord('job', retry.jobId, account) ||
+      !await ownsRecord('batch', retry.batchId, account))) throw new RetryConflict('原任务归属已变化')
+  for (const p of previews) {
+    if (!p.accountKey || p.accountKey !== await runAccountKey(account, p.service.id))
+      throw new KsError('登录账号、会话或授权已变化，请重新预览', 409)
+  }
   const started = Date.now()
   const tasks: Task[] = previews.map((p) => {
     const { service, branch, expectedCommit, signature, options } = p
     if (
       p.mode !== mode ||
       p.error ||
-      !signature ||
+      !signature || !p.configuration || !completePlan(p, mode) ||
+      (p.verifyOnly ? !releaseJobId || p.supportsPin || p.versionPinned : p.versionPinned !== !!expectedCommit) ||
+      (p.versionPinned && !p.supportsPin) || p.versionMode !== (p.versionPinned ? 'pinned' : 'branch') ||
       !options ||
       (mode === 'package'
         ? branch !== 'release' || options.pre || options.test
@@ -335,12 +342,15 @@ export async function submit(previews: Preview[], releaseJobId?: string) {
     )
       throw new KsError('部署目标或构建参数无效，请重新预览', 400)
     return {
+      ...releasePlan(p),
+      targetContainer: p.targetContainer,
       service,
       branch,
       mode,
       started,
       expectedCommit,
       signature,
+      requestId: crypto.randomUUID(),
       configuration: p.configuration,
       targets: { pre: options.pre, test: options.test },
       phase: 'submitting',
@@ -349,9 +359,12 @@ export async function submit(previews: Preview[], releaseJobId?: string) {
       deployStages: [],
     }
   })
-  const b: Batch = { id: crypto.randomUUID(), releaseJobId, mode, started, tasks }
+  const b: Batch = { id: ticket?.batchId ?? crypto.randomUUID(), wave: ticket?.wave, releaseJobId, mode, started, tasks }
   await change((s) => {
     assertSessionForSubmit(s)
+    if (!matchesAccount(s, account)) throw new KsError('登录会话已变化，请重新预览', 409)
+    if (retry) checkRetrySource(retry, s.batches)
+    for (const preview of previews) assertAvailable({ jobs, batches: s.batches }, preview, releaseJobId)
     if (releaseJobId) {
       const ids = (s.releaseJobIds ??= [])
       if (ids.includes(releaseJobId) || s.batches.some((batch) => batch.releaseJobId === releaseJobId))
@@ -361,13 +374,20 @@ export async function submit(previews: Preview[], releaseJobId?: string) {
     for (const task of tasks) {
       checkTarget(s, task.service)
       // 两份预览若都早于上一次提交，即使第一份已经结束也不能用第二份补发。
-      const current = s.services.find((svc) => svc.id === task.service.id)!
-      if (current.lastUsed !== task.service.lastUsed)
+      if (submissionVersion(s, task.service.id) !== task.submissionVersion ||
+          targetRevision(s, task) !== task.targetRevision)
         throw new KsError('预览后已有其他窗口提交，请重新确认本次任务', 409)
       if (busy.has(operationKey(task))) throw new KsError('本次任务正在跟踪中，请查看运行中心', 409)
     }
+    if (ticket) {
+      ticket.checkDependencies?.(s)
+      // 从这里开始，写入报错也可能已经切换存储索引。拒绝回执须先复核持久化的版本。
+      ticket.registering = true
+      if (s.batches.some(row => row.id === b.id)) throw new KsError('批次编号已存在，请核对原任务', 409)
+    }
     s.batches.unshift(b)
-    for (const svc of s.services) if (tasks.some((t) => t.service.id === svc.id)) svc.lastUsed = started
+    for (const svc of s.services) if (tasks.some((t) => t.service.id === svc.id))
+      svc.lastUsed = Math.max(started, (svc.lastUsed ?? 0) + 1)
   })
   tasks.forEach((t) => busy.add(operationKey(t)))
   const execute = async () => {
@@ -381,9 +401,11 @@ export async function submit(previews: Preview[], releaseJobId?: string) {
           await update(b.id, {
             ...task,
             phase: 'failed',
-            retrySafe: true,
+            retrySafe: !retry,
+            ...(retry && { retrySourceBatch: retry.batchId }),
+            noAcceptance: task.expectedCommit ? 'unsent' : undefined,
             note: '后台跟踪启动失败，未发送流水线请求',
-          })
+          }, 'outcome', undefined, account)
         }),
       )
       await badge()
@@ -391,7 +413,7 @@ export async function submit(previews: Preview[], releaseJobId?: string) {
     }
     await parallel(tasks, async (t, i) => {
       // 某一项持久化异常时保留原意图，其他项仍分别完成提交和查询。
-      await submitOne(b.id, t, previews[i]!, started + POLICY.previewTtl).catch(() => {})
+      await submitOne(b, t, previews[i]!, account, started + POLICY.previewTtl, retry, ticket?.dependencies).catch(() => {})
     })
     await pollMode(mode)
     await badge()
@@ -400,38 +422,92 @@ export async function submit(previews: Preview[], releaseJobId?: string) {
   return b.id
 }
 
-export async function resolve(batchId: string, id: string, name?: string) {
-  const task = (await read()).batches.find((b) => b.id === batchId)?.tasks.find((t) => t.service.id === id)
-  if (!task || task.phase !== 'unknown' || busy.has(operationKey(task)) || checking.has(batchId + '|' + id))
-    throw new KsError('当前任务已更新，请稍后重试', 409)
-  const key = operationKey(task)
-  busy.add(key)
-  try {
-    if (name) {
-      if (task.run && name !== task.run.runName)
-        throw new KsError('仅可核实已跟踪的原运行，不能改为其他任务', 409)
-      runUrl(task.service, name)
-      const run = await api.runInfo(task.service, name)
-      if ((task.run?.number && task.run.number !== run.number) || !(await locate(task, [run])))
-        throw new KsError('此记录的编号、参数、脚本或时间与本次提交不匹配', 409)
-      await update(batchId, { ...task, missingCount: undefined, run: summary(run), phase: 'queued' })
-    } else {
-      await update(batchId, {
-        ...task,
-        phase: 'unverified',
-        note: task.run ? '手动结束跟踪，未确认原运行结果' : '手动结束跟踪，未确认平台受理情况',
-      })
-    }
-  } finally {
-    busy.delete(key)
-  }
-  await badge()
+function original(state: Store, batchId: string, id: string) {
+  const batches = state.batches.filter(b => b.id === batchId)
+  const tasks = batches[0]?.tasks.filter(t => t.service.id === id)
+  if (batches.length !== 1 || tasks?.length !== 1) throw new KsError('未找到唯一的原任务，请刷新运行中心', 409)
+  return tasks[0]!
 }
+
+async function manualTask(batchId: string, id: string, scope: EvidenceScope) {
+  const owned = await ownsRecord('batch', batchId, scope.account)
+  scope.checkOwner()
+  if (!owned) throw new KsError('未找到当前账号的原任务', 409)
+  const state = await readPanel()
+  scope.checkOwner(state)
+  return original(state, batchId, id)
+}
+
+export async function resolve(batchId: string, id: string, scope: EvidenceScope,
+  name?: string, started?: unknown, runName?: unknown) {
+  const { account } = scope
+  const task = await manualTask(batchId, id, scope)
+  if (!canEndTracking(task) || busy.has(id))
+    throw new KsError('当前任务已更新，请稍后重试', 409)
+  if (name) {
+    if (task.run && name !== task.run.runName)
+      throw new KsError('仅可核实已跟踪的原运行，不能改为其他任务', 409)
+    runUrl(task.service, name)
+    const run = await api.runInfo(task.service, name, scope.deadline, false, scope)
+    if ((task.run && !sameRun(task.run, run)) ||
+        (task.requestTagged && !task.reused && run.values.IDT_REQUEST_ID !== task.requestId) ||
+        !(await locate(task, [run], true)))
+      throw new KsError('此记录的编号、参数、脚本或时间与本次提交不匹配', 409)
+    if (run.number) await checkBuildOwner(task.service, run, scope)
+    await scope.verify()
+    await update(batchId, checked({ ...task, run: summary(run), phase: 'queued',
+      readinessUntil: undefined, note: '已关联原运行，等待核验结果' }), 'resolve', task, account, scope)
+  } else {
+    if (typeof started !== 'number' || !Number.isFinite(started) ||
+        started !== task.started || runName !== (task.run?.runName ?? ''))
+      throw new KsError('任务已更新，请重新核对后确认结束本地跟踪', 409)
+    await scope.verify()
+    await update(batchId, {
+      ...task, phase: 'unverified', retrySafe: false, readinessUntil: undefined, nextCheckAt: undefined,
+      note: task.run ? '手动结束本地跟踪，未取消平台任务，原运行结果待核验' : '手动结束本地跟踪，未确认平台受理情况',
+    }, 'resolve', task, account, scope)
+  }
+  verifiedForReadiness.delete(batchId + '|' + id)
+  scope.checkOwner()
+  await badge()
+  scope.checkOwner()
+}
+
+/** 已结束任务只读取已知的原运行一次。即使仍在运行，也不恢复占用或授予重试。 */
+export async function recheck(batchId: string, id: string, scope: EvidenceScope) {
+  const { account } = scope
+  const task = await manualTask(batchId, id, scope)
+  const key = batchId + '|' + id
+  if (!canRecheck(task) || checking.has(key)) throw new KsError('请核对待核验任务和原运行编号', 409)
+  checking.add(key)
+  try {
+    const next = await inspect(task, scope)
+    scope.checkOwner()
+    if (following(next)) {
+      next.phase = 'unverified'
+      next.note = next.checkReason || '原任务仍未完成，稍后可重新核验'
+    }
+    delete next.readinessUntil
+    delete next.nextCheckAt
+    next.retrySafe = false
+    await scope.verify()
+    await update(batchId, next, 'recheck', task, account, scope)
+    scope.checkOwner()
+    await badge()
+    return next
+  } finally {
+    checking.delete(key)
+  }
+}
+
 export async function recover() {
-  const state = await read()
-  if (tasksOf(state).some((t) => t.phase === 'submitting')) {
-    await change((s) => {
-      for (const b of s.batches) {
+  const state = await readPanel()
+  const account = { subject: state.accountSubject ?? '', epoch: state.accountEpoch ?? '' }
+  const interrupted = new Set(state.batches.filter(b => b.tasks.some(t => t.phase === 'submitting')).map(b => b.id))
+  if (interrupted.size && await runAccount(undefined, account).catch(() => false)) {
+    await changeActive(batches => {
+      for (const b of batches) {
+        if (!interrupted.has(b.id)) continue
         for (const t of b.tasks) {
           if (t.phase !== 'submitting' || busy.has(operationKey(t))) continue
           t.phase = 'skipped'
@@ -440,7 +516,7 @@ export async function recover() {
           finish(b, t)
         }
       }
-    })
+    }, account)
   }
   if (tasksOf(state).some(following)) await badge().catch(() => {})
   await poll()

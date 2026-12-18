@@ -118,13 +118,82 @@ if (typeof module !== 'undefined' && module.exports) {
     return project?.adminEnvironments?.[scope.environment] || project?.baseUrl || '';
   }
 
-  function environmentFor(baseUrl, projectId) {
-    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
-    const origin = new URL(baseUrl).origin;
-    return environments.find((name) => addresses?.[name] && new URL(addresses[name]).origin === origin);
+  // URL 已消去 HTTP/HTTPS 默认端口。根点只影响写法，不改变站点归属。
+  function normalizeOrigin(value) {
+    try {
+      const url = new URL(value);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+      const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+      return host ? url.protocol + '//' + host + (url.port ? ':' + url.port : '') : '';
+    } catch (_) { return ''; }
   }
 
-  // 默认后台域名有明确归属，自定义域名可以由用户指定。
+  const productionKey = name => /^customBaseUrl:.+:production$/.test(name);
+  const customProduction = new Map();
+  function updateProduction(name, value) {
+    const origin = normalizeOrigin(value?.baseUrl ?? value);
+    if (origin) customProduction.set(name, origin);
+    else customProduction.delete(name);
+  }
+
+  // 同步表单校验使用当前快照。自动请求前重新读取，覆盖其他窗口及已移除的项目。
+  globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== 'local') return;
+    for (const [name, change] of Object.entries(changes)) {
+      if (productionKey(name)) updateProduction(name, change.newValue);
+    }
+  });
+
+  async function loadProductionOrigins() {
+    const local = chrome.storage.local;
+    const keys = local.getKeys ? (await local.getKeys()).filter(productionKey) : null;
+    const data = await local.get(keys);
+    customProduction.clear();
+    for (const [name, value] of Object.entries(data)) {
+      if (productionKey(name)) updateProduction(name, value);
+    }
+    const origins = new Set(customProduction.values());
+    for (const project of ns.projects?.PROJECTS || []) {
+      const origin = normalizeOrigin(project.adminEnvironments?.production);
+      if (origin) origins.add(origin);
+    }
+    return origins;
+  }
+
+  async function isNonProductionSiteUrl(value) {
+    const origin = normalizeOrigin(value);
+    if (!origin) return false;
+    try { return !(await loadProductionOrigins()).has(origin); }
+    catch (_) { return false; }
+  }
+
+  function environmentFor(baseUrl, projectId) {
+    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
+    const origin = normalizeOrigin(baseUrl);
+    if (!origin) return undefined;
+    if ([...customProduction.values()].includes(origin)) return 'production';
+    const owner = environments.find(name => normalizeOrigin(addresses?.[name]) === origin);
+    if (owner) return owner;
+    if (ns.projects.PROJECTS?.some(project => normalizeOrigin(project.adminEnvironments?.production) === origin)) {
+      return 'production';
+    }
+    return undefined;
+  }
+
+  function isAuthFailureResponse(status, json, text = '') {
+    if (Number(status) === 401) return true;
+    if (!json && text) {
+      try { json = JSON.parse(text); } catch (_) {}
+    }
+    const layers = [json, json?.data, json?.result];
+    if (layers.some(item => Number(item?.code) === 401 || Number(item?.status) === 401)) return true;
+    const expired = /token.*(?:过期|失效|无效)|(?:过期|失效|无效).*token|未登录|登录.*(?:过期|失效|超时)|会话.*(?:过期|失效)|unauthorized|token.*expired|invalid.*token/i;
+    const matches = msg => typeof msg === 'string' && expired.test(msg);
+    return layers.some(item => [item?.msg, item?.message, item?.error, item?.errorMessage].some(matches)) ||
+      matches(json?._raw) || matches(json) || ((!json || Number(status) >= 400) && matches(text));
+  }
+
+  // 生产自定义地址和登记的生产地址都不能再用作测试后台。
   function validateAddress(value, scope = current()) {
     const url = ns.adminLoginHistory.normalizeBaseUrl(value);
     const owner = environmentFor(url, scope.projectId);
@@ -163,6 +232,7 @@ if (typeof module !== 'undefined' && module.exports) {
   function load() {
     return exclusive(async () => {
       const id = ns.currentProject.getCachedProjectId();
+      await loadProductionOrigins();
       const data = await chrome.storage.local.get([selectionKey(id),
         ...environments.map((name) => key('customBaseUrl', create(id, name)))]);
       const scope = storedScope(data, id);
@@ -174,6 +244,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const id = ns.currentProject.getCachedProjectId();
     return exclusive(async () => {
       if (expectedScope) await assertCurrent(expectedScope);
+      await loadProductionOrigins();
       const scope = create(id, environment, crypto.randomUUID());
       const data = await chrome.storage.local.get(['currentProjectId', key('customBaseUrl', scope)]);
       if ((data.currentProjectId || ns.projects.DEFAULT_PROJECT_ID) !== id) throw new Error('项目已切换，请重试');
@@ -229,6 +300,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   ns.adminEnvironment = {
+    normalizeOrigin, loadProductionOrigins, isNonProductionSiteUrl, isAuthFailureResponse,
     current, create, load, switchTo, key, selectionKey, defaultBaseUrl, environmentFor,
     validateAddress, resolve, isCurrent, assertCurrent, assertMessage, capture, exclusive, resetSession,
   };
@@ -965,15 +1037,165 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   function normalize(value = {}) {
-    return {
+    const result = {
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
       baseUrl: typeof value.baseUrl === 'string' ? value.baseUrl : '',
       origin: typeof value.origin === 'string' ? value.origin : '',
       siteToken: typeof value.siteToken === 'string' ? value.siteToken : '',
       userInfo: value.userInfo && typeof value.userInfo === 'object' && !Array.isArray(value.userInfo)
-        ? value.userInfo : null,
+        ? stripAiToken(value.userInfo) : null,
     };
+    if (typeof value.refreshedForSessionId === 'string' && value.refreshedForSessionId) {
+      result.refreshedForSessionId = value.refreshedForSessionId;
+      if (value.refreshNonce) result.refreshNonce = value.refreshNonce;
+    }
+    return result;
+  }
+
+  // 只截断当前路径上的环，兄弟节点共享的对象仍保留完整字段。
+  function stripAiToken(value, parents = new WeakSet()) {
+    if (!value || typeof value !== 'object') return value;
+    if (parents.has(value)) return null;
+    parents.add(value);
+    const clean = Array.isArray(value)
+      ? value.map(item => stripAiToken(item, parents))
+      : Object.fromEntries(Object.entries(value)
+        .filter(([key]) => key !== 'aiToken')
+        .map(([key, item]) => [key, stripAiToken(item, parents)]));
+    parents.delete(value);
+    return clean;
+  }
+
+  // 同一进程内的存储事件可能在 set 返回前到达，两处监听共用本次已算出的摘要。
+  const committing = new Map();
+  async function sha256Hex(text) {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  // 收据独立于可编辑的 Token，旧版运行环境只在当前进程中保留。
+  const receipts = new Map();
+  const adminReceiptKey = scope => namespace.adminEnvironment.key('adminTokenRefreshReceipt', scope);
+  const otherReceiptKey = 'otherLoginTokenRefreshReceipt';
+
+  async function writeReceipt(key, receipt) {
+    const store = chrome.storage.session;
+    if (store) {
+      if (!receipt && store.remove) await store.remove(key);
+      else await store.set({ [key]: receipt });
+    } else if (receipt) receipts.set(key, receipt);
+    else receipts.delete(key);
+  }
+
+  async function readReceipt(key) {
+    const store = chrome.storage.session;
+    return store ? (await store.get(key))[key] : receipts.get(key);
+  }
+
+  // 主动保存直接撤销。异步校验失败时只撤销当时读到的收据，避免迟到的监听误删后续续期。
+  function revokeReceipt(key, expected) {
+    if (!expected) return writeReceipt(key, null);
+    return namespace.adminEnvironment.exclusive(async () => {
+      const current = await readReceipt(key);
+      if (current && current.refreshNonce === expected.refreshNonce) await writeReceipt(key, null);
+    });
+  }
+
+  function clearRefreshReceipt(scope, expected) {
+    return revokeReceipt(adminReceiptKey(scope), expected);
+  }
+
+  function clearOtherReceipt(expected) {
+    return revokeReceipt(otherReceiptKey, expected);
+  }
+
+  // 按键串行处理变更，即使外部连续写入替换值和旧值，后一次也必须看到前一次的撤销。
+  // 在收到事件时就读取收据，排队期间若已签发另一张收据，旧事件不得撤销它。
+  const pendingChecks = new Map();
+  async function verifyReceipt(key, matches, clear) {
+    const previous = pendingChecks.get(key);
+    const snapshot = readReceipt(key);
+    const check = (async () => {
+      const receipt = await snapshot;
+      if (!receipt) return false;
+      if (previous) {
+        await previous.catch(() => {});
+        if ((await readReceipt(key))?.refreshNonce !== receipt.refreshNonce) return false;
+      }
+      if (await matches(receipt)) return true;
+      await clear(receipt);
+      return false;
+    })();
+    pendingChecks.set(key, check);
+    try { return await check; }
+    finally { if (pendingChecks.get(key) === check) pendingChecks.delete(key); }
+  }
+
+  function hasRefreshMarker(value, sessionId) {
+    return Boolean(sessionId && value?.token && value.refreshNonce && value.refreshedForSessionId === sessionId);
+  }
+
+  function sameRefresh(a, b) {
+    return a?.refreshNonce === b?.refreshNonce && a?.token === b?.token;
+  }
+
+  async function verifySilentRefresh(scope, sessionId, value) {
+    if (!scope?.storageId) return false;
+    const env = namespace.adminEnvironment;
+    const sessionKey = env.key('adminSession', scope);
+    const tokenKey = env.key(KEY_PREFIX, scope);
+    const marked = hasRefreshMarker(value, sessionId);
+    const cachedHash = marked && committing.get(sessionId + '\0' + value.token);
+    // 记录收到事件时的存储值。外部覆盖后立即回放旧记录，不能把中间的覆盖误认成迟到的续期。
+    const initial = marked ? chrome.storage.local.get(tokenKey).catch(() => null) : null;
+    async function matches(candidate, receipt, hash) {
+      if (!hasRefreshMarker(candidate, sessionId) || scope.environment !== 'test' ||
+          receipt.sessionId !== sessionId || receipt.refreshNonce !== candidate.refreshNonce ||
+          receipt.tokenHash !== (hash || await sha256Hex(sessionId + '\0' + candidate.token))) return false;
+      const stored = await chrome.storage.local.get([sessionKey, tokenKey]);
+      const token = stored[tokenKey];
+      return stored[sessionKey]?.id === sessionId && sameRefresh(token, candidate) &&
+        token.refreshedForSessionId === sessionId;
+    }
+    return verifyReceipt(adminReceiptKey(scope), receipt => matches(value, receipt, cachedHash), async receipt => {
+      const current = (await initial)?.[tokenKey];
+      if (current && !sameRefresh(current, value) && await matches(current, receipt)) return;
+      await clearRefreshReceipt(scope, receipt);
+    });
+  }
+
+  // 仅供处理存储通知。旧事件本身仍然无法通过严格校验。
+  async function isSilentRefreshOrSuperseded(scope, sessionId, value) {
+    if (await verifySilentRefresh(scope, sessionId, value)) return true;
+    if (!scope?.storageId || !hasRefreshMarker(value, sessionId)) return false;
+    const key = namespace.adminEnvironment.key(KEY_PREFIX, scope);
+    const current = (await chrome.storage.local.get(key))[key];
+    return Boolean(current && !sameRefresh(current, value) && await verifySilentRefresh(scope, sessionId, current));
+  }
+
+  function otherTokenHash(value) {
+    return sha256Hex([value.siteUrl, value.account, value.token].join('\0'));
+  }
+
+  async function recordOtherRefresh(value) {
+    const refreshNonce = crypto.randomUUID();
+    const tokenHash = await otherTokenHash(value);
+    await namespace.adminEnvironment.exclusive(() => writeReceipt(otherReceiptKey, { refreshNonce, tokenHash }));
+    return refreshNonce;
+  }
+
+  async function verifyOtherRefresh({ oldValue, newValue }) {
+    return verifyReceipt(otherReceiptKey, async receipt => {
+      if (!newValue?.refreshNonce || !newValue.token || !newValue.siteUrl || !newValue.account ||
+          newValue.siteUrl !== oldValue?.siteUrl || newValue.account !== oldValue.account ||
+          receipt.refreshNonce !== newValue.refreshNonce || receipt.tokenHash !== await otherTokenHash(newValue)) return false;
+      const { otherLoginToken: token, otherLoginCredentials: creds } =
+        await chrome.storage.local.get(['otherLoginToken', 'otherLoginCredentials']);
+      return creds?.siteUrl === newValue.siteUrl && creds.account === newValue.account &&
+        token?.refreshNonce === receipt.refreshNonce && token.token === newValue.token &&
+        token.siteUrl === newValue.siteUrl && token.account === newValue.account;
+    }, clearOtherReceipt);
   }
 
   function assertSource(value, baseUrl) {
@@ -1006,12 +1228,13 @@ if (typeof module !== 'undefined' && module.exports) {
     const scope = env.resolve(target);
     const baseUrl = namespace.currentProject.getBaseUrl();
     if (details.origin || details.baseUrl) assertSource({ origin: new URL(baseUrl).origin, ...details }, baseUrl);
-    const next = normalize({ ...details, baseUrl, origin: new URL(baseUrl).origin,
+    const next = normalize({ ...details, refreshedForSessionId: '', baseUrl, origin: new URL(baseUrl).origin,
       token: String(token || '').trim(), updatedAt: Date.now() });
     if (!hasChromeStorage()) return next;
     return env.exclusive(async () => {
       const context = await env.capture({ scope, baseUrl, sessionId: details.adminSessionId ?? details.sessionId });
       const account = await namespace.adminLoginHistory.sessionAccount(context);
+      await clearRefreshReceipt(scope);
       const reset = env.resetSession(scope, account, baseUrl);
       await chrome.storage.local.set({
         ...reset,
@@ -1021,11 +1244,90 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
+  async function refreshTokenInPlace(details = {}, target, expectedSessionId) {
+    const env = namespace.adminEnvironment;
+    const scope = env.resolve(target);
+    if (scope.environment !== 'test') {
+      throw new Error('生产环境禁止自动刷新 Token');
+    }
+    if (typeof expectedSessionId !== 'string' || !expectedSessionId) {
+      throw new Error('缺少有效的后台会话信息');
+    }
+    const cleanToken = String(details.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!cleanToken) {
+      throw new Error('缺少有效的刷新 Token');
+    }
+    const baseUrl = details.baseUrl
+      ? namespace.adminLoginHistory.normalizeBaseUrl(details.baseUrl)
+      : namespace.currentProject.getBaseUrl();
+    if (!await env.isNonProductionSiteUrl(baseUrl)) {
+      throw new Error('生产环境地址禁止自动刷新 Token');
+    }
+    if (details.origin || details.baseUrl) {
+      assertSource({ origin: new URL(baseUrl).origin, ...details }, baseUrl);
+    }
+    const next = normalize({
+      ...details,
+      baseUrl,
+      origin: new URL(baseUrl).origin,
+      token: cleanToken,
+      siteToken: typeof details.siteToken === 'string' && details.siteToken.trim()
+        ? details.siteToken.trim()
+        : `Bearer ${cleanToken}`,
+      updatedAt: typeof details.updatedAt === 'number' && details.updatedAt > 0 ? details.updatedAt : Date.now(),
+      refreshedForSessionId: expectedSessionId,
+    });
+    if (!hasChromeStorage()) return { ...next, adminSessionId: expectedSessionId };
+    return env.exclusive(async () => {
+      const context = await env.capture({ scope, baseUrl, sessionId: expectedSessionId });
+      if (context.scope.environment !== 'test' || !await env.isNonProductionSiteUrl(context.baseUrl)) {
+        throw new Error('生产环境禁止自动刷新 Token');
+      }
+      const tokenKey = env.key(KEY_PREFIX, context.scope);
+      const writes = { [tokenKey]: next };
+      const account = String(details.account || '').trim();
+      const history = namespace.adminLoginHistory;
+      if (account && history?.patchHistoryToken) {
+        const historyKey = env.key(history.KEY_PREFIX, context.scope);
+        const existingRecords = (await chrome.storage.local.get(historyKey))[historyKey];
+        const patched = history.patchHistoryToken(existingRecords, {
+          account,
+          baseUrl: context.baseUrl,
+          tokenState: next,
+        });
+        if (patched.updated) {
+          writes[historyKey] = patched.records;
+        }
+      }
+      next.refreshNonce = crypto.randomUUID();
+      const tokenHash = await sha256Hex(expectedSessionId + '\0' + next.token);
+      // 外部编辑可能只改 Token，不会跟着更新会话编号。
+      if (details.expectedToken !== undefined) {
+        const current = (await chrome.storage.local.get(tokenKey))[tokenKey];
+        if (current?.token !== details.expectedToken) throw new Error('后台 Token 已更改');
+      }
+      await writeReceipt(adminReceiptKey(scope), { sessionId: expectedSessionId, refreshNonce: next.refreshNonce, tokenHash });
+      const input = expectedSessionId + '\0' + next.token;
+      committing.set(input, tokenHash);
+      try { await chrome.storage.local.set(writes); }
+      catch (error) {
+        await clearRefreshReceipt(scope);
+        throw error;
+      } finally { committing.delete(input); }
+      return { ...next, adminSessionId: expectedSessionId };
+    });
+  }
+
   async function clearToken(target, sessionId) {
     return saveToken('', target, { adminSessionId: sessionId });
   }
 
-  namespace.token = { EMPTY, assertSource, getToken, hasToken, saveToken, clearToken };
+  namespace.token = {
+    EMPTY, assertSource, getToken, hasToken, saveToken, clearToken, refreshTokenInPlace,
+    sha256Hex, stripAiToken, sanitizeUserInfo: stripAiToken, clearRefreshReceipt, verifySilentRefresh,
+    isSilentRefreshOrSuperseded, recordOtherRefresh, verifyOtherRefresh, clearOtherReceipt,
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = namespace.token;
 })();
 
 
@@ -2991,6 +3293,7 @@ if (typeof module !== 'undefined' && module.exports) {
       const account = String(record.account || '').trim();
       const password = String(record.password || '');
       const token = String(record.token || '').replace(/^Bearer\s+/i, '').trim();
+      await env.loadProductionOrigins();
       const baseUrl = env.validateAddress(record.baseUrl, scope);
       if (!account || !password || !token) throw new Error('登录记录缺少账号、密码或 Token，请重新登录');
       if (record.origin && normalizeBaseUrl(record.origin) !== new URL(baseUrl).origin) {
@@ -3002,7 +3305,7 @@ if (typeof module !== 'undefined' && module.exports) {
         updatedAt: record.updatedAt || now,
         origin: new URL(baseUrl).origin,
         siteToken: record.siteToken || `Bearer ${token}`,
-        userInfo: record.userInfo || null,
+        userInfo: ns.token.stripAiToken(record.userInfo || null),
       };
       const saved = {
         ...tokenState, id: identity(account, baseUrl), account, password, baseUrl, lastUsedAt: now,
@@ -3011,9 +3314,10 @@ if (typeof module !== 'undefined' && module.exports) {
       const session = { id: crypto.randomUUID(), account, baseUrl };
       await env.assertCurrent(scope, sessionId);
       const override = env.defaultBaseUrl(scope) === baseUrl ? '' : baseUrl;
+      await ns.token.clearRefreshReceipt(scope);
       // 一次写入完整账号信息，避免新域名与旧 Token 混用。
       await chrome.storage.local.set({
-        [env.key(KEY_PREFIX, scope)]: [saved, ...records.filter((item) => item.id !== saved.id)],
+        [env.key(KEY_PREFIX, scope)]: [saved, ...ns.token.stripAiToken(records.filter(item => item.id !== saved.id))],
         [env.key(SESSION_KEY_PREFIX, scope)]: session,
         [env.key('adminCredentials', scope)]: { account, password, baseUrl },
         [env.key('adminToken', scope)]: tokenState,
@@ -3025,7 +3329,43 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
-  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate };
+  function patchHistoryToken(records, { account, baseUrl, tokenState } = {}) {
+    if (!Array.isArray(records) || !records.length) return { records: Array.isArray(records) ? records : [], updated: false };
+    const cleanAccount = String(account || '').trim();
+    const cleanToken = String(tokenState?.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!cleanAccount || !baseUrl || !cleanToken) return { records, updated: false };
+    let normalizedUrl;
+    try {
+      normalizedUrl = normalizeBaseUrl(baseUrl);
+    } catch (_) {
+      return { records, updated: false };
+    }
+    const targetId = identity(cleanAccount, normalizedUrl);
+    const index = records.findIndex((item) => item && item.id === targetId);
+    if (index < 0) return { records, updated: false };
+    const existing = records[index];
+    const nextItem = {
+      ...existing,
+      token: cleanToken,
+      baseUrl: normalizedUrl,
+      origin: new URL(normalizedUrl).origin,
+      siteToken: typeof tokenState.siteToken === 'string' && tokenState.siteToken.trim()
+        ? tokenState.siteToken.trim()
+        : `Bearer ${cleanToken}`,
+      userInfo: tokenState.userInfo ?? existing.userInfo ?? null,
+      updatedAt: typeof tokenState.updatedAt === 'number' && tokenState.updatedAt > 0
+        ? tokenState.updatedAt
+        : Date.now(),
+    };
+    const nextRecords = records.slice();
+    nextRecords[index] = nextItem;
+    return { records: ns.token.stripAiToken(nextRecords), updated: true };
+  }
+
+  ns.adminLoginHistory = {
+    KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt,
+    patchHistoryToken, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.adminLoginHistory;
 })();
 
@@ -3266,12 +3606,20 @@ if (typeof module !== 'undefined' && module.exports) {
   async function clear(scope = currentScope(), adminSessionId, tokenChange) {
     if (!hasChromeStorage()) return;
     const key = await getStorageKey(scope);
+    const tokenKey = scope && tokenChange && namespace.adminEnvironment.key('adminToken', scope);
+    const matchesChange = current => current?.token === tokenChange.newValue?.token &&
+      current?.refreshNonce === tokenChange.newValue?.refreshNonce &&
+      current?.updatedAt === tokenChange.newValue?.updatedAt;
+    // 校验失败时撤销收据也需要同一把锁，先在锁外校验，进锁后再确认仍是同一笔写入。
+    if (tokenKey) {
+      const current = await read(tokenKey);
+      if (!matchesChange(current)) return;
+      if (current?.refreshNonce && current.refreshedForSessionId === adminSessionId &&
+          await namespace.token.verifySilentRefresh(scope, adminSessionId, current)) return;
+    }
     return exclusive(async () => {
       await assertContext({ scope, adminSessionId });
-      if (scope && tokenChange) {
-        const current = await read(namespace.adminEnvironment.key('adminToken', scope));
-        if (current?.token !== tokenChange.newValue?.token) return;
-      }
+      if (tokenKey && !matchesChange(await read(tokenKey))) return;
       await storage('remove', key);
     });
   }
@@ -3717,8 +4065,72 @@ if (typeof module !== 'undefined' && module.exports) {
   let mockEnabled = true; // 接口 Mock 总开关：关闭后页面 hook 不拦截、不上报
   const MAX_LOG_SIZE = 100; // 最多保留 100 条记录
 
+  // 编号只在隔离环境产生，不相信页面发来的编号、来源证据、角色或历史快照。
+  // 同路径覆盖后，仅短暂保留脱敏字段，用于核对开发者工具固定的那一次。
+  const snapshots = new Map();
+  function nonce() {
+    if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+    if (!globalThis.crypto?.getRandomValues) return;
+    const hex = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+    return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+  }
+  let epoch = nonce();
+  let changedAt = 0;
+  let active = false;
+  function invalidate() {
+    snapshots.clear();
+    epoch = nonce();
+    changedAt = Date.now();
+  }
+
+  function accountOrRuleChange(changes) {
+    return Object.entries(changes).some(([key, { oldValue, newValue }]) => {
+      if (/^ks\.connection(?:\.next)?$/.test(key)) {
+        return ['accountEpoch', 'accountSubject', 'accountPageSubject'].some(k => oldValue?.[k] !== newValue?.[k]);
+      }
+      return /^(?:mockRules:|monitorDisabled:|mockEnabled$|adminEnvironment:|adminSession:|currentProjectId$|quickLoginRecent)/.test(key);
+    });
+  }
+
+  // Resource Timing 只佐证浏览器观察到同地址、同时间和状态的资源，无法证明经过哪台后端。
+  // 改写类型仍是页面报告。跨域缺证、同刻重叠、状态 0、旧记录均不提升证据。
+  function evidence(row, startedAt, source) {
+    if (!['original', 'modified'].includes(source) || !row.status || !globalThis.performance?.getEntriesByName)
+      return 'page';
+    const entries = performance.getEntriesByName(row.url.split('#')[0], 'resource').filter(entry =>
+      ['fetch', 'xmlhttprequest'].includes(entry.initiatorType) &&
+      Math.abs(performance.timeOrigin + entry.startTime - startedAt) <= 5 &&
+      entry.responseStatus === row.status && entry.responseEnd > 0 &&
+      performance.timeOrigin + entry.responseEnd <= row.timestamp + 2);
+    return entries.length === 1 ? 'browser' : 'page';
+  }
+
+  // 后台按 documentId 在隔离环境调用。本接口只返回受审模板、计时和状态。
+  async function lookup(expected, before, since, captureId) {
+    if (chrome.storage?.local) await syncClearTime();
+    if (!epoch || expected !== epoch || !mockEnabled || !active) return null;
+    const routes = globalThis.IDTServiceRoutes;
+    if (!routes?.valid(before)) return null;
+    if (captureId) {
+      const selected = snapshots.get(captureId);
+      if (!selected || !Object.keys(selected).every(key => selected[key] === before[key])) return null;
+    }
+    let after;
+    if (since && before.template) {
+      for (const row of requestLog) {
+        if (row.epoch !== epoch || row.startedAt <= since || row.method !== before.method ||
+            disabledKeys.has(row.key)) continue;
+        const next = routes.summarize(row);
+        if (next && next.host === before.host && next.template === before.template &&
+            (!after || next.timestamp > after.timestamp)) after = next;
+      }
+    }
+    return { epoch, after };
+  }
+
   function applyClear(time) {
     if (!(time > clearedAt)) return;
+    invalidate();
     clearedAt = time;
     requestLog = requestLog.filter(record => record.startedAt > time);
   }
@@ -3789,31 +4201,63 @@ if (typeof module !== 'undefined' && module.exports) {
     const restore = () => {
       restoring = syncClearTime().then(() => true, () => false);
     };
+    // 单页应用切换路由时 documentId 可能保持不变。切回原路径也要重新选取。
+    window.addEventListener('hashchange', invalidate);
+    window.addEventListener('popstate', invalidate);
+    window.navigation?.addEventListener('currententrychange', invalidate);
     if (chrome.storage?.local) {
       restore();
-      window.addEventListener('pagehide', event => { if (event.persisted) restoring = null; });
+      window.addEventListener('pagehide', () => { invalidate(); restoring = null; });
+      window.addEventListener('storage', e => {
+        if (e.key == null || /(?:login|session|role|token|account|userInfo)/i.test(e.key)) invalidate();
+      });
       window.addEventListener('pageshow', event => { if (event.persisted) restore(); });
       chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local') applyClear(changes.pluginLogClearedAt?.newValue);
+        if (area !== 'local') return;
+        if (accountOrRuleChange(changes)) invalidate();
+        applyClear(changes.pluginLogClearedAt?.newValue);
       });
     }
     window.addEventListener('message', async (event) => {
       if (event.source !== window) return;
 
-      if (event.data.type === 'IDT_REQUEST_LOGGED') {
+      // MAIN world 的开关和模拟规则也可被页面自行改动，偏离隔离环境时废弃旧上下文。
+      if (event.data?.type === 'IDT_SET_MOCK_ENABLED' && (event.data.enabled !== false) !== mockEnabled) invalidate();
+      if (event.data?.type === 'IDT_UPDATE_MOCK_RULES') {
+        try { if (JSON.stringify(event.data.rules) !== JSON.stringify(mockRules)) invalidate(); }
+        catch { invalidate(); }
+      }
+      if (event.data?.type === 'IDT_REQUEST_LOGGED' && active && mockEnabled) {
         if (chrome.storage?.local) {
           if (!restoring) restore();
           if (!await restoring) { restoring = null; return; }
         }
         if (clearedAt && !(event.data.startedAt > clearedAt)) return;
-        let record = event.data.record;
-        console.log('[Mock Interceptor] Received request from page context:', record.method, record.url);
-
-        const key = requestKey(record.method, record.url);
-        record = { ...record, key, startedAt: event.data.startedAt };
+        const row = event.data.record;
+        if (!row || typeof row.method !== 'string' || typeof row.url !== 'string' ||
+            !/^[A-Z]{1,24}$/.test(row.method) ||
+            (row.status != null && !Number.isSafeInteger(row.status))) return;
+        const key = requestKey(row.method, row.url);
+        const { startedAt } = event.data;
+        const { url, method, requestPayload, responsePayload, timestamp, status, mocked } = row;
+        const durationMs = Number.isSafeInteger(startedAt) && Number.isSafeInteger(timestamp) ?
+          timestamp - startedAt : undefined;
+        const source = ['original', 'modified', 'local'].includes(row.source) &&
+          mocked === (row.source !== 'original') ? row.source : 'unknown';
+        let record = {
+          id: nonce() || String(row.id), key, startedAt, url, method, status,
+          pageOrigin: globalThis.location?.origin, requestPayload, responsePayload, timestamp, mocked: !!mocked,
+          durationMs, source, evidence: evidence(row, startedAt, source),
+          epoch: startedAt > changedAt && timestamp <= Date.now() ? epoch : undefined,
+        };
         // 命中禁监池：不接收、不上报面板（与 hook 双保险）
         if (disabledKeys.size > 0 && disabledKeys.has(key)) return;
 
+        const summary = record.epoch && globalThis.IDTServiceRoutes?.summarize(record);
+        if (summary) {
+          snapshots.set(record.id, summary);
+          if (snapshots.size > 1024) snapshots.delete(snapshots.keys().next().value);
+        }
         // 同一 method+接口路径只保留最新一条，query/hash 或请求体变化直接覆盖。
         const existingIdx = requestLog.findIndex(r => requestKey(r.method, r.url) === key);
         if (existingIdx >= 0) {
@@ -3829,11 +4273,8 @@ if (typeof module !== 'undefined' && module.exports) {
           requestLog = requestLog.slice(0, MAX_LOG_SIZE);
         }
 
-        // 通知 DevTools Panel
-        chrome.runtime.sendMessage({
-          type: 'REQUEST_LOGGED',
-          request: record,
-        }).catch((err) => {
+        // 仅通知变化，原始日志由面板按主文档拉取。
+        chrome.runtime.sendMessage({ type: 'REQUEST_LOGGED' }).catch((err) => {
           console.log('[Mock Interceptor] Failed to notify DevTools:', err.message);
         });
       }
@@ -3842,6 +4283,7 @@ if (typeof module !== 'undefined' && module.exports) {
     // 2) runtime 消息：规则更新 / 日志查询
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === 'APPLY_MOCK_RULES') {
+        if (JSON.stringify(mockRules) !== JSON.stringify(msg.rules)) invalidate();
         mockRules = msg.rules || [];
         console.log('[Mock Interceptor] Updated rules via message:', mockRules.length);
         // 同步到页面上下文（hook 已注入则生效，未注入则被丢弃）
@@ -3862,6 +4304,7 @@ if (typeof module !== 'undefined' && module.exports) {
       }
 
       if (msg.type === 'CLEAR_REQUEST_LOG') {
+        invalidate();
         clearedAt = Date.now();
         requestLog = [];
         console.log('[Mock Interceptor] Request log cleared');
@@ -3872,6 +4315,7 @@ if (typeof module !== 'undefined' && module.exports) {
       // 捕获列表删除只操作请求日志，Emo / 已编规则及页面 hook 缓存保持不变。
       if (msg.type === 'DELETE_CAPTURED_REQUEST') {
         const key = requestKey(msg.method, msg.url);
+        invalidate();
         const before = requestLog.length;
         requestLog = requestLog.filter(r => requestKey(r.method, r.url) !== key);
         console.log('[Mock Interceptor] Captured request deleted:', key);
@@ -3882,6 +4326,7 @@ if (typeof module !== 'undefined' && module.exports) {
       // 单接口删除：同时清理请求日志、content 规则缓存与页面 hook 缓存。
       if (msg.type === 'DELETE_MOCK_ENDPOINT_CACHE') {
         const key = requestKey(msg.method, msg.url);
+        invalidate();
         const before = requestLog.length;
         requestLog = requestLog.filter(r => requestKey(r.method, r.url) !== key);
         mockRules = Array.isArray(msg.rules) ? msg.rules : [];
@@ -3894,7 +4339,9 @@ if (typeof module !== 'undefined' && module.exports) {
       // 更新禁监接口池：同步内存并桥接到页面主上下文（hook 据此跳过记录）
       if (msg.type === 'APPLY_MONITOR_DISABLED') {
         const arr = Array.isArray(msg.disabled) ? msg.disabled : [];
-        disabledKeys = new Set(arr.map(normalizeRequestKey));
+        const keys = arr.map(normalizeRequestKey);
+        if (keys.length !== disabledKeys.size || keys.some(k => !disabledKeys.has(k))) invalidate();
+        disabledKeys = new Set(keys);
         console.log('[Mock Interceptor] Monitor disabled updated:', disabledKeys.size);
         // 总开关关闭时页面无 hook，无需广播
         if (mockEnabled) {
@@ -3908,7 +4355,8 @@ if (typeof module !== 'undefined' && module.exports) {
       // hook 按需注入（总开关开启才注入），仅通过本开关控制是否记录上报，
       // 实现“仅在控制台打开时捕获”。
       if (msg.type === 'SET_HOOK_ACTIVE') {
-        const active = !!msg.active;
+        active = !!msg.active;
+        if (!active) invalidate();
         console.log('[Mock Interceptor] Set hook active:', active);
         // 总开关关闭：页面无 hook，不向页面广播
         if (!mockEnabled) {
@@ -3925,6 +4373,7 @@ if (typeof module !== 'undefined' && module.exports) {
       // 接口 Mock 总开关：同步内存并桥接到页面主上下文。
       // 关闭时 hook 既不拦截（出参/入参改写失效），也不记录上报。
       if (msg.type === 'APPLY_MOCK_ENABLED') {
+        if (mockEnabled !== (msg.enabled !== false)) invalidate();
         mockEnabled = msg.enabled !== false;
         console.log('[Mock Interceptor] Mock enabled set to:', mockEnabled);
         syncMockEnabledToPage();
@@ -3956,7 +4405,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   ns.mockInterceptor = {
-    init,
+    init, lookup,
   };
 })();
 
@@ -3999,27 +4448,129 @@ if (typeof module !== 'undefined' && module.exports) {
     return { active, state };
   }
 
+  const REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+  async function isNonProduction(active) {
+    return active.scope.environment === 'test' && ns.adminEnvironment.isNonProductionSiteUrl(active.baseUrl);
+  }
+
+  function isExpiringSoon(token) {
+    const expMs = ns.adminLoginHistory?.tokenExpiresAt?.(token);
+    if (expMs == null) return false;
+    const remainingMs = expMs - Date.now();
+    if (remainingMs <= REFRESH_BUFFER_MS) return true;
+    try {
+      const parts = String(token || '').replace(/^Bearer\s+/i, '').trim().split('.');
+      if (parts.length === 3) {
+        const encoded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(atob(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '=')));
+        if (typeof payload?.iat === 'number' && Number.isFinite(payload.iat) &&
+            typeof payload?.exp === 'number' && payload.exp > payload.iat) {
+          return remainingMs < (payload.exp - payload.iat) * 1000 * 0.2;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function requestSilentRefresh(active, { force = false, reason = 'expiring', failedToken = '' } = {}) {
+    if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') {
+      return Promise.resolve({ ok: false, refreshed: false });
+    }
+    const message = {
+      type: 'REFRESH_ADMIN_TOKEN_SILENT',
+      payload: {
+        scope: active.scope,
+        adminSessionId: active.sessionId,
+        baseUrl: active.baseUrl,
+        reason,
+        force,
+        ...(failedToken ? { failedToken } : {}),
+      },
+      scope: active.scope,
+      adminSessionId: active.sessionId,
+    };
+    return new Promise((resolve) => {
+      try {
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value && typeof value === 'object' ? value : { ok: false, refreshed: false });
+        };
+        const maybePromise = chrome.runtime.sendMessage(message, (res) => {
+          if (chrome.runtime?.lastError) {
+            finish({ ok: false, refreshed: false });
+            return;
+          }
+          finish(res);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, () => finish({ ok: false, refreshed: false }));
+        }
+      } catch (_) {
+        resolve({ ok: false, refreshed: false });
+      }
+    });
+  }
+
   async function request(options, route, body, referer) {
-    const { active, state } = await readToken(options);
+    let { active, state } = await readToken(options);
     const { baseUrl } = active;
     const path = ns.currentProject.getTenantApiPaths()[route];
     if (!path) throw new Error('未配置后台请求地址');
-    const response = await fetch(baseUrl + path, {
-      method: 'POST', credentials: 'include', redirect: 'error',
-      headers: {
-        Accept: 'application/json, text/plain, */*',
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + state.token.replace(/^Bearer\s+/i, '').trim(),
-        Origin: location.origin,
-        Referer: baseUrl + referer,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-    const text = await response.text();
-    await check(active);
-    try { return text ? JSON.parse(text) : {}; }
-    catch (_) { return { _raw: text }; }
+
+    let token = state.token.replace(/^Bearer\s+/i, '').trim();
+    const canRefresh = await isNonProduction(active) &&
+      typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function';
+
+    if (canRefresh && isExpiringSoon(token)) {
+      const pre = await requestSilentRefresh(active, { force: false, reason: 'expiring' });
+      if (pre?.ok && pre.refreshed) {
+        const reloaded = await readToken(options);
+        active = reloaded.active;
+        token = reloaded.state.token.replace(/^Bearer\s+/i, '').trim();
+      }
+    }
+
+    const executeOnce = async (currentToken, retried) => {
+      if (retried && !await isNonProduction(active)) throw new Error('生产环境禁止自动重试');
+      const response = await fetch(baseUrl + path, {
+        method: 'POST', credentials: 'include', redirect: 'error',
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + currentToken,
+          Origin: location.origin,
+          Referer: baseUrl + referer,
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      await check(active);
+      let parsed;
+      try { parsed = text ? JSON.parse(text) : {}; }
+      catch (_) { parsed = { _raw: text }; }
+      const authFailed = ns.adminEnvironment.isAuthFailureResponse(response.status, parsed, text);
+      if (!retried && canRefresh && authFailed && await isNonProduction(active)) {
+        const refreshed = await requestSilentRefresh(active, {
+          force: true,
+          reason: response.ok ? 'biz-401' : 'http-401',
+          failedToken: currentToken,
+        });
+        if (refreshed?.ok && refreshed.refreshed) {
+          const reloaded = await readToken(options);
+          active = reloaded.active;
+          const nextToken = reloaded.state.token.replace(/^Bearer\s+/i, '').trim();
+          if (nextToken) return executeOnce(nextToken, true);
+        }
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      if (authFailed) throw new Error('后台登录已失效（401）');
+      return parsed;
+    };
+
+    return executeOnce(token, false);
   }
 
   function userPage(opts) {

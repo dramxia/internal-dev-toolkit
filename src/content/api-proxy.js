@@ -35,27 +35,129 @@
     return { active, state };
   }
 
+  const REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+  async function isNonProduction(active) {
+    return active.scope.environment === 'test' && ns.adminEnvironment.isNonProductionSiteUrl(active.baseUrl);
+  }
+
+  function isExpiringSoon(token) {
+    const expMs = ns.adminLoginHistory?.tokenExpiresAt?.(token);
+    if (expMs == null) return false;
+    const remainingMs = expMs - Date.now();
+    if (remainingMs <= REFRESH_BUFFER_MS) return true;
+    try {
+      const parts = String(token || '').replace(/^Bearer\s+/i, '').trim().split('.');
+      if (parts.length === 3) {
+        const encoded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(atob(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '=')));
+        if (typeof payload?.iat === 'number' && Number.isFinite(payload.iat) &&
+            typeof payload?.exp === 'number' && payload.exp > payload.iat) {
+          return remainingMs < (payload.exp - payload.iat) * 1000 * 0.2;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function requestSilentRefresh(active, { force = false, reason = 'expiring', failedToken = '' } = {}) {
+    if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') {
+      return Promise.resolve({ ok: false, refreshed: false });
+    }
+    const message = {
+      type: 'REFRESH_ADMIN_TOKEN_SILENT',
+      payload: {
+        scope: active.scope,
+        adminSessionId: active.sessionId,
+        baseUrl: active.baseUrl,
+        reason,
+        force,
+        ...(failedToken ? { failedToken } : {}),
+      },
+      scope: active.scope,
+      adminSessionId: active.sessionId,
+    };
+    return new Promise((resolve) => {
+      try {
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value && typeof value === 'object' ? value : { ok: false, refreshed: false });
+        };
+        const maybePromise = chrome.runtime.sendMessage(message, (res) => {
+          if (chrome.runtime?.lastError) {
+            finish({ ok: false, refreshed: false });
+            return;
+          }
+          finish(res);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, () => finish({ ok: false, refreshed: false }));
+        }
+      } catch (_) {
+        resolve({ ok: false, refreshed: false });
+      }
+    });
+  }
+
   async function request(options, route, body, referer) {
-    const { active, state } = await readToken(options);
+    let { active, state } = await readToken(options);
     const { baseUrl } = active;
     const path = ns.currentProject.getTenantApiPaths()[route];
     if (!path) throw new Error('未配置后台请求地址');
-    const response = await fetch(baseUrl + path, {
-      method: 'POST', credentials: 'include', redirect: 'error',
-      headers: {
-        Accept: 'application/json, text/plain, */*',
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + state.token.replace(/^Bearer\s+/i, '').trim(),
-        Origin: location.origin,
-        Referer: baseUrl + referer,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-    const text = await response.text();
-    await check(active);
-    try { return text ? JSON.parse(text) : {}; }
-    catch (_) { return { _raw: text }; }
+
+    let token = state.token.replace(/^Bearer\s+/i, '').trim();
+    const canRefresh = await isNonProduction(active) &&
+      typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function';
+
+    if (canRefresh && isExpiringSoon(token)) {
+      const pre = await requestSilentRefresh(active, { force: false, reason: 'expiring' });
+      if (pre?.ok && pre.refreshed) {
+        const reloaded = await readToken(options);
+        active = reloaded.active;
+        token = reloaded.state.token.replace(/^Bearer\s+/i, '').trim();
+      }
+    }
+
+    const executeOnce = async (currentToken, retried) => {
+      if (retried && !await isNonProduction(active)) throw new Error('生产环境禁止自动重试');
+      const response = await fetch(baseUrl + path, {
+        method: 'POST', credentials: 'include', redirect: 'error',
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + currentToken,
+          Origin: location.origin,
+          Referer: baseUrl + referer,
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      await check(active);
+      let parsed;
+      try { parsed = text ? JSON.parse(text) : {}; }
+      catch (_) { parsed = { _raw: text }; }
+      const authFailed = ns.adminEnvironment.isAuthFailureResponse(response.status, parsed, text);
+      if (!retried && canRefresh && authFailed && await isNonProduction(active)) {
+        const refreshed = await requestSilentRefresh(active, {
+          force: true,
+          reason: response.ok ? 'biz-401' : 'http-401',
+          failedToken: currentToken,
+        });
+        if (refreshed?.ok && refreshed.refreshed) {
+          const reloaded = await readToken(options);
+          active = reloaded.active;
+          const nextToken = reloaded.state.token.replace(/^Bearer\s+/i, '').trim();
+          if (nextToken) return executeOnce(nextToken, true);
+        }
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      if (authFailed) throw new Error('后台登录已失效（401）');
+      return parsed;
+    };
+
+    return executeOnce(token, false);
   }
 
   function userPage(opts) {

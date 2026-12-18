@@ -42,6 +42,16 @@ assert.equal(
 );
 assert.equal(selectInitialWorkspace([], 'alpha', ''), null);
 
+const withService = [...items, { workspaceId: 'global:service' }];
+for (const hash of ['#service-runs', '#service-runs/' + encodeURIComponent('任务/1 #20%')]) {
+  assert.equal(selectInitialWorkspace(withService, 'alpha', 'beta:app', hash).workspaceId, 'global:service',
+    '运行通知应优先于上次工作区');
+}
+for (const hash of ['#service-runs/', '#service-runs/a/b', '#service-runs-old', '#other']) {
+  assert.equal(selectInitialWorkspace(withService, 'alpha', 'beta:app', hash).workspaceId, 'beta:app',
+    '无关地址和多余路径不应切入服务');
+}
+
 const navigationGate = createNavigationGate();
 assert.equal(navigationGate.tryEnter(), true, '第一次任务切换应进入临界区');
 assert.equal(navigationGate.tryEnter(), false, '切换完成前的快速重复点击应被拒绝');

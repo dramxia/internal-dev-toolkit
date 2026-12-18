@@ -761,7 +761,10 @@
       </section>
     </div><!-- /panel-component -->
     <div class="panel" id="panel-service" aria-hidden="true" inert>
-      <p class="list-empty" role="status">正在打开服务…</p>
+      <p class="list-empty" id="serviceLoading" role="status">正在打开服务…</p>
+      <div class="ks-note ks-error" id="serviceLoadError" role="alert" hidden>
+        服务面板加载失败。<button class="ks-text" id="serviceLoadRetry" type="button">重试</button>
+      </div>
     </div>
     </div><!-- /panels -->
     <div class="settings-page">
@@ -820,7 +823,6 @@
     </form>
   </dialog>
 
-  <script src="services.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

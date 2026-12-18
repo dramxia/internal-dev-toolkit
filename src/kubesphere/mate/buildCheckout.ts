@@ -1,4 +1,4 @@
-import { repoPath, repositoryHost } from './api'
+import { repoPath, safeRepository } from './policyRemote'
 import { fullCommit, gitCommand, matchesBranch, shellCommands } from './gitCommand'
 
 const timestamp = /^\[?(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?(?:Z| ?[+-]\d\d:?\d\d)?\]?\s+/
@@ -26,10 +26,19 @@ export function consoleLines(log: string) {
  * 只认目标仓库、目标分支在首次构建前的检出版本。后续 Git 操作不能回填或覆盖它。
  * 若同一运行在切换版本后再次构建或推送，不能把不同制品归给同一个提交。
  */
-export function buildCheckout(lines: string[], repository: string, branch: string, host?: string) {
+export function buildCheckout(
+  lines: string[],
+  repository: string,
+  branch: string,
+  host: string | undefined,
+  pinned = false,
+) {
   const expected = repository.replace(/\.git$/i, '')
-  const matches = (remote: string) =>
-    !!expected && repoPath(remote) === expected && (!host || repositoryHost(remote) === host)
+  if (!expected || !host) return null
+  const matches = (remote: string) => {
+    const source = safeRepository(remote)
+    return source?.path === expected && source.host === host
+  }
   let matched = false
   let jenkins = false
   let selected = false
@@ -37,6 +46,7 @@ export function buildCheckout(lines: string[], repository: string, branch: strin
   let inspectHead: 'full' | 'short' | 'jenkins' | undefined
   let next = ''
   let commit: string | null = null
+  let needsBranch = false
   let frozen: string | undefined
   let clone: { directory: string; selected: boolean } | undefined
   let conflict = false
@@ -67,8 +77,13 @@ export function buildCheckout(lines: string[], repository: string, branch: strin
       else if (inspectHead === 'full') invalidate()
       inspectHead = undefined
     }
+    if (pinned && line.startsWith('IDT-CHECKOUT ')) {
+      if (!matched || !commit || line !== `IDT-CHECKOUT ${branch} ${commit}`) return null
+      needsBranch = false
+      continue
+    }
     if (buildStage.test(line) || buildCommand.test(line) || pushAnnouncement.test(line)) {
-      if (conflict || !commit || (frozen && frozen !== commit)) return null
+      if (conflict || needsBranch || !commit || (frozen && frozen !== commit)) return null
       frozen = commit
     }
 
@@ -85,7 +100,10 @@ export function buildCheckout(lines: string[], repository: string, branch: strin
 
     if (line.startsWith('Checking out Revision ')) {
       const match = revision.exec(line)
-      if (match && jenkins && matchesBranch(match[2]!, branch)) {
+      // Git 插件有时只打印 (SHA)。仅在锁版脚本随后独立读回同一完整提交和目标分支时采信。
+      const detached = pinned && match && match[1] === match[2]
+      if (match && jenkins && (detached || matchesBranch(match[2]!, branch))) {
+        needsBranch = !!detached
         commit = record(match[1]!)
         selected = false
       } else invalidate()
@@ -137,6 +155,9 @@ export function buildCheckout(lines: string[], repository: string, branch: strin
         } else if (git.kind === 'checkout') {
           // Jenkins 通常先公布目标提交，再用 checkout -f 检出同一个提交。
           if (git.ref && fullCommit.test(git.ref) && commit === git.ref.toLowerCase()) continue
+          // Jenkins 的 git 步骤会在同一提交上重建本地分支。
+          if (git.ref && matchesBranch(git.ref, branch) && commit && git.start?.toLowerCase() === commit)
+            continue
           if (git.ref && matchesBranch(git.ref, branch) && (!git.start || matchesBranch(git.start, branch))) {
             selected = true
             commit = null

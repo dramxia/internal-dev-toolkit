@@ -21,6 +21,14 @@
   let activated = false; // 是否记录并上报请求（由 DevTools 面板打开时激活）
   let mockEnabled = true; // 接口 Mock 总开关：false 时既不拦截（出/入参改写）也不记录上报
 
+  function requestUrl(input) {
+    try {
+      const url = new URL(input?.url ?? input, globalThis.document?.baseURI || location.href);
+      url.username = url.password = '';
+      return url.href;
+    } catch { return ''; }
+  }
+
   function endpointUrl(url) {
     return String(url || '').split('#', 1)[0].split('?', 1)[0];
   }
@@ -139,32 +147,35 @@
   // 记录请求并上报给 content script
   // 同一 method+接口路径只保留最新一条；query/hash 和请求体变化只更新记录。
   // 仅在激活（DevTools 面板已打开）时记录；未激活时 hook 仍透传请求，但不记录上报。
-  const seenKeys = new Set();
-  function recordRequest(startedAt, url, method, requestPayload, responsePayload, status, mocked = false) {
+  function recordRequest(startedAt, url, method, requestPayload, responsePayload, status, source) {
     if (!activated) return; // 未激活：不记录、不上报，保持零开销透传
     if (!mockEnabled) return; // 接口 Mock 总开关关闭：不记录、不上报
     const key = requestKey(method, url);
     // 命中禁监池：不记录、不上报（避免轮询接口刷屏且无法选中）
     if (disabledKeys.size > 0 && disabledKeys.has(key)) return;
-    seenKeys.add(key);
-    console.log('[Mock Interceptor - Page Context] Recording request:', method, url, status);
+    const timestamp = Date.now();
     const record = {
       id: Date.now().toString() + Math.random().toString(36).substr(2, 9),
       key,
       url,
       method,
       pageOrigin: location.origin,
-      mocked: !!mocked,
+      mocked: source === 'modified' || source === 'local',
+      source,
+      durationMs: Math.max(0, timestamp - startedAt),
       requestPayload: safeParseJSON(requestPayload),
       responsePayload: safeParseJSON(responsePayload),
       status,
-      timestamp: Date.now(),
+      timestamp,
     };
 
-    window.postMessage({
-      type: 'IDT_REQUEST_LOGGED', startedAt,
-      record,
-    }, '*');
+    try {
+      window.postMessage({ type: 'IDT_REQUEST_LOGGED', startedAt, record }, '*');
+    } catch {
+      // 表单、流等不能复制时只记元数据，不影响页面原请求。
+      window.postMessage({ type: 'IDT_REQUEST_LOGGED', startedAt,
+        record: { ...record, requestPayload: null, responsePayload: null } }, '*');
+    }
   }
 
   // Hook fetch API
@@ -172,32 +183,32 @@
   const originalFetch = window.fetch;
   window.fetch = async function(input, init) {
     const startedAt = Date.now();
-    const url = typeof input === 'string' ? input : input.url;
-    const method = (init?.method || 'GET').toUpperCase();
-    console.log('[Mock Interceptor - Page Context] Fetch intercepted:', method, url);
+    const url = requestUrl(input);
+    const method = (init?.method ?? input?.method ?? 'GET').toUpperCase();
 
     const rule = findMatchingRule(url, method);
     const intent = resolveMockIntent(rule);
 
     // 入参改写：先于出参处理，使“改入参 + 假出参”可叠加
     if (intent.requestEnabled) {
+      const headers = new Headers(init?.headers ?? input?.headers);
+      headers.set('Content-Type', 'application/json');
       init = {
         ...init,
         body: JSON.stringify(intent.request),
-        headers: { ...init?.headers, 'Content-Type': 'application/json' },
+        headers,
       };
     }
 
     // 出参拦截：直接构造假响应，不发真实网络
     if (intent.responseEnabled) {
-      console.log('[Mock Interceptor - Page Context] Mock response for', method, url);
       const mStatus = mockStatus(rule);
-      const mockResponse = new Response(JSON.stringify(intent.response), {
+      const mockResponse = new Response([204, 205, 304].includes(mStatus) ? null : JSON.stringify(intent.response), {
         status: mStatus,
         statusText: mockStatusText(mStatus),
         headers: { 'Content-Type': 'application/json' },
       });
-      recordRequest(startedAt, url, method, init?.body, intent.response, mStatus, true);
+      recordRequest(startedAt, url, method, init?.body, intent.response, mStatus, 'local');
       return mockResponse;
     }
 
@@ -208,15 +219,15 @@
       if (activated && mockEnabled) {
         const clonedResponse = response.clone();
         clonedResponse.text().then(text => {
-          recordRequest(startedAt, url, method, init?.body, text, response.status, intent.requestEnabled);
+          recordRequest(startedAt, url, method, init?.body, text, response.status, intent.requestEnabled ? 'modified' : 'original');
         }).catch(() => {
-          recordRequest(startedAt, url, method, init?.body, null, response.status, intent.requestEnabled);
+          recordRequest(startedAt, url, method, init?.body, null, response.status, intent.requestEnabled ? 'modified' : 'original');
         });
       }
 
       return response;
     } catch (err) {
-      recordRequest(startedAt, url, method, init?.body, null, 0, intent.requestEnabled);
+      recordRequest(startedAt, url, method, init?.body, null, 0, intent.requestEnabled ? 'modified' : 'original');
       throw err;
     }
   };
@@ -227,20 +238,24 @@
   const OriginalXHR = window.XMLHttpRequest;
   window.XMLHttpRequest = function() {
     const xhr = new OriginalXHR();
-    let url, method, requestBody;
+    let currentUrl, currentMethod, localResponse = false;
 
     const originalOpen = xhr.open;
     xhr.open = function(m, u) {
-      method = m.toUpperCase();
-      url = u;
-      console.log('[Mock Interceptor - Page Context] XHR open:', method, url);
+      if (localResponse) {
+        for (const key of ['readyState', 'status', 'statusText', 'responseText', 'response', 'responseURL']) delete xhr[key];
+        localResponse = false;
+      }
+      currentMethod = m.toUpperCase();
+      currentUrl = requestUrl(u);
       return originalOpen.apply(this, arguments);
     };
 
     const originalSend = xhr.send;
     xhr.send = function(body) {
       const startedAt = Date.now();
-      requestBody = body;
+      const method = currentMethod, url = currentUrl;
+      let requestBody = body;
       const rule = findMatchingRule(url, method);
       const intent = resolveMockIntent(rule);
 
@@ -252,19 +267,18 @@
       // 出参拦截：用真实原生 XHR 完成一次请求生命周期，让 axios 等库的监听器正常触发。
       // 不发真实网络，仅本地构造响应。
       if (intent.responseEnabled) {
-        console.log('[Mock Interceptor - Page Context] Mock response for XHR', method, url);
-
         const mStatus = mockStatus(rule);
         setTimeout(() => {
+          localResponse = true;
           const mockBody = JSON.stringify(intent.response);
-          Object.defineProperty(xhr, 'readyState', { writable: true, value: 4 });
-          Object.defineProperty(xhr, 'status', { writable: true, value: mStatus });
-          Object.defineProperty(xhr, 'statusText', { writable: true, value: mockStatusText(mStatus) });
-          Object.defineProperty(xhr, 'responseText', { writable: true, value: mockBody });
-          Object.defineProperty(xhr, 'response', { writable: true, value: mockBody });
-          Object.defineProperty(xhr, 'responseURL', { writable: true, value: url });
+          Object.defineProperty(xhr, 'readyState', { writable: true, configurable: true, value: 4 });
+          Object.defineProperty(xhr, 'status', { writable: true, configurable: true, value: mStatus });
+          Object.defineProperty(xhr, 'statusText', { writable: true, configurable: true, value: mockStatusText(mStatus) });
+          Object.defineProperty(xhr, 'responseText', { writable: true, configurable: true, value: mockBody });
+          Object.defineProperty(xhr, 'response', { writable: true, configurable: true, value: mockBody });
+          Object.defineProperty(xhr, 'responseURL', { writable: true, configurable: true, value: url });
 
-          recordRequest(startedAt, url, method, requestBody, intent.response, mStatus, true);
+          recordRequest(startedAt, url, method, requestBody, intent.response, mStatus, 'local');
 
           // 触发标准事件，兼容 onreadystatechange / onload / onloadend / addEventListener
           xhr.dispatchEvent(new Event('readystatechange'));
@@ -280,8 +294,10 @@
       // 仅激活且接口 Mock 总开关开启时注册监听并记录；否则直接透传，零额外开销。
       if (activated && mockEnabled) {
         xhr.addEventListener('loadend', function() {
-          recordRequest(startedAt, url, method, requestBody, xhr.responseText, xhr.status, intent.requestEnabled);
-        });
+          let text = null;
+          try { text = xhr.responseText; } catch { /* responseType 非文本，仍记录状态 */ }
+          recordRequest(startedAt, url, method, requestBody, text, xhr.status, intent.requestEnabled ? 'modified' : 'original');
+        }, { once: true });
       }
 
       return originalSend.call(this, requestBody);

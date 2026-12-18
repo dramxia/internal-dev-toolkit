@@ -1,36 +1,42 @@
+import type { EvidenceScope } from './evidenceScope'
+import type { ReadScope } from '../display/budget'
 import { call, readForRun, readReply, type RunChannel } from './transport'
-import { directoryPath, isLabel, isSegment, keyOf, pipelineUrl, workloadUrl } from './catalog'
-import { POLICY, PRODUCTION_CLUSTER, TEST_CLUSTER } from './defaults'
-import { isActive, parseRun, parseStages } from './runstate'
-import { deploymentReady } from './rollout'
-import { KsError, object, parallel, string } from './shared'
+import { cardQuery, limitCardRead, pipelineKey, type CardAccount } from './cardQuery'
+import { directoryPath, isLabel, isSegment, pipelineUrl, workloadUrl } from './catalog'
+import { keyOf, POLICY, TEST_CLUSTER } from './defaults'
+import { isActive, parseRun, parseStages, sameRun } from './runstate'
+import { hash, KsError, object, parallel, string } from './shared'
+import { repoPath, safeRepository, unsafeGit } from './policyRemote'
 import { assertRunnable } from './writeGuard'
 import type { Param, Project, Service, Workload, ResourceType, RunDetail } from './types'
+
+export { repositoryHost, repoPath } from './policyRemote'
 
 const api = (cluster: string, group = 'devops') =>
   '/kapis/clusters/' + cluster + '/' + group + '.kubesphere.io/v1alpha3/'
 const pipelines = (p: Project) => api(p.cluster) + 'devops/' + p.projectId + '/pipelines'
 const namespace = (s: Service) => api(s.cluster) + 'namespaces/' + s.projectId
 const runs = (s: Service) => namespace(s) + '/pipelines/' + s.pipeline + '/pipelineruns'
-const get = (path: string) => call({ path })
-const badData = () => new KsError('控制台返回的资源格式不兼容，请在原页面核对', 502)
+export class InvalidPlatformData extends KsError {}
+const badData = () => new InvalidPlatformData('控制台返回的资源格式不兼容，请在原页面核对', 502)
 const maxPages = 500
 
-async function readPage(base: string, page: number, size: number) {
+async function readPage(base: string, page: number, size: number, directDeadline?: number, scope?: ReadScope) {
+  const path = base + (base.includes('?') ? '&' : '?') + 'page=' + page + '&limit=' + size
   const { items, totalItems } = object(
-    await get(base + (base.includes('?') ? '&' : '?') + 'page=' + page + '&limit=' + size),
+    directDeadline === undefined ? await call({ path }, undefined, scope) : await readForRun(path, directDeadline),
   )
   if (!Array.isArray(items)) throw badData()
   return { items, totalItems }
 }
 
 /** 按控制台分页协议读取列表，校验提前结束或重复页，最多返回 limit 条。 */
-export async function pages<T>(base: string, map: (item: unknown) => T, limit = Infinity): Promise<T[]> {
+export async function pages<T>(base: string, map: (item: unknown) => T, limit = Infinity, scope?: ReadScope): Promise<T[]> {
   const result: T[] = []
   const size = Math.min(POLICY.pageSize, limit)
   let last = ''
   for (let page = 1; page <= maxPages; page++) {
-    const reply = await readPage(base, page, size)
+    const reply = await readPage(base, page, size, undefined, scope)
     const items = reply.items
     if (!items.length) {
       if (Number(reply.totalItems) > result.length) throw badData()
@@ -51,13 +57,6 @@ export async function pages<T>(base: string, map: (item: unknown) => T, limit = 
   throw badData()
 }
 
-/** 使用现有只读目录接口维持会话，只请求第一页的一条记录，不触发目录同步。 */
-export async function pingSession(scope: Pick<Project, 'cluster' | 'workspace'>, deferRedirect = false) {
-  const path = directoryPath(scope) + '?page=1&limit=1'
-  const { status, issue, authFailure, data } = await readReply(path, undefined, deferRedirect)
-  return { status, issue, authFailure, valid: Array.isArray(object(data).items) }
-}
-
 /** 老版控制台的身份地址可能只返回网页，用已知项目的受保护接口交叉验证。 */
 export async function pingProject(project: Project) {
   if (!isSegment(project.cluster) || !isSegment(project.projectId)) throw badData()
@@ -66,7 +65,7 @@ export async function pingProject(project: Project) {
 }
 
 /** 展示名、短名都不能用来拼请求地址，真实标识来自租户返回的 metadata.name。 */
-export async function discoverProjects(scope: Pick<Project, 'cluster' | 'workspace'>) {
+export async function discoverProjects(scope: Pick<Project, 'cluster' | 'workspace'>, read?: ReadScope) {
   const { cluster, workspace } = scope
   const rows = await pages(directoryPath(scope), (item): Project | null => {
     const meta = object(object(item).metadata)
@@ -80,33 +79,11 @@ export async function discoverProjects(scope: Pick<Project, 'cluster' | 'workspa
     const alias = object(meta.annotations)['kubesphere.io/alias-name']
     const project = isLabel(alias) ? alias.trim() : namespace
     return { cluster, workspace, projectId, namespace, project }
-  })
+  }, undefined, read)
   const projects = rows.filter((row): row is Project => row !== null)
   return { projects, skipped: rows.length - projects.length }
 }
 
-/** 仅返回可核对的主机名，不能把 Git 用户名、凭据、端口带入本机工具结果。 */
-export function repositoryHost(remote: string) {
-  try {
-    const host = /^(?:https?|ssh|git):\/\//i.test(remote)
-      ? new URL(remote).hostname
-      : /^[^@/:\s]+@([\w.-]+):/.exec(remote)?.[1]
-    const normalized = host?.toLowerCase()
-    return isSegment(normalized) ? normalized : null
-  } catch {
-    return null
-  }
-}
-
-/** 只保留不含登录信息的仓库相对路径。 */
-export function repoPath(url: string) {
-  const relative = url
-    .trim()
-    .replace(/^[a-z]+:\/\/[^/]+\//i, '')
-    .replace(/^[^/]+@[^:]+:/, '')
-    .replace(/\.git$/i, '')
-  return relative.split('/').every((p) => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(p)) ? relative : ''
-}
 function annotation(raw: unknown, key: string) {
   try {
     return object(JSON.parse(string(object(object(object(raw).metadata).annotations)[key])))
@@ -143,15 +120,25 @@ export function definition(raw: unknown) {
     if ((kind === 'string' || kind === 'text') && typeof def === 'string') return { name, kind, value: def }
     return { name, kind: kind === 'password' ? 'password' : 'unknown', value: '' }
   })
-  const git = params.find((p) => p.name === 'GITURL')
+  const git = params.filter(p => p.name === 'GITURL')
+  const repository = git.length === 1 ? safeRepository(string(git[0]?.value)) : undefined
+  const required = object(meta.annotations)['idt.kubesphere.io/required-checks']
+  const mandatory =
+    required === undefined
+      ? []
+      : string(required)
+          .split(',')
+          .map((v) => v.trim())
   const permissions = [record.canRun, object(record.permissions).run]
   return {
     name: string(meta.name),
     projectId: string(meta.namespace),
     cluster: string(meta.clusterName),
     params,
+    mandatory,
     file: string(pipe.jenkinsfile),
-    repository: repoPath(string(git?.value)),
+    repository: repository?.path ?? '',
+    repositoryHost: repository?.host,
     type: string(spec.type),
     // 只有明确的布尔授权可用于后台运行。字段缺失时还需查询项目权限，拒绝优先。
     allowed: permissions.includes(false) ? false : permissions.includes(true) ? true : undefined,
@@ -159,7 +146,7 @@ export function definition(raw: unknown) {
     uid: string(meta.uid),
   }
 }
-export function discover(p: Project) {
+export function discover(p: Project, scope?: ReadScope) {
   return pages(pipelines(p), (item) => {
     const d = definition(item)
     if (d.projectId !== p.projectId || !d.name || (d.cluster && d.cluster !== p.cluster)) throw badData()
@@ -168,31 +155,37 @@ export function discover(p: Project) {
       id: keyOf(p, d.name),
       alias: d.repository.split('/').pop() || d.name,
       repository: d.repository,
+      repositoryHost: d.repositoryHost,
+      pipelineUid: d.uid,
       pipeline: d.name,
       lastUsed: 0,
       favorite: false,
     }
     pipelineUrl(service)
     return service
-  })
+  }, undefined, scope)
 }
 
-/** 测试和生产部署并发分批读取。进度仅供展示，部署核验必须等待完整目录。 */
+/** 各环境的部署并发分批读取。进度仅供展示，部署核验必须等待完整目录。 */
 export async function resourcePages<T>(
   cluster: string,
   kind: ResourceType,
   map: (item: unknown) => T,
   onProgress?: (progress: { rows: T[]; total?: number }) => void,
+  schedule: typeof limitCardRead = limitCardRead,
+  directDeadline?: number,
+  scope?: ReadScope,
 ): Promise<T[]> {
   const base = api(cluster, 'resources') + kind + '?sortBy=createTime'
-  if (kind !== 'deployments' || (cluster !== TEST_CLUSTER && cluster !== PRODUCTION_CLUSTER))
-    return pages(base, map)
+  if (kind !== 'deployments')
+    return schedule(() => pages(base, map, undefined, scope))
 
   const seen = new Set<string>()
   const incomplete = () => new KsError('工作负载分页发生变化或不完整，请刷新后重新核对', 502)
   async function load(page: number) {
-    const { items, totalItems } = await readPage(base, page, POLICY.pageSize)
+    const { items, totalItems } = await schedule(() => readPage(base, page, POLICY.pageSize, directDeadline, scope))
     const total = typeof totalItems === 'string' && /^\d+$/.test(totalItems) ? Number(totalItems) : totalItems
+    if (items.length > POLICY.pageSize) throw incomplete()
     if (total != null && (typeof total !== 'number' || !Number.isSafeInteger(total) || total < items.length))
       throw incomplete()
     const rows = items.map((item) => {
@@ -213,6 +206,7 @@ export async function resourcePages<T>(
     for (let page = 2; page <= maxPages; page++) {
       onProgress?.({ rows: rows.slice(), total: expected })
       const next = await load(page)
+      if (directDeadline !== undefined && next.total != null) throw incomplete()
       if (next.total != null) {
         if (expected != null && expected !== next.total) throw incomplete()
         expected = next.total
@@ -243,7 +237,7 @@ export async function resourcePages<T>(
       // 同批另一页若已失败，迟到的成功响应不能再更新面板。
       if (stopped) return
       const expected = Math.min(size, total - (page - 1) * size)
-      if ((next.total != null && next.total !== total) || next.rows.length !== expected) throw incomplete()
+      if (((directDeadline !== undefined || next.total != null) && next.total !== total) || next.rows.length !== expected) throw incomplete()
       groups[page - 1] = next.rows
       loaded++
       if (loaded < count) onProgress?.({ rows: groups.flat(), total })
@@ -255,71 +249,55 @@ export async function resourcePages<T>(
   return groups.flat()
 }
 
-export function resources(cluster: string, kind: ResourceType) {
+export function resources(cluster: string, kind: ResourceType, scope?: ReadScope) {
+  // 同步和发布验收始终独立读取，不等待面板队列或接收面板的快照。
   return resourcePages(cluster, kind, (item) => {
     const meta = object(object(item).metadata)
     if (meta.clusterName && meta.clusterName !== cluster) throw badData()
-    const w: Workload = { cluster, kind, namespace: string(meta.namespace), name: string(meta.name) }
+    const w: Workload = { cluster, kind, uid: string(meta.uid) || undefined, namespace: string(meta.namespace), name: string(meta.name) }
     workloadUrl(w)
     return w
-  })
+  }, undefined, undefined, undefined, scope)
 }
-export async function readiness(w: Workload) {
+/** 写前只走后台直连。测试集群的同名资源使用该集群自己的 UID。 */
+export function testDirectory(deadline: number) {
+  return resourcePages(TEST_CLUSTER, 'deployments', item => {
+    const row = object(item)
+    const meta = object(row.metadata)
+    const workload: Workload = { cluster: TEST_CLUSTER, kind: 'deployments',
+      namespace: string(meta.namespace), name: string(meta.name), uid: string(meta.uid) }
+    if ((meta.clusterName !== undefined && meta.clusterName !== TEST_CLUSTER) ||
+        (row.kind !== undefined && row.kind !== 'Deployment')) throw badData()
+    workloadUrl(workload)
+    return workload
+  }, undefined, load => load(), deadline)
+}
+
+export async function releaseDeployment(w: Workload, deadline: number) {
   workloadUrl(w)
-  const raw = object(
-    await get(api(w.cluster, 'resources') + 'namespaces/' + w.namespace + '/' + w.kind + '/' + w.name),
-  )
-  const meta = object(raw.metadata),
-    status = object(raw.status),
-    spec = object(raw.spec)
-  if (
-    meta.name !== w.name ||
-    meta.namespace !== w.namespace ||
-    (meta.clusterName && meta.clusterName !== w.cluster) ||
-    !status.observedGeneration ||
-    status.observedGeneration !== meta.generation
-  )
-    return undefined
-  if (spec.paused || meta.deletionTimestamp) return false
-  if (w.kind === 'deployments') {
-    if (typeof spec.replicas !== 'number') return undefined
-    return deploymentReady(status, spec.replicas)
-  }
-  if (w.kind === 'daemonsets') {
-    const want = status.desiredNumberScheduled
-    return (
-      typeof want === 'number' &&
-      want > 0 &&
-      status.currentNumberScheduled === want &&
-      status.numberReady === want &&
-      status.numberAvailable === want &&
-      status.updatedNumberScheduled === want &&
-      (status.numberMisscheduled ?? 0) === 0
-    )
-  }
-  const want = spec.replicas
-  return (
-    typeof want === 'number' &&
-    want > 0 &&
-    status.replicas === want &&
-    status.readyReplicas === want &&
-    status.updatedReplicas === want &&
-    status.availableReplicas === want &&
-    !!status.updateRevision &&
-    status.updateRevision === status.currentRevision
-  )
+  const path = api(w.cluster, 'resources') + 'namespaces/' + w.namespace + '/deployments/' + w.name
+  return object(await readForRun(path, deadline))
 }
-export async function details(s: Service, deadline?: number, submitting = false) {
+
+export async function details(s: Service, deadline?: number, submitting = false, scope?: ReadScope) {
   pipelineUrl(s)
   const path = pipelines(s) + '/' + s.pipeline
-  const d = definition(submitting ? await readForRun(path, deadline) : await call({ path, deadline }))
+  const d = definition(submitting ? await readForRun(path, deadline) : await call({ path, deadline }, undefined, scope))
   if (d.name !== s.pipeline || d.projectId !== s.projectId || (d.cluster && d.cluster !== s.cluster))
     throw new KsError('流水线与已保存的项目不一致，请重新同步', 409)
-  if (d.allowed === false) throw new KsError('账号缺少此流水线的运行权限', 403)
-  if (d.invalidPermission) throw new KsError('流水线的运行权限格式异常，无法确认授权', 403)
+  if (submitting && d.allowed === false) throw new KsError('账号缺少此流水线的运行权限', 403)
+  if (submitting && d.invalidPermission) throw new KsError('流水线的运行权限格式异常，无法确认授权', 403)
   if (d.type !== 'pipeline' || !d.file)
     throw new KsError('仅支持能读取完整 Jenkinsfile 的普通流水线，请使用原生页面', 422)
-  if (!d.repository || !s.repository || s.repository.replace(/\.git$/, '') !== d.repository)
+  if (d.params.filter(p => p.name === 'GITURL').length !== 1)
+    throw new KsError('流水线的 GITURL 缺失或重复，请核实仓库配置', 422)
+  if (d.params.some((p) => p.name === 'GITURL' && !repoPath(string(p.value))))
+    throw new KsError(unsafeGit, 422)
+  if (!s.repositoryHost || !s.pipelineUid || !d.uid || d.uid !== s.pipelineUid || /[\s\x00-\x1f]/.test(d.uid))
+    throw new KsError('目录缺少仓库主机或流水线 UID 已变化，请重新同步', 409)
+  if (d.repositoryHost !== s.repositoryHost)
+    throw new KsError('仓库主机或端口与 GITURL 不符，请重新同步并核对服务关联', 409)
+  if (!d.repository || !s.repository || s.repository !== d.repository)
     throw new KsError('仓库未绑定或与 GITURL 不符，请重新核对服务关联', 409)
   return d
 }
@@ -328,6 +306,7 @@ function checkRun(raw: unknown, s: Service) {
   const ref = object(object(object(raw).spec).pipelineRef)
   if (
     ref.name !== s.pipeline ||
+    (ref.uid !== undefined && ref.uid !== s.pipelineUid) ||
     (ref.namespace && ref.namespace !== s.projectId) ||
     meta.namespace !== s.projectId ||
     (meta.clusterName && meta.clusterName !== s.cluster)
@@ -335,47 +314,100 @@ function checkRun(raw: unknown, s: Service) {
     throw badData()
   return parseRun(raw)
 }
-export function history(s: Service, limit = 20) {
-  return pages(runs(s) + '?backward=false', (item) => checkRun(item, s), limit)
+
+async function bindRequest(run: RunDetail) {
+  const id = run.values.IDT_REQUEST_ID
+  if (id) run.requestKey = await hash(id)
+  return run
+}
+/** 面板的历史列表与同一环境的卡片共用在途分页，查重与回执核验走各自的独立接口。 */
+export function history(s: Service, limit = POLICY.branchHistoryLimit, cluster = s.cluster, account?: CardAccount,
+  signal?: AbortSignal, deadline?: number) {
+  return cardQuery(['history', ...pipelineKey(s, cluster), limit], ({ scope }) =>
+    pages(runs(s) + '?backward=false', (item) => checkRun(item, s), limit, scope), account, signal, deadline)
 }
 
 /** 逐页查重。打包候选遍历所有页，只保留时间最新的同配置成功记录。 */
 export async function submissionHistory(
   s: Service,
   deadline: number,
-  options: { reconcileSince?: number; packageMatch?: (run: RunDetail) => boolean } = {},
+  options: {
+    scope?: EvidenceScope
+    reconcileSince?: number
+    packageMatch?: (run: RunDetail) => boolean
+    observe?: (run: RunDetail) => Promise<void>
+  } = {},
 ) {
   const { reconcileSince, packageMatch } = options
   const since = reconcileSince ?? Date.now() - 5000
   const rows: RunDetail[] = []
   let candidate: RunDetail | undefined
-  const seen = new Set<string>()
-  let total: number | null = null
-  for (let page = 1; page <= maxPages; page++) {
-    // 受理不明时只读回查，可以使用已登录页面。新提交的在途检查使用直连结果。
-    const result = await readRunPage(s, page, deadline, reconcileSince === undefined)
-    if (page === 1) total = result.total
-    if (total !== result.total) throw badData()
+  const numbers = new Set<string>()
+  const collisions = new Set<string>()
+  // 受理不明时只读回查，可以使用已登录页面。新提交的在途检查使用直连结果。
+  let first = true
+  for await (const result of runPages(s, deadline, reconcileSince === undefined, options.scope)) {
+    // 运行列表与 Jenkins 的终态可能有同步延迟。只用同一资源的直连详情消除在途疑问。
+    if (reconcileSince === undefined) {
+      for (const [i, row] of result.records.entries()) {
+        if (!row.possiblyActive) continue
+        const detail = await runInfo(s, row.runName, deadline, true)
+        if (!detail.invalidEvidence && sameRun(row, detail) && !row.invalidParameters && !detail.invalidParameters)
+          result.records[i] = detail
+      }
+    }
+    if (options.observe) await Promise.all(result.records.map(options.observe))
     for (const row of result.records) {
-      if (seen.has(row.runName)) throw badData()
-      seen.add(row.runName)
-      if (row.phase === 'success' && (!candidate || row.created > candidate.created) && packageMatch?.(row))
+      if (row.number && numbers.has(row.number)) collisions.add(row.number)
+      numbers.add(row.number)
+      if (!row.invalidEvidence && row.phase === 'success' && (!candidate || row.created > candidate.created) && packageMatch?.(row))
         candidate = row
-      if (page === 1 || isActive(row.phase) || row.created >= since) rows.push(row)
+      if (first || row.possiblyActive || isActive(row.phase) || row.created >= since) rows.push(row)
     }
-    if (total === seen.size || (total == null && !result.records.length)) {
-      if (candidate && !rows.includes(candidate)) rows.push(candidate)
-      return rows
-    }
-    if (!result.records.length || (total !== null && seen.size > total)) throw badData()
+    first = false
   }
-  throw new KsError('在途记录过多，未能完整核对，请在控制台确认', 409)
+  if (candidate && !rows.includes(candidate)) rows.push(candidate)
+  // 同一遍历史已发现重号时，即使另一条在被裁剪的尾页，也不推荐、复用或认领。
+  for (const row of rows) if (collisions.has(row.number)) row.invalidEvidence = true
+  return rows
 }
 
-async function readRunPage(s: Service, page: number, deadline: number, submitting = false) {
+/** 仅保留本页内容和跨页标识。缺少总数时短页后须读到空页。 */
+export async function* runPages(s: Service, deadline: number, submitting: boolean, scope?: EvidenceScope) {
+  const seen = new Set<string>()
+  const uids = new Set<string>()
+  let total: number | null = null
+  let size = 0
+  let short = false
+  for (let page = 1; page <= maxPages; page++) {
+    const result = await readRunPage(s, page, deadline, submitting, scope)
+    const count = result.records.length
+    if (page === 1) {
+      total = result.total
+      size = count
+    }
+    if (total !== result.total || count > size || (short && count) ||
+        (total !== null && count !== Math.min(size, total - seen.size))) throw badData()
+    if (!count) {
+      if (total !== null && total !== seen.size) throw badData()
+      return
+    }
+    short = count < size
+    for (const row of result.records) {
+      if (seen.has(row.runName) || (row.uid && uids.has(row.uid))) throw badData()
+      seen.add(row.runName)
+      if (row.uid) uids.add(row.uid)
+    }
+    yield result
+    if (total === seen.size) return
+  }
+  throw new KsError('运行记录过多，未能完整核对，请在控制台确认', 409)
+}
+
+async function readRunPage(s: Service, page: number, deadline: number, submitting = false, scope?: ReadScope) {
   const path = runs(s) + '?backward=false&page=' + page + '&limit=' + POLICY.pageSize
   const { items, totalItems } = object(
-    submitting ? await readForRun(path, deadline) : await call({ path, deadline }),
+    submitting ? await readForRun(path, deadline) : await call({ path, deadline }, undefined, scope),
   )
   if (!Array.isArray(items) || items.length > POLICY.pageSize) throw badData()
   const total = typeof totalItems === 'string' && /^\d+$/.test(totalItems) ? Number(totalItems) : totalItems
@@ -383,19 +415,20 @@ async function readRunPage(s: Service, page: number, deadline: number, submittin
     throw badData()
   const records = items.map((item) => checkRun(item, s))
   if (new Set(records.map((r) => r.runName)).size !== records.length)
-    throw new KsError('运行记录存在重复项，请从第一页重新查询', 502)
+    throw new InvalidPlatformData('运行记录存在重复项，请从第一页重新查询', 502)
+  await Promise.all(records.map(bindRequest))
   return { records, total: total ?? null }
 }
 
 /** 只按原始记录计算下一页，平台可能限制每页数量；缺少总数时读到空页才算查完。 */
-export async function historyPage(s: Service, page: number, deadline: number, submitting = false) {
+export async function historyPage(s: Service, page: number, deadline: number, submitting = false, scope?: ReadScope) {
   assertRunnable(s)
   if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(page * POLICY.pageSize))
     throw new KsError('请提供有效的运行记录页码', 400)
-  const start = readRunPage(s, 1, deadline, submitting)
+  const start = readRunPage(s, 1, deadline, submitting, scope)
   const [first, current] = await Promise.all([
     start,
-    page === 1 ? start : readRunPage(s, page, deadline, submitting),
+    page === 1 ? start : readRunPage(s, page, deadline, submitting, scope),
   ])
   const { records, total } = current
   const size = first.records.length
@@ -412,18 +445,19 @@ export async function historyPage(s: Service, page: number, deadline: number, su
   return { records, total, first: first.records, nextPage: more ? page + 1 : null }
 }
 
-export async function runInfo(s: Service, name: string, deadline?: number) {
-  const r = checkRun(await call({ path: namespace(s) + '/pipelineruns/' + name, deadline }), s)
+export async function runInfo(s: Service, name: string, deadline?: number, submitting = false, scope?: ReadScope) {
+  const path = namespace(s) + '/pipelineruns/' + name
+  const r = checkRun(submitting ? await readForRun(path, deadline) : await call({ path, deadline }, undefined, scope), s)
   if (r.runName !== name) throw badData()
-  return r
+  return bindRequest(r)
 }
-export async function nodes(s: Service, name: string, deadline?: number, submitting = false) {
+export async function nodes(s: Service, name: string, deadline?: number, submitting = false, scope?: ReadScope) {
   const path = namespace(s) + '/pipelineruns/' + name + '/nodedetails'
-  return parseStages(submitting ? await readForRun(path, deadline) : await call({ path, deadline }))
+  return parseStages(submitting ? await readForRun(path, deadline) : await call({ path, deadline }, undefined, scope))
 }
 
 /** 运行日志使用 Jenkins 展示编号，续读游标是服务端字节偏移，不能按 JS 字符数推算。 */
-export async function packageLog(s: Service, number: string, deadline: number): Promise<string> {
+export async function packageLog(s: Service, number: string, scope: EvidenceScope): Promise<string> {
   assertRunnable(s)
   if (!/^[1-9]\d*$/.test(number)) throw badData()
   const base =
@@ -433,7 +467,7 @@ export async function packageLog(s: Service, number: string, deadline: number): 
   let bytes = 0
   let log = ''
   for (let i = 0; i < POLICY.logMaxPages; i++) {
-    const page = object(await call({ path: base + start, deadline }))
+    const page = object(await call({ path: base + start, deadline: scope.deadline }, undefined, scope))
     if (typeof page.text !== 'string' || typeof page.bytes !== 'number') throw badData()
     bytes += page.bytes
     if (bytes > POLICY.logMaxBytes) break
@@ -450,12 +484,21 @@ export async function packageLog(s: Service, number: string, deadline: number): 
   }
   throw new KsError('运行日志过大或续读不完整，无法核验本次打包', 413)
 }
-export async function createRun(s: Service, params: Param[], channel: RunChannel) {
+export async function createRun(s: Service, params: Param[], channel: RunChannel,
+  receipt?: (run: RunDetail) => void) {
   assertRunnable(s)
   const body = { parameters: params.map((p) => ({ name: p.name, value: String(p.value) })) }
   const reply = await call({ path: runs(s), body }, channel)
   const meta = object(object(reply).metadata)
-  const ref = object(object(object(reply).spec).pipelineRef)
+  const spec = object(object(reply).spec)
+  const ref = object(spec.pipelineRef)
+  // 部分网关只回资源名。若回了运行参数，请求号冲突或重复时丢弃该回执，转入只读查证。
+  if (spec.parameters !== undefined) {
+    if (!Array.isArray(spec.parameters)) return ''
+    const ids = spec.parameters.map(object).filter((p) => p.name === 'IDT_REQUEST_ID')
+    const sent = body.parameters.find((p) => p.name === 'IDT_REQUEST_ID')
+    if (ids.length > 1 || (ids.length && (!sent || ids[0]!.value !== sent.value))) return ''
+  }
   if (
     (meta.namespace && meta.namespace !== s.projectId) ||
     (meta.clusterName && meta.clusterName !== s.cluster) ||
@@ -463,5 +506,8 @@ export async function createRun(s: Service, params: Param[], channel: RunChannel
     (ref.namespace && ref.namespace !== s.projectId)
   )
     return ''
-  return isSegment(meta.name) ? meta.name : ''
+  if (!isSegment(meta.name)) return ''
+  // 完整回执中已经取得的身份也必须核对，部分网关仅有资源名。
+  if (receipt) receipt(parseRun(reply))
+  return meta.name
 }

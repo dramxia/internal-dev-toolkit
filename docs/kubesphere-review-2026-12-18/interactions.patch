@@ -1,0 +1,89 @@
+--- a/tests/ks-03-browser.test.js
++++ b/tests/ks-03-browser.test.js
+@@ -227,6 +227,66 @@
+   assert.ok(measurements.gap < .2)
+ }
+
++test('补充观察 B1 可见卡片 90 秒后及手动刷新后显示的分支', t => withPanel(async page => {
++  await expect(card(page)).toContainText('pre-deployed')
++  await page.clock.install()
++  await page.evaluate(() => {
++    const send = chrome.runtime.sendMessage
++    chrome.runtime.sendMessage = async message => {
++      const reply = await send(message)
++      if (message.ks === 'latest' && reply.value?.deployment) reply.value.deployment.branch = 'updated-branch'
++      return reply
++    }
++  })
++  await page.clock.fastForward(90000)
++  await page.waitForTimeout(250)
++  t.diagnostic('90 秒时是否仍显示旧分支 ' + (await card(page).innerText()).includes('pre-deployed'))
++  await click(page, '刷新')
++  await expect(card(page)).toContainText('updated-branch')
++}))
++
++test('补充观察 B2 窗口恢复焦点，身份和目录未变', t => withPanel(async page => {
++  await click(page, '预生产部署')
++  const modal = page.getByRole('dialog')
++  const button = modal.getByRole('button', { name: '确认部署' })
++  await expect(button).toBeEnabled()
++  await page.evaluate(() => {
++    const send = chrome.runtime.sendMessage
++    chrome.runtime.sendMessage = async message => {
++      if (message.ks === 'observe' && message.payload.request.action === 'identity')
++        await new Promise(resolve => setTimeout(resolve, 200))
++      return send(message)
++    }
++    window.dispatchEvent(new Event('focus'))
++  })
++  const verifying = page.locator('#panel-service [aria-busy=true]')
++  await expect(verifying).toBeVisible()
++  await expect(verifying).toHaveCount(0)
++  t.diagnostic('同账号复核后确认是否仍禁用 ' + await button.isDisabled())
++  assert.equal(await count(page, 'submit'), 0)
++}))
++
++test('补充观察 B3 两个项目中各有同名且同编号的成功包', t => withPanel(async page => {
++  await expect(card(page)).toContainText('pre-deployed')
++  await page.evaluate(() => {
++    const f = fixture
++    const tasks = f.store.services.map(service => ({ ...f.task, ...f.success, service, mode: 'package',
++      branch: 'release', buildStages: ['构建'], deployStages: [], targets: { pre: false, test: false } }))
++    f.store.batches = [{ id: 'batch-pack', mode: 'package', started: Date.now(), tasks }]
++    f.changed()
++  })
++  await click(page, '运行中心')
++  const entry = page.locator('article:visible').filter({ hasText: '生产打包' }).first()
++  await entry.locator('.ks-summary').click()
++  const brief = entry.getByRole('button', { name: '复制成功打包清单' })
++  if (await brief.count() && await brief.isEnabled()) await brief.click()
++  await click(entry, '复制完整信息')
++  const copies = await page.evaluate(() => fixture.copies)
++  t.diagnostic('简版清单 ' + (copies.length === 2 ? JSON.stringify(copies[0]) : '不可复制'))
++  assert.match(copies.at(-1), /academy/)
++  assert.match(copies.at(-1), /peer/)
++}))
++
+ test('A01、A02 · 六入口、工作区恢复、搜索收藏、实例及各环境独立', () => withPanel(async page => {
+   const dock = page.locator('.workspace-dock-item')
+   const panel = page.locator('#panel-service')
+--- a/tests/ks-05-handoff.test.js
++++ b/tests/ks-05-handoff.test.js
+@@ -88,6 +88,17 @@
+   })
+   return { server, data, calls, send, notices, notifications: chrome.notifications }
+ }
++
++test('补充观察 B4 已退出登录时从扩展面板消息入口尝试关闭全局二次确认', async t => {
++  const { send, server } = background()
++  await send('sync')
++  server.login = true
++  assert.equal((await send('sync')).connection, 'login')
++  assert.equal((await send('release.read')).confirm, true)
++  await send('release.settings', { confirm: false }).catch(() => {})
++  t.diagnostic('操作后全局二次确认 ' + (await send('release.read')).confirm)
++  assert.equal(server.posts.length, 0)
++})
+
+ test('C3、C4 V1.2 与 C5 联调，真实后台确认、交接、核验及仅重试部署', { timeout: 10_000 }, async () => {
+   for (const mode of ['ok', 'lost', 'mismatch', 'denied', 'unknown']) {

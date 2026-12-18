@@ -4,11 +4,14 @@
   'use strict';
 
   const ns = (globalThis.InternalDevToolkitBg = globalThis.InternalDevToolkitBg || {});
+  const { stripAiToken } = globalThis.InternalDevToolkit?.token || require('../common/token.js');
 
   const DEFAULT_SITE_URL = 'https://high-school.huayuntiantu.com';
   const API_PATH_PREFIX = '/huayun-ai';
   const CRED_KEY = 'otherLoginCredentials';
   const TOKEN_KEY = 'otherLoginToken';
+  const silentWrite = Symbol('silentWrite');
+  const tokenStore = () => globalThis.InternalDevToolkit?.token;
   const HISTORY_KEY = 'otherLoginHistory';
   const MAX_HISTORY = 20;
   const DEFAULT_ACCOUNT = '19068529991';
@@ -49,7 +52,9 @@
       ...(value.siteUrl ? { siteUrl: normalizeSiteUrl(value.siteUrl), account: value.account || '' } : {}),
       token: typeof value.token === 'string' ? value.token : '',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
-      user: value.user && typeof value.user === 'object' ? value.user : null,
+      ...(value.refreshNonce ? { refreshNonce: value.refreshNonce } : {}),
+      user: value.user && typeof value.user === 'object' ? stripAiToken(value.user) : null,
+      ...(value.manual === true ? { manual: true } : {}),
     };
   }
 
@@ -61,12 +66,13 @@
     };
   }
 
-  async function getCredentials() {
+  async function getCredentials(options) {
     if (!hasChromeStorage()) return defaultCredentials();
     return new Promise((resolve, reject) => {
       chrome.storage.local.get(CRED_KEY, (items) => {
         if (chrome.runtime?.lastError) return reject(new Error(chrome.runtime.lastError.message));
         const stored = items[CRED_KEY];
+        if (options?.storedOnly) return resolve(normalizeCreds(stored || {}));
         if (!stored) return resolve(defaultCredentials());
         const form = normalizeCreds(stored);
         // 旧版空地址表示尚未配置。新版明确记录用户清空地址的选择。
@@ -84,6 +90,7 @@
     const previous = await getCredentials();
     const writes = { [CRED_KEY]: next };
     if (next.siteUrl !== previous.siteUrl || next.account !== previous.account) {
+      await tokenStore()?.clearOtherReceipt();
       writes[TOKEN_KEY] = { token: '' };
     }
     options.checkEdit?.();
@@ -117,10 +124,17 @@
       account: options.account || '',
       token: String(token || ''),
       updatedAt: Date.now(),
-      user: user && typeof user === 'object' ? user : null,
+      user: user && typeof user === 'object' ? stripAiToken(user) : null,
+      ...(options.manual === true ? { manual: true } : {}),
     };
     if (!hasChromeStorage()) return next;
     await options.checkStored?.(TOKEN_KEY);
+    options.checkEdit?.();
+    if (options[silentWrite]) next.refreshNonce = await tokenStore().recordOtherRefresh(next);
+    else {
+      await tokenStore()?.clearOtherReceipt();
+      lastSilentRefresh = null;
+    }
     options.checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.set({ [TOKEN_KEY]: next }, () => {
@@ -136,6 +150,9 @@
   async function clearToken(checkEdit, checkStored) {
     if (!hasChromeStorage()) return;
     await checkStored?.(TOKEN_KEY);
+    checkEdit?.();
+    await tokenStore()?.clearOtherReceipt();
+    lastSilentRefresh = null;
     checkEdit?.();
     return new Promise((resolve, reject) => {
       chrome.storage.local.remove(TOKEN_KEY, () => chrome.runtime?.lastError
@@ -155,7 +172,7 @@
     const password = typeof item.password === 'string' ? item.password : '';
     const lastAction = item.lastAction === 'zhique' ? 'zhique' : 'enter';
     const at = typeof item.at === 'number' ? item.at : Date.now();
-    const user = item.user && typeof item.user === 'object' ? item.user : null;
+    const user = item.user && typeof item.user === 'object' ? stripAiToken(item.user) : null;
     return {
       siteUrl,
       account,
@@ -272,7 +289,11 @@
       }
     }
 
+    if (options.silent && !await ns.tokenRefresh.isNonProductionSiteUrl(origin)) {
+      throw new Error('生产环境禁止自动刷新');
+    }
     const res = await fetch(url, {
+      ...(options.silent ? { redirect: 'error' } : {}),
       method: 'POST',
       credentials: 'include',
       headers,
@@ -284,15 +305,21 @@
       try {
         extra = await res.text();
       } catch (_) {}
-      throw new Error(`HTTP ${res.status}: ${res.statusText}${extra ? ' | ' + extra.slice(0, 200) : ''}`);
+      const error = new Error('HTTP ' + res.status + ': ' + res.statusText + (extra ? ' | ' + extra.slice(0, 200) : ''));
+      error.isAuthFailure = ns.tokenRefresh?.isAuthFailureResponse(res.status, null, extra);
+      if (options.login) Object.assign(error, ns.tokenRefresh.loginFailure(null, res.status, extra));
+      throw error;
     }
 
     const text = await res.text();
-    try {
-      return text ? JSON.parse(text) : {};
-    } catch (_) {
-      return { _raw: text };
+    let result;
+    try { result = text ? JSON.parse(text) : {}; }
+    catch (_) { result = { _raw: text }; }
+    if (options.login) {
+      const failure = ns.tokenRefresh.loginFailure(result, res.status, text);
+      if (failure) throw Object.assign(new Error('高校登录验证失败'), failure);
     }
+    return result;
   }
 
   function extractErrorMessage(response) {
@@ -336,7 +363,7 @@
   function extractUserSummary(response) {
     const data = response?.data;
     if (!data || typeof data !== 'object') return null;
-    return {
+    return stripAiToken({
       userId: data.userId || '',
       username: data.username || '',
       account: data.account || data.phone || '',
@@ -354,7 +381,7 @@
       roleType: data.roleType,
       roleName: data.roleName || '',
       status: data.status,
-    };
+    });
   }
 
   // 与高职校前端一致：login 返回 data.status === "0" 表示必须先修改密码
@@ -770,6 +797,125 @@
     return { records, total, current, size };
   }
 
+  let lastSilentRefresh = null;
+
+  // 仅供非生产环境静默保活使用：不写 otherLoginHistory、不调用 openWithToken、不调用 saveCredentials；
+  // 写入前若存储已被用户修改则放弃覆盖。
+  async function silentRefreshToken({ siteUrl, account } = {}) {
+    const creds = await getCredentials({ storedOnly: true });
+    const tokenState = await getToken();
+    const targetSiteUrl = normalizeSiteUrl(siteUrl || tokenState.siteUrl || creds.siteUrl);
+    if (!await ns.tokenRefresh?.isNonProductionSiteUrl(targetSiteUrl)) {
+      return { ok: false, reason: 'production' };
+    }
+
+    const currentToken = String(tokenState.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!currentToken) {
+      return { ok: false, reason: 'no-token' };
+    }
+    if (tokenState.manual === true) {
+      return { ok: false, reason: 'manual-token' };
+    }
+    if (
+      !creds.account ||
+      !creds.password ||
+      targetSiteUrl !== creds.siteUrl ||
+      !tokenState.siteUrl ||
+      tokenState.siteUrl !== targetSiteUrl ||
+      tokenState.account !== creds.account ||
+      (account != null && String(account).trim() !== creds.account)
+    ) {
+      return { ok: false, reason: 'no-credentials' };
+    }
+
+    const snapshot = {
+      siteUrl: creds.siteUrl,
+      account: creds.account,
+      password: creds.password,
+      token: tokenState.token,
+      updatedAt: tokenState.updatedAt,
+    };
+
+    try {
+      const captcha = await postJson(targetSiteUrl, '/client/auth/getCaptcha', {}, { silent: true, login: true });
+      if (captcha && captcha.success === false) {
+        return { ok: false, reason: 'captcha-failed', error: extractErrorMessage(captcha) || '获取验证码失败' };
+      }
+      const ticket = extractTicket(captcha);
+      if (!ticket) {
+        return { ok: false, reason: 'captcha-failed', error: 'getCaptcha 未返回 ticket' };
+      }
+      const moveLength = extractMoveLength(captcha);
+      const passwordHash = await encryptPassword(creds.password);
+
+      const loginRes = await postJson(targetSiteUrl, '/client/auth/university/login', {
+        account: creds.account,
+        password: passwordHash,
+        ticket: String(ticket),
+        moveLength,
+      }, { silent: true, login: true });
+      if (loginRes && loginRes.success === false) {
+        return {
+          ok: false,
+          reason: 'login-failed',
+          authRejected: true,
+          error: extractErrorMessage(loginRes) || '登录失败',
+        };
+      }
+      if (isNeedResetPassword(loginRes)) {
+        return {
+          ok: false,
+          reason: 'need-reset-password',
+          authRejected: true,
+          error: NEED_RESET_PASSWORD_MSG,
+        };
+      }
+      const newToken = extractAccessToken(loginRes);
+      if (!newToken) {
+        return {
+          ok: false,
+          reason: 'login-failed',
+          error: extractErrorMessage(loginRes) || '登录接口未返回 token',
+        };
+      }
+      const user = extractUserSummary(loginRes);
+
+      const latestCreds = await getCredentials({ storedOnly: true });
+      const latestToken = await getToken();
+      if (
+        latestCreds.siteUrl !== snapshot.siteUrl ||
+        latestCreds.account !== snapshot.account ||
+        latestCreds.password !== snapshot.password ||
+        latestToken.token !== snapshot.token ||
+        latestToken.updatedAt !== snapshot.updatedAt ||
+        latestToken.siteUrl !== snapshot.siteUrl ||
+        latestToken.account !== snapshot.account
+      ) {
+        return { ok: false, reason: 'storage-changed' };
+      }
+
+      const saved = await saveToken(newToken, user, { [silentWrite]: true, siteUrl: targetSiteUrl, account: creds.account });
+      lastSilentRefresh = {
+        siteUrl: targetSiteUrl,
+        account: creds.account,
+        fromToken: snapshot.token,
+        toToken: saved.token,
+      };
+      return {
+        ok: true,
+        token: saved.token,
+        user: saved.user,
+        siteUrl: targetSiteUrl,
+        account: creds.account,
+      };
+    } catch (err) {
+      return {
+        ok: false, reason: err?.reason || 'login-failed', error: err?.message || String(err),
+        requiresVerification: Boolean(err?.requiresVerification), authRejected: Boolean(err?.authRejected),
+      };
+    }
+  }
+
   // 登录后拉取教师列表：/ai-university/client/teacher/pageList
   // 列表项统一按手机号登录，默认密码 DEFAULT_PASSWORD
   async function listTeachers({ siteUrl, account, token, current = 1, size = 10 } = {}) {
@@ -778,28 +924,87 @@
     if (!finalSiteUrl) throw new Error('站点地址无效，请输入 HTTP(S) 地址');
 
     const tokenState = await getToken();
+    const tokenMatchesSilentRefresh = Boolean(
+      token &&
+      lastSilentRefresh &&
+      lastSilentRefresh.siteUrl === finalSiteUrl &&
+      lastSilentRefresh.account === creds.account &&
+      lastSilentRefresh.fromToken === token &&
+      lastSilentRefresh.toToken === tokenState.token &&
+      await tokenStore().verifyOtherRefresh({ oldValue: lastSilentRefresh, newValue: tokenState })
+    );
     if (finalSiteUrl !== creds.siteUrl || (account != null && account !== creds.account) ||
         (tokenState.siteUrl != null && (tokenState.siteUrl !== finalSiteUrl || tokenState.account !== creds.account)) ||
-        (token && token !== tokenState.token)) {
+        (token && token !== tokenState.token && !tokenMatchesSilentRefresh)) {
       throw new Error('站点或账号已变更，请重新登录');
     }
-    const finalToken = tokenState.token.replace(/^Bearer\s+/i, '').trim();
+    let finalToken = tokenState.token.replace(/^Bearer\s+/i, '').trim();
     if (!finalToken) {
       throw new Error('请先登录获取 token');
     }
 
+    const tokenRefresh = ns.tokenRefresh;
+    const canRefresh = Boolean(
+      await tokenRefresh?.isNonProductionSiteUrl?.(finalSiteUrl) &&
+      typeof tokenRefresh?.ensureFreshOtherToken === 'function'
+    );
+
+    let renewed = false;
+    if (canRefresh && tokenRefresh.isTokenExpiringSoon(finalToken)) {
+      const pre = await tokenRefresh
+        .ensureFreshOtherToken({ siteUrl: finalSiteUrl, account: creds.account, force: false })
+        .catch(() => null);
+      if (pre?.refreshed && pre.token) {
+        renewed = true;
+        finalToken = String(pre.token).replace(/^Bearer\s+/i, '').trim();
+      }
+    }
+
     const pageCurrent = Math.max(1, Number(current) || 1);
     const pageSize = Math.max(1, Number(size) || 10);
-    const res = await postJson(
+
+    const requestPage = (authToken, silent = false) => postJson(
       finalSiteUrl,
       '/client/teacher/pageList',
       { current: pageCurrent, size: pageSize },
       {
-        token: finalToken,
+        token: authToken, silent,
         apiPrefix: '/ai-university',
         referer: `${finalSiteUrl}/admin/teaching/teachers`,
       },
     );
+
+    async function readPage(replay) {
+      const result = await requestPage(finalToken, replay);
+      if (tokenRefresh?.isAuthFailureResponse(200, result)) {
+        throw Object.assign(new Error(extractErrorMessage(result) || '教师列表登录失效（401）'), { isAuthFailure: true });
+      }
+      return result;
+    }
+
+    let res;
+    try {
+      res = await readPage(false);
+    } catch (error) {
+      if (!canRefresh || !error.isAuthFailure) throw error;
+      if (!renewed) {
+        const refreshed = await tokenRefresh.ensureFreshOtherToken({
+          siteUrl: finalSiteUrl, account: creds.account, force: true, failedToken: finalToken,
+        });
+        if (!refreshed?.refreshed || !refreshed.token) throw error;
+        finalToken = refreshed.token;
+      }
+      const latest = await getCredentials({ storedOnly: true });
+      if (latest.siteUrl !== finalSiteUrl || latest.account !== creds.account || latest.password !== creds.password) {
+        throw error;
+      }
+      try {
+        res = await readPage(true);
+      } catch (replayError) {
+        if (replayError.isAuthFailure) await tokenRefresh.pauseOtherReplay(creds);
+        throw replayError;
+      }
+    }
 
     if (res && res.success === false) {
       throw new Error(extractErrorMessage(res) || '获取教师列表失败');
@@ -828,6 +1033,7 @@
     recordHistory,
     deleteHistory,
     listTeachers,
+    silentRefreshToken,
     doLogin,
     openWithToken,
     doEnter,

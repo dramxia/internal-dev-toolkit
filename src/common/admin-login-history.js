@@ -84,6 +84,7 @@
       const account = String(record.account || '').trim();
       const password = String(record.password || '');
       const token = String(record.token || '').replace(/^Bearer\s+/i, '').trim();
+      await env.loadProductionOrigins();
       const baseUrl = env.validateAddress(record.baseUrl, scope);
       if (!account || !password || !token) throw new Error('登录记录缺少账号、密码或 Token，请重新登录');
       if (record.origin && normalizeBaseUrl(record.origin) !== new URL(baseUrl).origin) {
@@ -95,7 +96,7 @@
         updatedAt: record.updatedAt || now,
         origin: new URL(baseUrl).origin,
         siteToken: record.siteToken || `Bearer ${token}`,
-        userInfo: record.userInfo || null,
+        userInfo: ns.token.stripAiToken(record.userInfo || null),
       };
       const saved = {
         ...tokenState, id: identity(account, baseUrl), account, password, baseUrl, lastUsedAt: now,
@@ -104,9 +105,10 @@
       const session = { id: crypto.randomUUID(), account, baseUrl };
       await env.assertCurrent(scope, sessionId);
       const override = env.defaultBaseUrl(scope) === baseUrl ? '' : baseUrl;
+      await ns.token.clearRefreshReceipt(scope);
       // 一次写入完整账号信息，避免新域名与旧 Token 混用。
       await chrome.storage.local.set({
-        [env.key(KEY_PREFIX, scope)]: [saved, ...records.filter((item) => item.id !== saved.id)],
+        [env.key(KEY_PREFIX, scope)]: [saved, ...ns.token.stripAiToken(records.filter(item => item.id !== saved.id))],
         [env.key(SESSION_KEY_PREFIX, scope)]: session,
         [env.key('adminCredentials', scope)]: { account, password, baseUrl },
         [env.key('adminToken', scope)]: tokenState,
@@ -118,6 +120,42 @@
     });
   }
 
-  ns.adminLoginHistory = { KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate };
+  function patchHistoryToken(records, { account, baseUrl, tokenState } = {}) {
+    if (!Array.isArray(records) || !records.length) return { records: Array.isArray(records) ? records : [], updated: false };
+    const cleanAccount = String(account || '').trim();
+    const cleanToken = String(tokenState?.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!cleanAccount || !baseUrl || !cleanToken) return { records, updated: false };
+    let normalizedUrl;
+    try {
+      normalizedUrl = normalizeBaseUrl(baseUrl);
+    } catch (_) {
+      return { records, updated: false };
+    }
+    const targetId = identity(cleanAccount, normalizedUrl);
+    const index = records.findIndex((item) => item && item.id === targetId);
+    if (index < 0) return { records, updated: false };
+    const existing = records[index];
+    const nextItem = {
+      ...existing,
+      token: cleanToken,
+      baseUrl: normalizedUrl,
+      origin: new URL(normalizedUrl).origin,
+      siteToken: typeof tokenState.siteToken === 'string' && tokenState.siteToken.trim()
+        ? tokenState.siteToken.trim()
+        : `Bearer ${cleanToken}`,
+      userInfo: tokenState.userInfo ?? existing.userInfo ?? null,
+      updatedAt: typeof tokenState.updatedAt === 'number' && tokenState.updatedAt > 0
+        ? tokenState.updatedAt
+        : Date.now(),
+    };
+    const nextRecords = records.slice();
+    nextRecords[index] = nextItem;
+    return { records: ns.token.stripAiToken(nextRecords), updated: true };
+  }
+
+  ns.adminLoginHistory = {
+    KEY_PREFIX, SESSION_KEY_PREFIX, normalizeBaseUrl, identity, tokenExpiresAt,
+    patchHistoryToken, getRecords, getRecord, getSession, sessionAccount, getRecentContext, activate,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = ns.adminLoginHistory;
 })();

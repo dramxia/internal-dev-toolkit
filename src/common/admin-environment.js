@@ -34,13 +34,82 @@
     return project?.adminEnvironments?.[scope.environment] || project?.baseUrl || '';
   }
 
-  function environmentFor(baseUrl, projectId) {
-    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
-    const origin = new URL(baseUrl).origin;
-    return environments.find((name) => addresses?.[name] && new URL(addresses[name]).origin === origin);
+  // URL 已消去 HTTP/HTTPS 默认端口。根点只影响写法，不改变站点归属。
+  function normalizeOrigin(value) {
+    try {
+      const url = new URL(value);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+      const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+      return host ? url.protocol + '//' + host + (url.port ? ':' + url.port : '') : '';
+    } catch (_) { return ''; }
   }
 
-  // 默认后台域名有明确归属，自定义域名可以由用户指定。
+  const productionKey = name => /^customBaseUrl:.+:production$/.test(name);
+  const customProduction = new Map();
+  function updateProduction(name, value) {
+    const origin = normalizeOrigin(value?.baseUrl ?? value);
+    if (origin) customProduction.set(name, origin);
+    else customProduction.delete(name);
+  }
+
+  // 同步表单校验使用当前快照。自动请求前重新读取，覆盖其他窗口及已移除的项目。
+  globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== 'local') return;
+    for (const [name, change] of Object.entries(changes)) {
+      if (productionKey(name)) updateProduction(name, change.newValue);
+    }
+  });
+
+  async function loadProductionOrigins() {
+    const local = chrome.storage.local;
+    const keys = local.getKeys ? (await local.getKeys()).filter(productionKey) : null;
+    const data = await local.get(keys);
+    customProduction.clear();
+    for (const [name, value] of Object.entries(data)) {
+      if (productionKey(name)) updateProduction(name, value);
+    }
+    const origins = new Set(customProduction.values());
+    for (const project of ns.projects?.PROJECTS || []) {
+      const origin = normalizeOrigin(project.adminEnvironments?.production);
+      if (origin) origins.add(origin);
+    }
+    return origins;
+  }
+
+  async function isNonProductionSiteUrl(value) {
+    const origin = normalizeOrigin(value);
+    if (!origin) return false;
+    try { return !(await loadProductionOrigins()).has(origin); }
+    catch (_) { return false; }
+  }
+
+  function environmentFor(baseUrl, projectId) {
+    const addresses = ns.projects.getById(projectId)?.adminEnvironments;
+    const origin = normalizeOrigin(baseUrl);
+    if (!origin) return undefined;
+    if ([...customProduction.values()].includes(origin)) return 'production';
+    const owner = environments.find(name => normalizeOrigin(addresses?.[name]) === origin);
+    if (owner) return owner;
+    if (ns.projects.PROJECTS?.some(project => normalizeOrigin(project.adminEnvironments?.production) === origin)) {
+      return 'production';
+    }
+    return undefined;
+  }
+
+  function isAuthFailureResponse(status, json, text = '') {
+    if (Number(status) === 401) return true;
+    if (!json && text) {
+      try { json = JSON.parse(text); } catch (_) {}
+    }
+    const layers = [json, json?.data, json?.result];
+    if (layers.some(item => Number(item?.code) === 401 || Number(item?.status) === 401)) return true;
+    const expired = /token.*(?:过期|失效|无效)|(?:过期|失效|无效).*token|未登录|登录.*(?:过期|失效|超时)|会话.*(?:过期|失效)|unauthorized|token.*expired|invalid.*token/i;
+    const matches = msg => typeof msg === 'string' && expired.test(msg);
+    return layers.some(item => [item?.msg, item?.message, item?.error, item?.errorMessage].some(matches)) ||
+      matches(json?._raw) || matches(json) || ((!json || Number(status) >= 400) && matches(text));
+  }
+
+  // 生产自定义地址和登记的生产地址都不能再用作测试后台。
   function validateAddress(value, scope = current()) {
     const url = ns.adminLoginHistory.normalizeBaseUrl(value);
     const owner = environmentFor(url, scope.projectId);
@@ -79,6 +148,7 @@
   function load() {
     return exclusive(async () => {
       const id = ns.currentProject.getCachedProjectId();
+      await loadProductionOrigins();
       const data = await chrome.storage.local.get([selectionKey(id),
         ...environments.map((name) => key('customBaseUrl', create(id, name)))]);
       const scope = storedScope(data, id);
@@ -90,6 +160,7 @@
     const id = ns.currentProject.getCachedProjectId();
     return exclusive(async () => {
       if (expectedScope) await assertCurrent(expectedScope);
+      await loadProductionOrigins();
       const scope = create(id, environment, crypto.randomUUID());
       const data = await chrome.storage.local.get(['currentProjectId', key('customBaseUrl', scope)]);
       if ((data.currentProjectId || ns.projects.DEFAULT_PROJECT_ID) !== id) throw new Error('项目已切换，请重试');
@@ -145,6 +216,7 @@
   }
 
   ns.adminEnvironment = {
+    normalizeOrigin, loadProductionOrigins, isNonProductionSiteUrl, isAuthFailureResponse,
     current, create, load, switchTo, key, selectionKey, defaultBaseUrl, environmentFor,
     validateAddress, resolve, isCurrent, assertCurrent, assertMessage, capture, exclusive, resetSession,
   };

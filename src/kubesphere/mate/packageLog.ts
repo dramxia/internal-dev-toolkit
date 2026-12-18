@@ -61,8 +61,9 @@ function buildahOperation(line: string, push: boolean): BuildahOperation | undef
 export function parsePackageLog(
   log: string | string[],
   repository: string,
-  host?: string,
+  host: string | undefined,
   branch = 'release',
+  pinned = false,
 ) {
   const lines = typeof log === 'string' ? consoleLines(log) : log
   const images = new Map<string, ImageReceipt>()
@@ -85,7 +86,8 @@ export function parsePackageLog(
         if (completed) built.add(ref)
       } else if (completed && built.has(ref)) {
         // 复制的 blob/config 摘要不是镜像清单摘要，不能当作远端 digest。
-        if (!images.has(ref)) images.set(ref, { ref, digest: null, proof: 'buildah-manifest' })
+        // 后续同名推送不带摘要时，不得沿用旧推送的摘要。
+        images.set(ref, { ref, digest: null, proof: 'buildah-manifest' })
       } else {
         incomplete = true
       }
@@ -104,7 +106,8 @@ export function parsePackageLog(
     }
     if (pushPattern.test(line)) {
       if (pending) incomplete = true
-      pending = /[;&|<>]/.test(line) ? undefined : target(line.split(/\s+/).pop()!)
+      // 计划中的直接推送只有一个目标，不能将额外参数的末尾当成镜像。
+      pending = target(line.replace(pushPattern, ''))
       if (!pending) incomplete = true
       continue
     }
@@ -124,8 +127,12 @@ export function parsePackageLog(
       continue
     }
 
-    if (!pending) continue
     const receipt = digestPattern.exec(line)
+    if (!pending) {
+      // 多出未关联仓库的摘要时，无法断定哪条回执代表最终制品。
+      if (receipt) incomplete = true
+      continue
+    }
     if (receipt) {
       const tag = receipt[1]!
       const ref = pending.name + ':' + tag
@@ -145,7 +152,7 @@ export function parsePackageLog(
   }
 
   return {
-    checkedOutCommit: buildCheckout(lines, repository, branch, host),
+    checkedOutCommit: buildCheckout(lines, repository, branch, host, pinned),
     images: [...images.values()],
     pushComplete: images.size > 0 && !pending && !operation && !incomplete,
   }

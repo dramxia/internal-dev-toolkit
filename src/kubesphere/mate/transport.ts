@@ -1,10 +1,12 @@
+import { checkTime, networkRead, type ReadScope } from '../display/budget'
+import type { EvidenceScope } from './evidenceScope'
 import { DEFAULT_CLUSTER, ORIGIN, POLICY } from './defaults'
-import { openConsoleTab } from './consoleTabs'
-import { pipelineUrl } from './catalog'
+import { safeRepository, unsafeGit } from './policyRemote'
 import { consoleSubject, isRolePath, probeRunPermission } from './runPermission'
 import type { Service } from './types'
 import { hash, KsError, object, string } from './shared'
 import { pageRequest } from './page'
+import { connectionOnly } from './storage'
 import { runServiceId, writableRunPath } from './writeGuard'
 
 export interface RequestSpec {
@@ -82,10 +84,24 @@ async function readLogPage(response: Response): Promise<Reply> {
 }
 
 /** 只接受扩展自身构造的同站点路径，写操作限于预生产运行集合。 */
-export async function requestJSON(
-  { path, body, deadline }: RequestSpec,
-  forPermission = false,
-): Promise<Reply> {
+export function requestJSON(spec: RequestSpec, forPermission = false, cancel?: AbortSignal): Promise<Reply> {
+  if (spec.body !== undefined) return Promise.resolve({ status: 403 })
+  return scheduled(spec, forPermission, 'display', cancel)
+}
+
+async function scheduled(spec: RequestSpec, permission: boolean, lane: 'display' | 'authority' | 'tracking',
+  cancel?: AbortSignal, verify?: () => Promise<void>): Promise<Reply> {
+  const deadline = Math.min(spec.deadline ?? Infinity, Date.now() + POLICY.timeout)
+  try {
+    return await networkRead(lane, deadline, cancel,
+      () => fetchJSON({ ...spec, deadline }, permission, cancel), verify)
+  } catch (error) {
+    if (!(error instanceof KsError) || error.code !== 408) throw error
+    return { status: 408, issue: 'timeout' }
+  }
+}
+
+async function fetchJSON({ path, body, deadline }: RequestSpec, forPermission = false, cancel?: AbortSignal): Promise<Reply> {
   const identity = body === undefined && path === '/oauth/userinfo'
   const log = body === undefined && isLogPath(path)
   // 租户接口只开放按集群、企业空间分页读取 DevOps 项目的路径。
@@ -105,9 +121,12 @@ export async function requestJSON(
   ) {
     return { status: 400 }
   }
+  let signal: AbortSignal | undefined
   try {
     const timeout = deadline === undefined ? POLICY.timeout : Math.min(POLICY.timeout, deadline - Date.now())
     if (timeout <= 0) return { status: 408 }
+    signal = AbortSignal.timeout(timeout)
+    if (cancel && body === undefined) signal = AbortSignal.any([signal, cancel])
     const response = await fetch(ORIGIN + path, {
       method: body ? 'POST' : 'GET',
       credentials: 'include',
@@ -118,95 +137,153 @@ export async function requestJSON(
         ? { Accept: 'text/plain' }
         : { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeout),
+      signal,
     })
     if (response.type === 'opaqueredirect') return { status: 401, issue: 'redirect' }
     if (!response.ok) return await rejectedReply(response)
     if (response.headers.get('content-type')?.includes('text/html')) {
       if (identity && forPermission && response.status === 200) {
         const sub = consoleSubject(await response.text())
-        if (sub) return { status: 200, data: { sub } }
+        if (sub) return { status: 200, issue: 'html', data: { sub } }
       }
       return { status: 401, issue: 'html' }
     }
+    if (identity && !/^application\/(?:[\w.+-]+\+)?json\b/i.test(response.headers.get('content-type') ?? ''))
+      return { status: 502, issue: 'invalid' }
     if (log) return await readLogPage(response)
     const text = await response.text()
     if (!text.trim() && body) return { status: response.status }
     const data: unknown = JSON.parse(text)
-    const error = object(data)
-    if (error.status === 'Failure' || Number(error.code) >= 400) {
-      const status = Number(error.code) || 500
-      return { status, issue: 'business', authFailure: authFailure(status, error) }
+    const payload = object(data)
+    if (payload.status === 'Failure' || Number(payload.code) >= 400) {
+      const status = Number(payload.code) || 500
+      return { status, issue: 'business', authFailure: authFailure(status, payload) }
     }
+    // 保留缺少主体的旧版对象，拒绝其他格式。
+    if (identity && (data !== payload || (payload.sub != null && typeof payload.sub !== 'string')))
+      return { status: 502, issue: 'invalid' }
     // 在同域转发前裁剪账号信息，偏好隔离仅需要当前主体标识。
-    return { status: response.status, data: identity ? { sub: string(object(data).sub) } : data }
+    return { status: response.status, data: identity ? { sub: string(payload.sub) } : data }
   } catch (error) {
-    if (error instanceof DOMException && error.name === 'TimeoutError')
+    // 收到响应头后才超时时，读取正文可能只抛出 AbortError。
+    if (signal?.aborted || (error instanceof DOMException && error.name === 'TimeoutError'))
       return { status: deadline === undefined ? 0 : 408, issue: 'timeout' }
     return { status: 0, issue: error instanceof SyntaxError ? 'invalid' : 'network' }
   }
 }
 
+// 扩展消息只传错误文字。固定类别供面板识别，不转发异常、响应正文或账号信息。
+export const requestErrors = {
+  network: '网络连接失败，请检查网络',
+  timeout: 'KubeSphere 请求超时',
+  invalid: 'KubeSphere 响应格式异常',
+}
+
 export function unwrap(reply: Reply): unknown {
   if (reply.status >= 200 && reply.status < 300) return reply.data
+  if (reply.issue === 'network' || reply.issue === 'timeout' || reply.issue === 'invalid')
+    throw new KsError(requestErrors[reply.issue], reply.status)
   const msg: Record<number, string> = {
     401: '登录已过期，请登录 KubeSphere 后刷新',
     403: '当前账号没有此项目的访问或运行权限',
     404: '未找到对应资源，请检查项目和服务关联',
     400: 'KubeSphere 未接受请求，请核对流水线和参数',
     409: '该运行与已有任务冲突，请查看运行记录',
-    408: '打包核验超时，请按原请求编号重新查询',
+    408: requestErrors.timeout,
     413: '运行日志超出限制或被截断，暂时无法核验打包结果',
     422: '流水线参数未通过平台校验，请核对原生表单',
     429: 'KubeSphere 请求过于频繁，请稍后刷新',
+    504: requestErrors.timeout,
   }
   throw new KsError(
     msg[reply.status] ??
-      (reply.status
+      (Number.isInteger(reply.status) && reply.status >= 100 && reply.status <= 599
         ? 'KubeSphere 返回异常状态 ' + reply.status
-        : '请求超时或响应格式异常，请检查网络和登录状态'),
+        : '未收到有效的 KubeSphere 响应'),
     reply.status,
   )
 }
 
-// 只读请求可切到同域页面重试。提交一旦发出，传输层绝不自动重试。
-async function viaPage(spec: RequestSpec, tabId?: number): Promise<Reply> {
-  try {
-    let id = tabId
-    if (id === undefined) {
-      const pages = (await chrome.tabs.query({ url: ORIGIN + '/*' })).filter(
-        (t) => t.status === 'complete' && !t.discarded && !t.frozen,
-      )
-      id = (pages.find((t) => t.active) ?? pages[0])?.id
+// 页面查找不占网络名额。窗口关闭或浏览器查询无响应时，沿用同一取消信号和时限。
+function consolePages(deadline: number, signal?: AbortSignal) {
+  return new Promise<chrome.tabs.Tab[]>((resolve) => {
+    const timer = setTimeout(stop, deadline - Date.now())
+    function finish(tabs: chrome.tabs.Tab[]) {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', stop)
+      resolve(tabs)
     }
-    if (id == null) return { status: 0 }
-    const timeout =
-      spec.deadline === undefined ? POLICY.timeout : Math.min(POLICY.timeout, spec.deadline - Date.now())
-    const expired = { status: spec.deadline === undefined ? 0 : 408 }
-    if (timeout <= 0) return expired
-    return (await pageRequest<Reply>(id, { action: 'ks-request', spec }, timeout)) ?? expired
+    function stop() { finish([]) }
+    signal?.addEventListener('abort', stop, { once: true })
+    try { void chrome.tabs.query({ url: ORIGIN + '/*' }).then(finish, stop) } catch { stop() }
+  })
+}
+
+function isEvidence(scope?: ReadScope): scope is EvidenceScope {
+  return !!scope && 'checkOwner' in scope
+}
+
+function readLane(scope?: ReadScope) {
+  return scope && !isEvidence(scope) ? 'display' : 'tracking'
+}
+
+// 排队后复核账号也只能使用原请求的剩余时间。
+function queueCheck(scope: ReadScope | undefined, deadline: number) {
+  return isEvidence(scope) ? () => scope.verify(deadline) : scope?.verify
+}
+
+// 只读请求可切到同域页面重试。提交一旦发出，传输层绝不自动重试。
+async function viaPage(spec: RequestSpec, deadline: number, scope?: ReadScope): Promise<Reply | undefined> {
+  try {
+    checkTime(deadline, scope?.signal)
+    const pages = (await consolePages(deadline, scope?.signal)).filter(
+      t => t.status === 'complete' && !t.discarded && !t.frozen && t.url?.startsWith(ORIGIN + '/'),
+    )
+    const id = (pages.find(t => t.active) ?? pages[0])?.id
+    if (id == null || deadline <= Date.now()) return
+    const before = await connectionOnly()
+    // 回查的身份走独立授权队列，不能在跟踪队列中等待自己。
+    if (isEvidence(scope)) await scope.verify(deadline)
+    const subject = isEvidence(scope) ? scope.account.subject : await runIdentity(deadline, scope)
+    if (before.accountSubject && (before.accountSubject !== subject || before.catalogOwner !== subject)) return
+    if (before.accountPageSubject && before.accountPageSubject !== subject) return
+    if (!subject) return
+    // 一条消息只交给一个文档执行。旧脚本无法回传完整证明，不能降级成分次连接。
+    const result = await networkRead(readLane(scope), deadline, scope?.signal,
+      () => pageRequest<{ subject: string; reply: Reply }>(id,
+        { action: 'ks-scoped-read', spec: { path: spec.path, deadline }, subject },
+        deadline - Date.now(), scope?.signal), queueCheck(scope, deadline))
+    if (!result || result.subject !== subject || !result.reply ||
+        result.reply.status < 200 || result.reply.status >= 300) return
+    if (isEvidence(scope)) await scope.verify(deadline)
+    else if (await runIdentity(deadline, scope) !== subject) return
+    const after = await connectionOnly()
+    if (before.accountEpoch === after.accountEpoch && before.accountSubject === after.accountSubject &&
+        before.accountPageSubject === after.accountPageSubject && before.lastSync === after.lastSync &&
+        before.connection === after.connection && before.catalogOwner === after.catalogOwner) return result.reply
   } catch {
-    return { status: 0 }
+    // 导航、断连、身份缺失时向调用方保留直连原错误。
   }
 }
 
 /** 后台授权限本次回调和唯一目标，不能由面板、持久化预览或桥接参数构造。 */
-export type RunChannel = number | { readonly serviceId: string }
+export type RunChannel = { readonly serviceId: string }
 const grants = new WeakSet<object>()
 
-export async function call(spec: RequestSpec, channel?: RunChannel): Promise<unknown> {
+export async function call(spec: RequestSpec, channel?: RunChannel, scope?: ReadScope): Promise<unknown> {
   if (spec.body) {
     if (!writableRunPath(spec.path)) throw new KsError('只允许向预生产集群的流水线运行入口提交', 403)
-    if (typeof channel === 'number') return unwrap(await viaPage(spec, channel))
     if (!channel || !grants.delete(channel) || channel.serviceId !== runServiceId(spec.path))
       throw new KsError('缺少当前流水线的有效运行授权，请重新确认', 403)
     // 只消费一次授权。写入超时、返回登录页或遭到拒绝均不能切到网页补发。
-    const reply = await requestJSON(spec)
+    const git = spec.body.parameters.filter((p) => p.name === 'GITURL')
+    if (git.length !== 1 || !safeRepository(git[0]!.value)) throw new KsError(unsafeGit, 422)
+    const reply = await fetchJSON(spec)
     if (reply.status === 403) throw new KsError('KubeSphere 拒绝本次流水线运行请求，请核对权限', 403)
     if (reply.status === 408) throw new KsError('提交响应超时，请勿重复提交', 408)
     return unwrap(reply)
   }
-  return unwrap(await readReply(spec.path, spec.deadline))
+  return unwrap(await readWithFallback(spec, false, false, scope))
 }
 
 /** 只读请求保留响应状态，供会话核验区分真实 401、重定向和响应格式异常。 */
@@ -217,36 +294,52 @@ export async function readReply(path: string, deadline?: number, deferRedirect =
 
 /** 只为目录隔离识别已登录控制台的身份，普通保活仍将 HTML 视作异常。 */
 export async function observerIdentity() {
-  return unwrap(await readWithFallback({ path: '/oauth/userinfo' }, false, true))
+  const reply = await readWithFallback({ path: '/oauth/userinfo' }, false, true)
+  const digest = await subjectDigest(unwrap(reply.authFailure ? { status: 401 } : reply))
+  return { digest, fromPage: reply.issue === 'html' }
 }
 
 /** 写前检查不能沿用只读目录的网页回退结果，尤其不能把页面 canRun 当成后台授权。 */
 export async function readForRun(path: string, deadline?: number) {
-  return unwrap(await requestJSON({ path, deadline }))
+  return unwrap(await scheduled({ path, deadline }, false, 'authority'))
 }
 
 export async function subjectDigest(data: unknown) {
   const subject = string(object(data).sub)
-  return subject.trim() ? hash(subject) : ''
+  return subject && subject.trim() === subject && !/[\x00-\x1f\x7f]/.test(subject) ? hash(subject) : ''
 }
 
-/** 查询指定渠道，不能从其他标签页借用身份。旧控制台没有此接口时另用会话代次。 */
-export async function runIdentity(deadline?: number, channel?: RunChannel) {
+/** 目录同步前后分别比对账号及其来源。网页标识只能隔离本轮只读目录。 */
+export async function catalogIdentity() {
+  const reply = await scheduled({ path: '/oauth/userinfo' }, true, 'authority')
+  if (reply.issue === 'html') return { subject: '', pageSubject: await subjectDigest(reply.data) }
+  if (reply.status === 404 || reply.status === 405) return { subject: '', pageSubject: '' }
+  return { subject: await subjectDigest(unwrap(reply)), pageSubject: '' }
+}
+
+/** 直连写入只信任身份接口的 JSON。页面与 HTML 主体仅供旧版只读目录隔离。 */
+export async function runIdentity(deadline?: number, scope?: ReadScope) {
   const spec = { path: '/oauth/userinfo', deadline }
-  const reply = typeof channel === 'number' ? await viaPage(spec, channel) : await requestJSON(spec, true)
-  if (reply.status === 404 || reply.status === 405) return ''
+  const reply = await scheduled(spec, false, scope ? 'display' : 'authority', scope?.signal, scope?.verify)
+  if (reply.status === 404 || reply.status === 405 || reply.issue === 'html') return ''
   return subjectDigest(unwrap(reply))
 }
 
-async function readWithFallback(spec: RequestSpec, deferRedirect: boolean, acceptSubject = false) {
-  const direct = await requestJSON(spec, acceptSubject)
+async function readWithFallback(spec: RequestSpec, deferRedirect: boolean, acceptSubject = false, scope?: ReadScope) {
+  const deadline = Math.min(spec.deadline ?? Infinity, scope?.deadline ?? Infinity, Date.now() + POLICY.timeout)
+  // 空闲时立即调度，排队时 networkRead 会在出队前再核一次。
+  if (isEvidence(scope)) await scope.verify(deadline)
+  const direct = await scheduled({ ...spec, deadline }, acceptSubject, readLane(scope),
+    scope?.signal, queueCheck(scope, deadline))
+  if (isEvidence(scope)) await scope.checkResponse?.(deadline, direct.issue === 'timeout' || [408, 504].includes(direct.status))
+  if (spec.path === '/oauth/userinfo' || spec.body !== undefined) return direct
   // 控制台可能刚在重定向响应里更新了会话，首次保活交给独立闹钟稍后复读。
   if (deferRedirect && direct.issue === 'redirect') return direct
   if ([0, 401, 403].includes(direct.status) || direct.authFailure) {
-    const page = await viaPage(spec)
-    // 跨站读取与控制台本身的会话可能不同，明确的同域响应优先。
-    if ((page.status >= 200 && page.status < 300) || page.authFailure) return page
-    if (!direct.authFailure && [401, 403].includes(page.status)) return page
+    const reply = await viaPage(spec, deadline, scope)
+    if (isEvidence(scope)) await scope.checkResponse?.(deadline, false)
+    if (Date.now() >= deadline || scope?.signal?.aborted) return { status: 408, issue: 'timeout' } as Reply
+    return reply ?? direct
   }
   return direct
 }
@@ -260,7 +353,7 @@ export function inspectRunPermission(
   onChange?: () => Promise<void>,
 ) {
   return probeRunPermission(service, explicit, deadline, async (path, until) => {
-    const reply = await requestJSON({ path, deadline: until }, true)
+    const reply = await scheduled({ path, deadline: until }, path !== '/oauth/userinfo', 'authority')
     if (
       path === '/oauth/userinfo' &&
       subject !== undefined &&
@@ -283,81 +376,22 @@ export async function permission<T>(
   subject?: string,
   onChange?: () => Promise<void>,
 ): Promise<T> {
-  const result = await inspectRunPermission(service, explicit, deadline, subject, onChange)
-  if (result === 'page') return pagePermission(pipelineUrl(service), fn, deadline)
+  const actor = subject ?? (await runIdentity(deadline))
+  if (!/^[a-f0-9]{64}$/.test(actor))
+    throw new KsError('无法确认登录账号，仅可只读查看，请在原生页面运行', 403)
+  const result = await inspectRunPermission(service, explicit, deadline, actor, onChange)
   if (result === 'session')
     throw new KsError('核对运行权限时无法确认登录会话，请检查 KubeSphere 登录状态', 401)
   if (result === 'restricted') throw new KsError('运行权限检查被拒绝，未发送流水线请求', 403)
   if (result === 'timeout') throw new KsError('后台核对运行权限超时，未发送流水线请求', 408)
   if (result === 'unavailable') throw new KsError('运行权限接口暂不可用，未发送流水线请求', 503)
   if (result !== 'pipeline' && result !== 'project' && result !== 'workspace')
-    throw new KsError('无法确认当前账号对该流水线的运行权限，未发送流水线请求', 403)
+    throw new KsError('无法确认当前账号的运行权限，仅可只读查看，请在原生页面运行', 403)
   const channel = Object.freeze({ serviceId: service.id })
   grants.add(channel)
   try {
     return await fn(channel)
   } finally {
     grants.delete(channel)
-  }
-}
-
-const permissionUsers = new Map<string, number>()
-
-/** 并行操作各用自己的核权页面，避免先结束的请求关闭另一个操作正在使用的标签。 */
-async function pagePermission<T>(url: string, fn: (id: number) => Promise<T>, deadline?: number): Promise<T> {
-  const users = permissionUsers.get(url) ?? 0
-  permissionUsers.set(url, users + 1)
-  try {
-    const until = Math.min(deadline ?? Infinity, Date.now() + POLICY.timeout)
-    return await checkPermission(url, fn, users > 0, until)
-  } finally {
-    const remaining = (permissionUsers.get(url) ?? 1) - 1
-    if (remaining) permissionUsers.set(url, remaining)
-    else permissionUsers.delete(url)
-  }
-}
-
-/** 缺少可用的运行权限字段时，以当前登录用户在原生页面可操作的“运行”按钮为准。 */
-async function checkPermission<T>(
-  url: string,
-  fn: (id: number) => Promise<T>,
-  fresh: boolean,
-  deadline: number,
-): Promise<T> {
-  const existing = fresh
-    ? undefined
-    : (await chrome.tabs.query({ url, windowType: 'normal' })).find(
-        (t) => t.url === url && !t.discarded && !t.frozen,
-      )
-  const tab = existing ?? (await openConsoleTab(url, false))
-  if (tab.id === undefined) throw new KsError('无法打开流水线页面核对权限', 403)
-  const id = tab.id
-  try {
-    while (Date.now() < deadline) {
-      const info = await chrome.tabs.get(id).catch(() => undefined)
-      if (!info) break
-      if (info.status === 'complete' && info.url && info.url !== 'about:blank' && !info.pendingUrl) {
-        if (!string(info.url).startsWith(ORIGIN + '/') || info.url?.includes('/login'))
-          throw new KsError('请先在 KubeSphere 登录', 401)
-        if (info.url !== url) break
-        const timeLeft = deadline - Date.now()
-        if (timeLeft <= 0) break
-        const state = await pageRequest<string>(id, { action: 'ks-can-run', url }, timeLeft).catch(() => null)
-        if (state === 'allowed' && Date.now() < deadline) return await fn(id)
-        if (state === 'denied') throw new KsError('原生页面明确拒绝运行权限，未发送流水线请求', 403)
-        if (state === 'timeout') break
-        if (state === 'login') throw new KsError('请先在 KubeSphere 登录', 401)
-        // 安装扩展之前已经打开的页面尚未注入脚本，改用临时页面校验。
-        if (!state && existing) return await checkPermission(url, fn, true, deadline)
-      }
-      await new Promise((resolve) => setTimeout(resolve, 300))
-    }
-    if (Date.now() >= deadline) throw new KsError('原生页面核对运行权限超时，未发送流水线请求', 408)
-    throw new KsError('原生页面未能确认运行权限，未发送流水线请求', 403)
-  } finally {
-    if (!existing) {
-      const after = await chrome.tabs.get(id).catch(() => undefined)
-      if (after && !after.active && after.url === url) await chrome.tabs.remove(id).catch(() => {})
-    }
   }
 }

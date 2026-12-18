@@ -1,3 +1,5 @@
+import type { TargetState } from './targetRevision'
+
 export type Mode = 'deploy' | 'package'
 export interface PipelineChecks {
   sonar: boolean
@@ -19,6 +21,7 @@ export interface RunControl {
 export type OpenMode = 'popup' | 'dock' | 'window'
 export type ResourceType = 'deployments' | 'statefulsets' | 'daemonsets'
 export interface Workload {
+  uid?: string
   cluster: string
   namespace: string
   kind: ResourceType
@@ -37,6 +40,8 @@ export interface Service extends Project {
   pipeline: string
   alias: string
   repository: string
+  repositoryHost?: string
+  pipelineUid?: string
   workload?: Workload
   /** 未标记的已有绑定视为手动指定。none 表示用户明确取消自动关联。 */
   workloadMode?: 'auto' | 'none'
@@ -52,6 +57,8 @@ export interface Param {
 }
 export interface Template {
   params: Param[]
+  /** 新版模板检查可传入已验证的发布动作，旧定义仍可省略。 */
+  actions?: (Workload & { action: string; container?: string })[]
   error?: string
   blockReason?: 'pre-unavailable'
   /** 未提供 INSTALLPRE 参数时，预生产由运行环境决定、固定发布或按定义跳过。 */
@@ -73,10 +80,24 @@ export interface RunSummary {
   number: string
   phase: Phase
   created: number
+  /** 平台实际执行时段。创建资源和排队都可能早于开始执行。 */
+  startedAt?: number
+  completedAt?: number
+  /** 缺少平台创建时间时 created 仅作显示回退。 */
+  missingCreation?: boolean
+  /** 原请求参数仅以摘要形式参与后续身份核对。 */
+  requestKey?: string
+  /** 至少一处状态仍在执行，另一处证据有冲突。 */
+  possiblyActive?: boolean
+  invalidEvidence?: boolean
+  uid?: string
   duration?: number
   stage?: string
 }
 export interface RunDetail extends RunSummary {
+  /** 仅供后台核对终态版本，和脚本、参数一样不随运行摘要保存。 */
+  terminalVersion?: string
+  queuedAt?: number
   values: Record<string, string>
   jenkinsfile: string
   /** 重复或无法解析的参数不能作为打包配置一致的证据。 */
@@ -88,8 +109,40 @@ export interface Stage {
   name: string
   state: string
   result: string
+  startedAt?: number
+  completedAt?: number
+  invalidEvidence?: boolean
 }
-export interface Task {
+export type ReleaseTarget = Workload & { uid: string } & (
+  | { action: 'setImage'; container: string }
+  | { action: 'restart'; container?: never }
+)
+export interface ImageTarget {
+  repository: string
+  /** 末尾的 $BUILD_NUMBER 由平台排队后赋值。 */
+  tagPattern: string
+}
+/** 旧的本机历史缺少这些字段。新计划在签名前一次性解析。 */
+export interface ReleasePlan {
+  releaseTarget?: ReleaseTarget
+  imageTargets?: ImageTarget[]
+  conflictKeys?: string[]
+  mandatoryScans?: string[]
+  armRequested?: boolean
+  armRepository?: string
+  /** 经一键风险确认的旧脚本只在构建后比对合并提交，不给脚本注入 EXPECTED_COMMIT。 */
+  verifyOnly?: boolean
+  supportsPin?: boolean
+  versionPinned?: boolean
+  versionMode?: 'branch' | 'afterMerge' | 'pinned'
+  policySignature?: string
+  submissionVersion?: number
+  /** 普通批次记录预览时的目标版本，一键任务与交接批次共用占用后的版本。 */
+  targetRevision?: number
+}
+export interface Task extends ReleasePlan {
+  /** 打包复核只保存实际生效的布尔开关，未提供的参数不补默认值。 */
+  packageChecks?: Partial<Pick<RunOptions, 'sonar' | 'semgrep' | 'arm'>>
   service: Service
   branch: string
   started: number
@@ -99,15 +152,33 @@ export interface Task {
   note?: string
   stage?: string
   ready?: boolean
+  /** 经校验的发布脚本指定的业务容器。 */
+  targetContainer?: string
   /** 测试集群内实际匹配的负载，避免把预生产链接展示在测试任务下。 */
   testWorkload?: Workload
   reused?: boolean
+  /** 仅在创建新运行时生成，恢复跟踪时沿用原编号。 */
+  requestId?: string
+  /** 已确认本次新运行向平台提交了 IDT_REQUEST_ID。 */
+  requestTagged?: boolean
+  /** 每次跟踪结果落盘递增，用于丢弃晚到的查询结果。 */
+  trackingRevision?: number
+  trackingError?: boolean
+  checkReason?: string
+  /** 缺少原运行且无法凭请求号继续自动认领，仅保留人工核对入口。 */
+  manualOnly?: boolean
+  /** 最近一次成功读取跟踪信息的时间。 */
+  lastCheckedAt?: number
+  checkFailures?: number
+  nextCheckAt?: number
   scanStages?: string[]
   /** 仅在用户指定提交时核对该分支的远端基准。 */
   expectedCommit?: string
   checkedOutCommit?: string
   /** 已从同一次构建日志核实的业务镜像及仓库摘要。 */
   image?: { ref: string; digest: string }
+  /** 生产打包可能推送多个镜像，有些工具只提供推送成功回执。 */
+  images?: { ref: string; digest: string | null; proof: 'digest' | 'buildah-manifest' }[]
   deployed?: boolean
   /** 仅在未发出、明确被拒绝或有证据证明各发布阶段均未执行时置为 true。 */
   retrySafe?: boolean
@@ -125,11 +196,17 @@ export interface Task {
   signature: string
   configuration?: string
   previous: string[]
+  /** 一键发送前全部分页的预生产终态摘要。previous 仅用于找回回执。 */
+  preHistory?: string
+  /** 只有发送流程自己能证明没有受理，缺失运行记录不构成证明。 */
+  noAcceptance?: 'refused' | 'unsent'
   /** 未保存发布目标的旧任务按原部署或打包模板解释。 */
   targets?: PublishTargets
 }
 export interface Batch {
   id: string
+  /** 仅分批确认单携带的组合版本摘要。 */
+  wave?: string
   releaseJobId?: string
   noticePending?: boolean
   started: number
@@ -141,12 +218,17 @@ export interface Draft {
   service: Service
   branch: string
   mode: Mode
-  /** 未选择时默认关闭检查，null 表示本次明确沿用流水线默认值。 */
+  /** 未选择时继承流水线定义，null 表示本次明确沿用流水线默认值。 */
   checks: Record<string, string | boolean | null>
   options?: RunOptions
+  verifyOnly?: boolean
+  pinAfterMerge?: boolean
+  requirePin?: boolean
   expectedCommit?: string
+  requestId?: string
 }
-export interface Preview extends Draft {
+export interface Preview extends Draft, ReleasePlan {
+  targetContainer?: string
   /** 会话主体摘要、授权渠道和会话代次，不含账号原文，不参与流水线配置签名。 */
   accountKey?: string
   /** 定义快照另行核对参数类型、候选项及流水线 UID。 */
@@ -206,7 +288,7 @@ export interface KeepAliveRetry {
   connection: Store['connection']
   lastSync: number
 }
-export interface Store {
+export interface Store extends TargetState {
   projects: Project[]
   /** 按置顶时间倒序保存集群与 DevOps 项目标识，独立于服务收藏。 */
   pinnedProjects: string[]
@@ -217,7 +299,7 @@ export interface Store {
   inactiveServices?: Service[]
   workloads: Workload[]
   batches: Batch[]
-  /** 不随批次历史淘汰，旧的一键任务编号不能再创建新批次。 */
+  /** 近期完整编号。更早的编号在分区提交前另查持久化归档，禁止重复创建批次。 */
   releaseJobIds?: string[]
   theme: 'light' | 'dark' | 'system'
   keepAlive: KeepAliveSettings
