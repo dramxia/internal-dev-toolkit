@@ -121,7 +121,7 @@ async function expectTarget(page, id) {
   await expect(tabs(page).locator('[aria-pressed=true]')).toHaveText('运行中心')
   const current = page.locator('#panel-service article[aria-current=true].ks-selected')
   await expect(current).toHaveCount(1)
-  await expect(current).toContainText('任务编号 · ' + id)
+  await expect(current).toHaveAttribute('data-task-id', id)
   await expect(current.locator('.ks-summary')).toHaveAttribute('aria-expanded', 'true')
   await expect(current.locator('.ks-summary')).toBeFocused()
 }

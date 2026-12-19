@@ -17,8 +17,7 @@ import {
   runningImages,
   type Deployment,
 } from './deployments'
-import { latestForCard } from './deployedBranch'
-import { summary } from './runstate'
+import { historySummary, latestForCard } from './deployedBranch'
 import { hash, KsError, parallel } from './shared'
 import type { Project, Service } from './types'
 import { isRunnable } from './writeGuard'
@@ -109,7 +108,7 @@ export async function observe(request: Observation, signal?: AbortSignal, accoun
       // 反查只需比较编号的摘要，原始参数、脚本和日志均留在后台。
       return Promise.all(runs.map(async run => {
         const id = run.values.IDT_REQUEST_ID
-        const row = summary(run)
+        const row = historySummary(run)
         if (id && !run.invalidParameters && !run.invalidEvidence) row.requestKey = await hash(id)
         return row
       }))

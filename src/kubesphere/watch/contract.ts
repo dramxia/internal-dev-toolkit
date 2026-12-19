@@ -5,10 +5,10 @@ import type { AccountFields } from '../commands'
 
 export const WATCH_KEY = 'ks.watch.v1'
 export const durations = [30, 60, 120, 240, 480]
-export const labels = { changed: '运行版本变化', short: '实例持续不足', recovered: '实例已恢复' }
+export const labels = { changed: '服务版本已更新', short: '服务持续异常', recovered: '服务已恢复正常' }
 export const issues = {
-  denied: '无权读取该项', timeout: '核对超时', changed: '来源、负载标识或容器已变，请重新确认',
-  evidence: '实例数或运行摘要缺失、冲突或仍在切换', unavailable: '暂时无法核实',
+  denied: '无权读取该项', timeout: '核对超时', changed: '服务已变化，请重新选择要关注的服务',
+  evidence: '服务可能正在更新，请稍后再查', unavailable: '暂时无法核实',
 }
 export type Source = Required<Pick<Service, 'id' | 'pipeline' | 'pipelineUid' | 'workspace' | 'projectId' |
   'cluster' | 'repository' | 'repositoryHost'>>

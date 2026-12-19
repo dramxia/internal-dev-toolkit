@@ -1,6 +1,6 @@
 import { validWatchRequest, type WatchRequest, type Watch } from './watch/contract'
 import { isDiagnosticRequest, type DiagnosticRequest, type DiagnosticReport } from './diagnostics/contract'
-import type { Preview, RunSummary, Store, Task } from './mate/types'
+import type { Param, Preview, RunSummary, Store, Task } from './mate/types'
 import type { CardRun } from './mate/deployedBranch'
 import type { Observation, PipelineIndex } from './mate/observation'
 import type { Deployment, RunningImage } from './mate/deployments'
@@ -12,11 +12,14 @@ export type Catalog = Pick<Store, 'accountSubject' | 'accountEpoch' | 'connectio
   'projects' | 'services' | 'workloads' | 'batches'> & { catalogCleared?: boolean; pageReadOnly?: boolean }
 export type AccountFields = { expectedSubject: string; expectedEpoch: string }
 export type Target = 'test' | 'pre' | 'package'
+export type ParameterSet = { id: string; version: string; fields: Param[]; mandatory: string[]; error?: string }
+export type RunInput = { version: string; branch: string; checks: Checks; settings?: Record<string, string> }
 export type Checks = Partial<Record<'sonar' | 'semgrep' | 'arm', boolean>>
 export type PreviewItem = Pick<Preview, 'branch' | 'branches' | 'signature' | 'error' | 'duplicate' |
   'controls' | 'deployStages' | 'buildStages' | 'scanStages' | 'versionPinned' | 'releaseTarget' |
   'imageTargets' | 'mandatoryScans' | 'armRequested' | 'supportsPin' | 'versionMode' | 'expectedCommit' | 'submissionVersion' | 'targetRevision'> & {
   id: string
+  fields?: Param[]
   warnings?: string[]
   candidateRun?: RunSummary
   candidateStatus?: 'unverified'
@@ -52,7 +55,7 @@ export interface Observations {
   deployments: Deployment[]
   detail: Deployment
   images: RunningImage[]
-  history: RunSummary[]
+  history: CardRun[]
   latest: CardRun[]
 }
 type Snapshot = [Partial<AccountFields> & { includeAccount: true }, Catalog & { subjectChanged?: boolean }]
@@ -67,9 +70,11 @@ export type Commands = ReleaseCommands & {
   diagnose: [DiagnosticRequest, DiagnosticReport]
   favorite: [AccountFields & { id: string; favorite: boolean }, void]
   latest: [{ id: string; cluster: string }, CardRun | null]
-  history: [{ id: string }, RunSummary[]]
+  history: [{ id: string }, CardRun[]]
   observe: [{ request: Observation }, Observations[Observation['action']]]
+  parameters: [AccountFields & { ids: string[] }, ParameterSet[]]
   preview: [AccountFields & { ids: string[]; target: Target; branch: string; checks?: Checks
+    inputs?: Record<string, RunInput>; buildOnly?: true
     expectedCommits?: Record<string, string>; compareOnly?: true; wave?: WaveRef }, Plan]
   submit: [{ token: string }, { batchId: string }]
   packageHistory: [HistoryOptions & (AccountFields | { expectedSubject?: never; expectedEpoch?: never }), HistoryResult]
@@ -90,7 +95,7 @@ export interface Failure {
 
 export function failure(step: string, category: Category, message: string, dispatched = true): Failure {
   const possiblyAccepted = dispatched && ['submit', 'release.start', 'release.retry'].includes(step)
-  const readRetry = ['read', 'sync', 'poll', 'diagnose', 'history', 'latest', 'packageHistory', 'release.read', 'release.storage', 'release.compare'].includes(step) ||
+  const readRetry = ['read', 'sync', 'poll', 'diagnose', 'history', 'latest', 'parameters', 'packageHistory', 'release.read', 'release.storage', 'release.compare'].includes(step) ||
     step.startsWith('observe.')
   return { step, category, message, possiblyAccepted, readRetry: readRetry && !['invalid', 'unsupported'].includes(category) }
 }
@@ -132,7 +137,8 @@ const snapshotKeys = accountKeys + ' includeAccount'
 const keys = {
   read: snapshotKeys, sync: snapshotKeys, poll: snapshotKeys, login: '',
   favorite: accountKeys + ' id favorite', latest: 'id cluster', history: 'id', observe: 'request',
-  preview: accountKeys + ' ids target branch checks expectedCommits compareOnly wave', submit: 'token',
+  parameters: accountKeys + ' ids',
+  preview: accountKeys + ' ids target branch checks expectedCommits compareOnly wave inputs buildOnly', submit: 'token',
   packageHistory: accountKeys + ' id checks page runName expectedRun expectedSignature expectedCommit',
   resolve: accountKeys + ' batchId id runName expectedStarted expectedRunName',
   recheck: accountKeys + ' batchId id',
@@ -162,6 +168,8 @@ export function validPanelRequest(ks: string, p: unknown): p is Payload {
     // 非法身份由 snapshotScope 降为 subjectChanged 的空目录，兼容旧面板。
     return p.includeAccount === undefined || typeof p.includeAccount === 'boolean'
   if (ks === 'submit') return text(p.token)
+  if (ks === 'parameters') return Array.isArray(p.ids) && p.ids.length > 0 && p.ids.length <= 30 &&
+    p.ids.every(text) && new Set(p.ids).size === p.ids.length
   if (ks === 'login') return true
   if (ks === 'preview') return typeof p.branch === 'string' && (!Object.hasOwn(p, 'compareOnly') || p.compareOnly === true) &&
     (!Object.hasOwn(p, 'wave') || ((p.target === 'pre' || p.target === 'test') &&

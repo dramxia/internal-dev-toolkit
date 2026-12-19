@@ -6,7 +6,8 @@ import { useServices } from './context'
 import { Busy, Dialog, ErrorNote, useAction } from './shared'
 
 function Files({ title, items }: { title: string; items: string[] }) {
-  return <details open={items.length > 0 && items.length <= 5}>
+  if (!items.length) return null
+  return <details open={items.length <= 5 && title !== '目标分支尚未包含的提交'}>
     <summary>{title} · 已列 {items.length} 项</summary>
     <div className="ks-files">{items.map((item, i) => <code key={i}>{item}</code>)}</div>
   </details>
@@ -46,9 +47,11 @@ export function Impact({ binding, close }: { binding: Binding; close: () => void
       <ErrorNote error={error} />
       {report && <>
         <code>{report.info.branch} → {binding.remote}/{binding.target}</code>
-        <p>当前提交 <code>{report.head}</code></p>
-        <p>目标提交 <code>{report.targetHead}</code></p>
-        <p>本地超前 {report.info.ahead} 个提交 · 已暂存 {report.info.staged} · 未暂存 {report.info.unstaged} · 未跟踪 {report.untracked}</p>
+        <p>本地有 {report.info.ahead} 次提交尚未推送，另有 {report.info.staged} 个文件将一起提交。</p>
+        <details><summary>核对代码版本</summary>
+          <p>当前提交 <code>{report.head}</code></p>
+          <p>目标提交 <code>{report.targetHead}</code></p>
+        </details>
         <p className="ks-note" role="status">{trialText[report.trial]}</p>
         {report.uncertain.map((item, i) => <p className="ks-meta" key={i}>{item}</p>)}
         {!!report.conflicts.length && <Files title="冲突文件" items={report.conflicts} />}
@@ -59,7 +62,7 @@ export function Impact({ binding, close }: { binding: Binding; close: () => void
         <Files title="可能的共享依赖" items={report.shared} />
         <Files title="暂存文件" items={report.staged} />
         <Files title="未暂存文件（估算）" items={report.unstaged} />
-        <p className="ks-meta">未暂存路径按文件信息估算，修改时间变化也可能列出。未暂存和未跟踪内容不参与发布。</p>
+        <p className="ks-meta">未暂存的改动和 {report.untracked} 个未加入项目的新文件会留在本机。</p>
       </>}
       <div className="ks-row ks-wrap ks-footer">
         <button className="btn btn-ghost" disabled={!!busy} onClick={() => read(false)}>刷新差异</button>

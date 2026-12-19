@@ -14,6 +14,7 @@ export type RecordSource = Pick<Service, 'id' | 'pipelineUid' | 'repository' | '
   'cluster' | 'projectId' | 'pipeline'>
 export type VersionRecord = {
   serviceId: string
+  branch?: string
   source?: RecordSource
   origin: '任务' | '归档' | '历史包'
   at: number
@@ -63,7 +64,7 @@ export function versionRecords(batches: Batch[], jobs: ReleaseJob[]): VersionRec
       (!('proof' in r) || r.proof === 'digest') && receipts.filter(other => other?.ref === r.ref).length === 1)
     for (const receipt of items.length ? items : [undefined]) {
       records.push({
-        serviceId: service.id, source: service, origin: '任务', requestId,
+        serviceId: service.id, branch: task.branch, source: service, origin: '任务', requestId,
         at: status.instanceCheckedAt || task.lastCheckedAt || task.finished || task.started,
         runName: run?.runName, number: run?.number, commit, target, container: target?.container,
         receipt, built: status.built && !run?.possiblyActive && !!receipt,
@@ -76,7 +77,7 @@ export function versionRecords(batches: Batch[], jobs: ReleaseJob[]): VersionRec
     if ((job.batchId && active.has(job.batchId)) || !hasReleaseProof(job)) continue
     const { runName, number, commit, image } = job.proof!
     // 归档不含原仓库身份，绝不用今天的同名流水线补填。
-    records.push({ serviceId: job.serviceId, origin: '归档', at: job.finished || job.started,
+    records.push({ serviceId: job.serviceId, branch: job.target, origin: '归档', at: job.finished || job.started,
       runName, number, commit, receipt: image, target: job.releaseTarget, container: job.releaseTarget?.container,
       built: true, deployed: true, verified: true })
   }
@@ -92,7 +93,7 @@ export function historicalPackage(service: Service, history: HistoryResult, at: 
       proof?.status !== 'complete' || !proof.checkedOutCommit || !fullCommit.test(proof.checkedOutCommit) ||
       proof.commitKind !== 'full' || !proof.pushComplete || !proof.buildStages?.length || proof.missingEvidence?.length ||
       !proof.images?.length || proof.images.some(i => i.proof !== 'digest' || !digest.test(i.digest ?? ''))) return []
-  return proof.images.map(receipt => ({ serviceId: service.id, source: service, origin: '历史包', at,
+  return proof.images.map(receipt => ({ serviceId: service.id, branch: history.branch, source: service, origin: '历史包', at,
     runName: run.runName, number: run.number!, commit: proof.checkedOutCommit!, receipt,
     built: true, deployed: false, verified: false }))
 }

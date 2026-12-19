@@ -34,6 +34,7 @@ async function item(p: Preview, state: Store) {
   await checkPlanVersion(state, p)
   return {
     ...releasePlan(p), id: service.id, mapping: await hash(serviceMapping(service)),
+    buildOnly: p.buildOnly, settings: p.settings,
     expectedCommit: p.expectedCommit, requirePin: p.requirePin, targetContainer: p.targetContainer,
     mode, branch, options, configuration, signature, accountKey,
     duplicate: duplicate && {

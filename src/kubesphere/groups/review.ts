@@ -46,7 +46,7 @@ export function assertItems(plan: Plan, ids: string[]) {
   if (!valid || names.size) throw Error('预览结果不完整或含重复项，请重新核对。')
 }
 
-export function reviewError(item: PreviewItem, s: Service, target: Target, intent: Intent) {
+export function reviewError(item: PreviewItem, s: Service, target: Target, intent: Intent, buildOnly = false) {
   if (item.error) return item.error
   const expected = intent.expectedCommits[s.id]
   if (expected !== undefined && (!fullCommit.test(expected) || item.supportsPin !== true || item.versionPinned !== true ||
@@ -64,7 +64,7 @@ export function reviewError(item: PreviewItem, s: Service, target: Target, inten
     !item.controls?.some(c => (c.key === 'pre' || c.key === 'test') && c.value !== (target === c.key)) &&
     (intent.checks.arm === undefined || item.armRequested === intent.checks.arm) &&
     (target === 'package' ? s.repository && !t && item.imageTargets.length && !item.deployStages?.length &&
-      item.branch === 'release'
+      (buildOnly || item.branch === 'release')
       : t?.uid && t.namespace && t.name && t.kind === 'deployments' &&
       t.cluster === (target === 'pre' ? DEFAULT_CLUSTER : TEST_CLUSTER) &&
       (t.action === 'restart' ? !t.container : t.action === 'setImage' && t.container && item.imageTargets.length))

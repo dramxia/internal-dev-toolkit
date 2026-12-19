@@ -1,3 +1,4 @@
+import { SearchSelect } from './SearchSelect'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { pasteLookup, routes, type LookupEnv, type RouteMatch } from '../lookup/client'
 import { DEFAULT_CLUSTER, PRODUCTION_CLUSTER, TEST_CLUSTER } from '../mate/defaults'
@@ -84,37 +85,32 @@ function Results({ paste, rowsFor, close }: { paste?: Paste; rowsFor: Rows; clos
       </>}
       <code>{view?.method || method} {host || '未提供可核实的主机'} {match?.template}</code>
       {view?.before.source !== 'local' && <>
-        <p className="ks-note">{match?.reason === 'proxy' ? '本地代理去向待核。' : ''}
-          {candidates.length ? '路由只说明可能的去向，请逐项核对。' : '没有匹配的审定路由，请手选系统、环境和服务。'}
-          本次实际命中与运行版本待核。</p>
+        <p className="ks-note">{match?.reason === 'proxy' ? '暂时无法确认这个地址对应的服务。' : ''}
+          {candidates.length ? '以下服务可能处理了这次请求，请选择要查看的服务。' : '没有找到对应的服务，请手动选择系统、环境和服务。'}
+        </p>
         {candidates.map((c, i) => <div key={i} className="ks-stack ks-divider">
-          <strong>{c.system} · {environments[c.environment]} · {c.serviceId}</strong>
-          <p className="ks-meta">{c.template}{c.rewrite && ' → ' + c.rewrite} · {c.basis} · {c.reviewedAt} 审核</p>
+          <strong>{c.system} · {environments[c.environment]} · {c.serviceId.split(':').at(-1)}</strong>
           <button className="btn btn-ghost" onClick={() => setDetail({ env: c.environment, id: c.serviceId })}>
-            查看版本与详情 · {c.serviceId}</button>
+            查看版本与详情</button>
         </div>)}
         {(!candidates.length || (paste && !host)) && <div className="ks-stack">
           <div className="ks-row">
             <label className="ks-flex">系统
-              <select aria-label="系统" className="field-input" value={system} onChange={e => { setSystem(e.target.value); setDetail(undefined) }}>
-                <option value="">请选择系统</option>
-                {systems().map(name => <option key={name}>{name}</option>)}
-              </select></label>
+              <SearchSelect label="系统" placeholder="请选择系统" value={system} options={systems()}
+                onChange={value => { setSystem(value); setDetail(undefined) }} /></label>
             <label className="ks-flex">服务环境
               <select aria-label="服务环境" className="field-input" value={env} onChange={e => { setEnv(e.target.value as LookupEnv | ''); setDetail(undefined) }}>
                 <option value="">请选择环境</option>
                 {Object.entries(environments).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
               </select></label>
           </div>
-          <p className="ks-meta">手选仅供本次排查。系统与服务目录独立，以下列出该环境全部可读服务。</p>
+          <p className="ks-meta">这里只显示你能查看的服务，选择后不会修改设置。</p>
           {!candidates.length && env && system && !pending && <label>选择服务查看详情
-            <select className="field-input" value={detail?.id ?? ''}
-              onChange={e => setDetail(e.target.value ? { env, id: e.target.value } : undefined)}>
-              <option value="">{rows.length ? '请选择服务' : '当前环境没有可选服务'}</option>
-              {rows.map(({ service }, i) => <option key={i} value={service!.id}>{serviceName(service!)}</option>)}
-            </select></label>}
+            <SearchSelect label="选择服务查看详情" value={detail?.id ?? ''} placeholder={rows.length ? '请选择服务' : '当前环境没有可选服务'}
+              options={rows.map(({ service }) => ({ value: service!.id, label: serviceName(service!), keywords: service!.alias }))}
+              onChange={id => setDetail(id ? { env, id } : undefined)} /></label>}
         </div>}
-        {pending && <Busy>正在查询实例与流水线…</Busy>}
+        {pending && <Busy>正在查询服务…</Busy>}
         <ErrorNote error={deployments.error} retry={deployments.retry} />
         <ErrorNote error={prod.error} retry={prod.retry} />
         {prod.data?.warnings.map((message, i) => <p key={i} className="ks-note">{message}</p>)}
@@ -143,7 +139,7 @@ export function Lookup({ query, search, rowsFor }: {
   return <div className="ks-stack ks-flex">
     <label className="ks-search"><Icon name="search" />
       <input ref={input} type="search" className="field-input" value={query} aria-label="搜索服务"
-        placeholder="项目、流水线或粘贴接口地址" autoComplete="off" spellCheck={false}
+        placeholder="搜服务、项目或粘贴地址" autoComplete="off" spellCheck={false}
         onPaste={event => { event.preventDefault(); change(event.clipboardData.getData('text/plain')) }}
         onChange={event => change(event.target.value)} />
     </label>

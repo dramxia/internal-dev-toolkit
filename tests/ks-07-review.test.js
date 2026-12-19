@@ -12,6 +12,52 @@ const dialog = page => page.locator('dialog[open]')
 const session = page => page.evaluate(() => chrome.storage.session.get(null))
 const planKeys = entries => Object.keys(entries).filter(key => key.startsWith('ks.plan.'))
 
+test('3.4 控制台 · 只读目录刷新核实后，预生产部署和生产打包都能预览', async t => {
+  const copy = await snapshot(t)
+  const { api } = copy
+  const server = new api.Server()
+  const username = 'fixture-console-user'
+  const lastLoginTime = '2026-12-18T02:00:00Z'
+  const globals = { ksConfig: { ksVersion: 'v3.4.1-dirty' }, user: { username, lastLoginTime } }
+  let active = false
+  const app = await browser(copy, (kind, data) => {
+    assert.equal(kind, 'platform')
+    assert.equal(data.method, 'GET')
+    const path = new URL(data.url).pathname
+    if (path === '/oauth/userinfo' || path === '/') return {
+      status: 200, headers: { 'content-type': 'text/html' },
+      body: '<script>window.globals = JSON.parse(`' + JSON.stringify(globals) + '`)</script>',
+    }
+    if (path === '/kapis/iam.kubesphere.io/v1alpha2/users/' + username) return {
+      status: active ? 200 : 403, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ metadata: { name: username, uid: 'fixture-console-uid' }, status: { state: 'Active', lastLoginTime } }),
+    }
+    return platform(server, data)
+  })
+  try {
+    const page = await app.open()
+    const view = panel(page)
+    const card = view.locator('article[data-project-id="' + api.project + '"]')
+    await page.locator('.workspace-dock-item').last().click()
+    await expect(view).toContainText('已连接 · 仅可查看')
+    await expect(button(card, '运行')).toHaveCount(0)
+    active = true
+    await button(view, '刷新').click()
+    for (const [action, confirm] of [['运行', '确定'], ['生产打包', '确认新打包']]) {
+      await button(card, action).click({ timeout: 8000 })
+      if (action === '运行') {
+        await dialog(page).locator('[data-field=INSTALLTEST]').getByText('False').click()
+        await expect(dialog(page)).toContainText('部署到预生产')
+      } else await expect(dialog(page)).toContainText('预览有效至')
+      await expect(button(dialog(page), confirm)).toBeEnabled()
+      await button(dialog(page), '关闭').click()
+    }
+    await expect(view).not.toContainText('仅可查看')
+    assert.equal(server.posts.length, 0)
+    assert.deepEqual(app.errors, [])
+  } finally { await app.close() }
+})
+
 async function open(t, { withGit = false, legacy = false } = {}) {
   const copy = await snapshot(t)
   const { api } = copy
@@ -30,10 +76,10 @@ async function open(t, { withGit = false, legacy = false } = {}) {
   })
   const page = await app.open()
   const view = panel(page)
-  const card = view.locator('article').filter({ hasText: api.project })
+  const card = view.locator('article[data-project-id="' + api.project + '"]')
   await page.locator('.workspace-dock-item').last().click()
-  await expect(card).toContainText('实例就绪 1 / 1')
-  await expect(card).toContainText('此流水线暂无运行记录')
+  await expect(card).toContainText('运行正常')
+  await expect(card).toContainText('暂无部署记录')
   return { api, app, page, view, card, server, sent, git }
 }
 
@@ -53,6 +99,48 @@ async function display(page, message) {
     port.postMessage(input)
   }), message)
 }
+
+test('当前流水线 · 真实扩展只读平台运行，卡片、详情和历史的发起人对应同一次运行', async t => {
+  const { api, app, page, card, server } = await open(t)
+  try {
+    const status = 'devops.kubesphere.io/jenkins-pipelinerun-status'
+    const now = Date.now()
+    const ongoing = server.run(api.project, [{ name: 'BRANCH', value: 'feature/menu' }])
+    ongoing.metadata.creationTimestamp = new Date(now - 120_000).toISOString()
+    ongoing.metadata.annotations['devops.kubesphere.io/creator'] = 'other-creator'
+    ongoing.metadata.annotations[status] = JSON.stringify({ state: 'RUNNING', result: 'UNKNOWN',
+      startTime: new Date(now - 119_100).toISOString(), causes: [{ shortDescription: 'Started by user menu-owner' }] })
+    ongoing.status = { phase: 'Running', startTime: new Date(now - 119_500).toISOString() }
+    const pending = server.run(api.project, [{ name: 'BRANCH', value: 'feature/login' }])
+    pending.metadata.creationTimestamp = new Date(now - 60_000).toISOString()
+    pending.metadata.annotations[status] = JSON.stringify({ state: 'RUNNING', startTime: '', endTime: '',
+      causes: [{ shortDescription: 'Started by user admin' }] })
+    pending.status.phase = 'Pending'
+    const later = server.run(api.project, [{ name: 'BRANCH', value: 'release' }])
+    later.metadata.annotations[status] =
+      JSON.stringify({ state: 'FINISHED', result: 'SUCCESS', causes: [{ userName: '发布同事' }] })
+    await card.getByText('更多操作').click()
+    await card.getByRole('button', { name: /^刷新卡片/ }).click()
+    const current = card.locator('.ks-activity')
+    const running = [/#11.*运行中.*发起人 admin.*feature\/login/, /#10.*运行中.*发起人 menu-owner.*feature\/menu/]
+    await expect(current.locator('.ks-run')).toHaveText(running)
+    await expect(current).not.toContainText('发布同事')
+    await expect(current.getByRole('link', { name: '#10' })).toHaveAttribute('href', /\/pipelines\/api-java\/run\/run-1$/)
+    await card.getByRole('button', { name: /^查看详情/ }).click()
+    const modal = dialog(page)
+    await expect(modal.locator('.ks-activity .ks-run')).toHaveText(running)
+    await modal.getByText(/运行历史/).click()
+    await expect(modal.locator('details .ks-run')).toHaveText([/#12.*运行成功.*发布同事.*release/, ...running])
+    await expect(modal).not.toContainText(/状态待确认|发起人未知|other-creator|Started by user/)
+    await page.keyboard.press('Escape')
+    await page.getByLabel('搜索服务').fill(api.other)
+    await expect(panel(page).locator('article')).toHaveCount(1)
+    await expect(panel(page)).not.toContainText(/menu-owner|发布同事/)
+    assert.ok(server.requests.every(r => r.method === 'GET' && !r.path.includes('/log/')))
+    assert.doesNotMatch(JSON.stringify(await app.storage()), /menu-owner|发布同事/)
+    assert.deepEqual(app.errors, [])
+  } finally { await app.close() }
+})
 
 test('V06 · 展示端口只接受面板来源和只读命令，旧账号代次不能读取', async t => {
   const { api, app, page, server } = await open(t)
@@ -110,7 +198,7 @@ test('服务目录快速返回 · 真实扩展切换浏览器标签和底栏不�
     await dock.first().click()
     await dock.last().click()
     await expect(page.getByLabel('搜索服务')).toHaveValue('api')
-    await expect(card).toContainText('实例就绪 1 / 1')
+    await expect(card).toContainText('运行正常')
     assert.equal(reads(), initial)
     assert.equal(await syncs(), synced)
     assert.ok(server.requests.every(r => r.method === 'GET'))
@@ -118,89 +206,59 @@ test('服务目录快速返回 · 真实扩展切换浏览器标签和底栏不�
   } finally { await app.close() }
 })
 
-test('V06 · 指定提交回焦只读复核，发布后按需查询实例、事件和路由，不重发', async t => {
+test('V06 · 指定提交回焦保留表单，确认时复核一次，发布后不再提供诊断入口', async t => {
   const { api, app, page, card, server, sent, git } = await open(t, { withGit: true })
   try {
     const branch = git.target
     const commit = await git.tip()
     server.commit = server.queueHead = commit
     const form = dialog(page)
-    await button(card, '预生产部署').click()
-    await expect(form).toContainText('预览有效至')
-    await expect(form).toContainText('跟随分支会按分支取代码，排队期间分支可能变化')
-    await form.getByLabel('构建分支').fill(branch)
-    await form.getByLabel(/版本方式$/).selectOption('pinned')
-    await form.getByLabel(/完整提交号$/).fill(commit)
-    await button(form, '重新预览').click()
-    await expect(form).toContainText('本次已指定 ' + commit)
-    await expect(form).not.toContainText('跟随分支会按分支取代码')
+    await button(card, '运行').click()
+    await expect(form.getByRole('combobox', { name: 'BRANCH' })).toHaveValue(branch)
+    await form.locator('[data-field=INSTALLTEST]').getByText('False').click()
+    await form.getByLabel('EXPECTED_COMMIT').fill(commit)
     const before = await session(page)
-    const plans = planKeys(before)
-    assert.equal(plans.length, 2)
-    const [pinned] = plans.map(key => JSON.parse(before[key].payload).items[0]).filter(i => i.versionPinned)
-    assert.equal(pinned.expectedCommit, commit)
-    assert.equal(pinned.releaseTarget.uid, 'dep-' + api.cluster + '-ai')
-    const previews = async () => (await app.trace()).messages.filter(m => m.ks === 'preview')
-    const prior = (await previews()).length
-    const offset = server.requests.length
+    assert.deepEqual(planKeys(before), [])
+    const reads = async () => (await app.trace()).messages.filter(m => ['parameters','preview','sync'].includes(m.ks))
+    const prior = await reads()
     await refocus(page)
-    await expect.poll(async () => (await previews()).length).toBe(prior + 1)
-    await expect(button(form, '确认部署')).toBeEnabled()
-    assert.equal((await previews()).at(-1).compareOnly, true)
-    await expect(form.getByLabel('构建分支')).toHaveValue(branch)
-    await expect(form.getByLabel(/完整提交号$/)).toHaveValue(commit)
+    await expect(button(form, '确定')).toBeEnabled()
+    await expect(form.getByLabel('EXPECTED_COMMIT')).toHaveValue(commit)
+    assert.deepEqual(await reads(), prior)
     assert.deepEqual(await session(page), before)
-    assert.ok(server.requests.slice(offset).some(r => r.path.endsWith('/deployments/api-java')))
     assert.ok(server.requests.every(r => r.method === 'GET'))
     assert.deepEqual((await app.storage()).mate.batches, [])
+    await form.getByText('原页验证提醒').click()
     // 全新资料没有原页上下文。失效短号必须禁用提交，不能自动补发业务请求。
     const verify = form.getByLabel('完成后提醒我验证')
     await verify.check()
     await form.getByLabel('原页请求短号').fill('f'.repeat(24))
     await button(form, '核实短号').click()
     await expect(form).toContainText('请求上下文已失效')
-    await expect(button(form, '确认部署')).toBeDisabled()
+    await expect(button(form, '确定')).toBeDisabled()
     assert.equal(server.posts.length, 0)
     await verify.uncheck()
-    await button(form, '确认部署').click()
+    await button(form, '确定').click()
     const selected = page.locator('article.ks-selected[aria-current=true]:visible')
-    await expect(selected).toContainText('运行镜像已核对，实例已就绪')
-    await selected.getByText('完整编号与证据', { exact: true }).click()
-    await expect(selected.getByText('实际构建提交 ' + commit, { exact: true })).toBeVisible()
+    await expect(selected).toContainText('部署后服务运行正常')
+    await expect(selected.locator('.ks-summary .ks-status')).toHaveText('部署成功')
+    await expect(selected).not.toContainText(/实例|容器|镜像|sha256:|[a-f0-9]{40}/)
     assert.equal(sent.length, 1)
     assert.equal(sent[0].phase, 'unknown')
     const params = api.options(server.posts[0].parameters)
     assert.equal(params.EXPECTED_COMMIT, commit)
     assert.equal(params.IDT_REQUEST_ID, sent[0].requestId)
     assert.deepEqual([params.BRANCH, params.INSTALLPRE, params.INSTALLTEST], [branch, 'true', 'false'])
-    assert.equal(planKeys(await session(page)).length, 1)
+    assert.equal(planKeys(await session(page)).length, 0)
     const { mate } = await app.storage()
     const [task] = mate.batches[0].tasks
-    assert.equal(task.signature, pinned.signature)
+    assert.equal(task.signature, sent[0].signature)
     assert.deepEqual([task.phase, task.versionPinned, task.expectedCommit, task.checkedOutCommit, task.run.uid],
       ['success', true, commit, commit, 'fixture-run-1'])
-    assert.deepEqual(task.releaseTarget, pinned.releaseTarget)
+    assert.equal(task.releaseTarget.uid, 'dep-' + api.cluster + '-ai')
     assert.equal(task.image.digest, api.digest)
-    const diagnostics = server.requests.length
-    const hits = name => server.requests.filter(r => r.path.endsWith('/namespaces/ai/' + name))
-    assert.equal(hits('events').length + hits('services').length, 0)
-    await button(selected, '查看实例诊断').click()
-    await expect(selected).toContainText('就绪 1 / 期望 1')
-    await expect(selected).toContainText('app-0')
-    for (const resource of ['pods', 'replicasets']) {
-      assert.ok(server.requests.slice(diagnostics).some(r => r.path.endsWith('/namespaces/ai/' + resource)))
-    }
-    assert.equal(hits('events').length + hits('services').length, 0)
-    await button(selected, '相关事件').click()
-    await expect(selected).toContainText('未找到与已核实对象标识匹配的事件')
-    assert.equal(hits('events').length, 1)
-    assert.equal(hits('services').length, 0)
-    await button(selected, '服务路由').click()
-    await expect(selected).toContainText('路由核对完成于')
-    await expect(selected).toContainText('停在服务层，无法确认后端和入口规则')
-    assert.equal(hits('services').length, 1)
-    assert.ok(server.requests.slice(diagnostics).every(r => r.method === 'GET' && !r.fromPage &&
-      (r.path === '/oauth/userinfo' || r.path.startsWith('/kapis/clusters/' + api.cluster + '/resources.kubesphere.io/'))))
+    await expect(selected).not.toContainText(/实例诊断|相关事件|服务路由|扩缩容|配置与资源/)
+    assert.equal(server.requests.filter(r => /\/(events|services)$/.test(r.path)).length, 0)
     assert.equal(server.posts.length, 1)
     assert.deepEqual((await app.storage()).mate.batches, mate.batches)
     assert.deepEqual(await git.pushes(), [])
@@ -208,7 +266,7 @@ test('V06 · 指定提交回焦只读复核，发布后按需查询实例、事�
     assert.equal(await git.git('rev-parse', 'HEAD'), git.ahead)
     assert.deepEqual(git.actions, [])
     const trace = await app.trace()
-    assert.deepEqual(trace.messages.filter(m => m.ks === 'diagnose').map(m => m.section), ['instances', 'events', 'network'])
+    assert.deepEqual(trace.messages.filter(m => m.ks === 'diagnose').map(m => m.section), [])
     assert.deepEqual(trace.messages.filter(m => m.ks === 'submit').map(m => m.keys), [['token']])
     assert.deepEqual(trace.blocked, [])
     assert.deepEqual(app.errors, [])
@@ -348,11 +406,11 @@ test('V06 · 双窗口修改设置拒绝旧版本，同号回焦不延长一键�
     assert.equal(before['ks.pre.tickets'].length, 1)
     assert.equal(before['ks.pre.tickets'][0].settingsRevision, 2)
     await refocus(page)
-    await expect(form).toContainText('已重新核对账号、版本和运行权限，未发现差异')
+    await expect(button(form, '确认预发布')).toBeEnabled()
     assert.deepEqual(await session(page), before)
     const calls = async () => (await app.trace()).messages.map(m => m.ks)
       .filter(k => ['release.compare', 'release.prepare', 'release.start'].includes(k))
-    assert.deepEqual(await calls(), ['release.prepare', 'release.compare'])
+    assert.deepEqual(await calls(), ['release.prepare'])
     // 两个账号读到相同项目和角色，后台只能靠直连主体识别这次换号。
     const original = server.fetch.bind(server)
     let changed = true
@@ -368,7 +426,7 @@ test('V06 · 双窗口修改设置拒绝旧版本，同号回焦不延长一键�
     const second = (await app.storage()).mate
     assert.notEqual(second.accountEpoch, accountEpoch)
     await expect(form).toHaveCount(0)
-    assert.deepEqual(await calls(), ['release.prepare', 'release.compare', 'release.start'])
+    assert.deepEqual(await calls(), ['release.prepare', 'release.start'])
     await expect(panel(other).getByRole('switch')).toBeEnabled()
     const old = await other.evaluate(payload => chrome.runtime.sendMessage({ ks: 'release.settings', payload }),
       { ...scope, confirm: false, settingsRevision: 2 })
@@ -398,7 +456,7 @@ test('V06 · 已核实推送后移除工作树失败，人工确认后只清理�
     await button(card, '一键预发布').click()
     git.failNextRemoval()
     await button(form, '确认预发布').click()
-    await expect(view).toContainText('已推送并核实提交')
+    await expect(view).toContainText('已推送并核实提交', { timeout: 20000 })
     const tip = await git.tip()
     const push = git.prior + ' ' + tip + ' refs/heads/' + git.target
     assert.deepEqual(await git.pushes(), [push])
@@ -414,7 +472,7 @@ test('V06 · 已核实推送后移除工作树失败，人工确认后只清理�
     await button(view, '服务设置').click()
     await button(view, '查看授权与清理残留').click()
     await expect(form).toContainText('辅助程序残留 · 1')
-    await expect(form).toContainText('target-pushed')
+    await expect(form).toContainText('目标分支已推送')
     await expect(form).toContainText('请核对远端提交 ' + tip)
     await button(form, '清理残留').click()
     await button(form, '取消').click()
@@ -469,10 +527,10 @@ test('V06 · 六个工作区实际切换，服务脚本按需加载一次，生�
       } else if (name !== 'admin') await expect(script).toHaveCount(0)
     }
     await button(panel(page), '生产').click()
-    await expect(panel(page)).toContainText('当前视图只读')
-    await expect(panel(page)).toContainText('生产目录已读')
+    await expect(panel(page)).toContainText('这里只能查看')
+    await expect(panel(page).getByLabel('搜索服务')).toBeVisible()
     await expect(button(panel(page), '生产')).toHaveAttribute('aria-pressed', 'true')
-    await expect(panel(page).getByRole('button', { name: /预生产部署|测试部署|生产打包|一键预发布/ })).toHaveCount(0)
+    await expect(panel(page).getByRole('button', { name: /^运行$|生产打包|一键预发布/ })).toHaveCount(0)
     assert.ok(git.actions.every(item => item.action === 'status'))
     assert.deepEqual(await git.pushes(), [])
     assert.equal(server.posts.length, 0)
@@ -494,7 +552,7 @@ test('V06 · 旧模板写错负载或目标同名重建，阻止一键确认与�
     const original = server.file
     server.file = api.replaceOnce(original, api.legacyWrite, api.legacyWrite.replace('deployment/api-java', 'deployment/wrong'))
     await button(card, '一键预发布').click()
-    await expect(form).toContainText('负载名称与所选服务不符')
+    await expect(form).toContainText('实际要部署的服务和所选服务不一致')
     await expect(button(form, '确认预发布')).toHaveCount(0)
     assert.deepEqual((await session(page))['ks.pre.tickets'] ?? [], [])
     await button(form, '取消').click()
@@ -512,12 +570,13 @@ test('V06 · 旧模板写错负载或目标同名重建，阻止一键确认与�
     }
     const offset = server.requests.length
     await button(form, '确认预发布').click()
-    await expect(view.locator('article.ks-selected')).toContainText('发布目标缺失、重复或已重建')
+    await expect(view.locator('article.ks-selected')).toContainText('找不到原来的服务，请刷新列表后重新选择')
     assert.ok(server.requests.slice(offset).some(r => r.path.endsWith('/deployments/api-java')))
     const { ksRelease, mate } = await app.storage()
     assert.equal(ksRelease.jobs.length, 1)
     const [job] = ksRelease.jobs
     assert.deepEqual([job.status, job.phase, job.canRetry], ['failed', 'done', false])
+    assert.match(job.error, /发布目标缺失、重复或已重建/)
     assert.equal(job.releaseTarget.uid, ticket.evidence.releaseTarget.uid)
     assert.deepEqual(mate.batches, [])
     assert.ok(server.requests.every(r => r.method === 'GET'))

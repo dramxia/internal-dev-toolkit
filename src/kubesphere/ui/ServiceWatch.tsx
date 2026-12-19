@@ -15,6 +15,6 @@ export function ServiceWatch({ service, deployment, visible }: WatchTarget & { v
   if (!online || !watches || !deployment.uid || !service.pipelineUid) return null
   const target = { service, deployment }
   return <button className="ks-text" disabled={!visible} onClick={() => watches.open(target)}>
-    {watches.status(target) || '本次联调期间关注'}
+    {watches.status(target) || '限时关注'}
   </button>
 }

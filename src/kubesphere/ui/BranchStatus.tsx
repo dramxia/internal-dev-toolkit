@@ -65,18 +65,13 @@ export function BranchStatus({ binding, snapshot }: { binding: Binding; snapshot
       clearTimeout(timer)
       cancel?.()
     }
-    function suspend() {
-      stop()
-      snapshot.current = undefined
-      setExpired(true)
-    }
     function refresh() {
       if (stopped) return
       stop()
       snapshot.current = undefined
       setInfo(undefined)
       setExpired(false)
-      if (!visible || document.hidden) return
+      if (!visible) return
       timer = window.setTimeout(() => {
         cancel?.()
         setInfo(null)
@@ -93,28 +88,21 @@ export function BranchStatus({ binding, snapshot }: { binding: Binding; snapshot
         timer = window.setTimeout(() => { snapshot.current = undefined; setExpired(true) }, 60_000)
       })
     }
-    refresh()
     const observer = new IntersectionObserver(entries => {
       visible = entries[entries.length - 1]!.isIntersecting
       refresh()
     })
     observer.observe(ref.current!)
-    document.addEventListener('visibilitychange', refresh)
-    window.addEventListener('blur', suspend)
-    window.addEventListener('focus', refresh)
     return () => {
       snapshot.current = undefined
       stopped = true
       observer.disconnect()
-      window.removeEventListener('blur', suspend)
-      window.removeEventListener('focus', refresh)
-      document.removeEventListener('visibilitychange', refresh)
       stop()
     }
   }, [repoId, remote, target, binding.path, binding.host, binding.repository])
 
   return <span className="ks-meta ks-local" ref={ref}>
-    <span className="ks-mono">{expired ? '待刷新' : info?.branch ?? (info === null ? '本机状态未知' : '读取本机…')} → {remote}/{target}</span>
-    {info && !expired && <span>已暂存 {info.staged}</span>}
+    <span className="ks-mono">本地 {info?.branch ?? (info === null ? '暂时无法确认' : '…')} → {remote}/{target}</span>
+    {info && <span>{expired ? '上次读取 · ' : ''}已暂存 {info.staged} 个文件</span>}
   </span>
 }

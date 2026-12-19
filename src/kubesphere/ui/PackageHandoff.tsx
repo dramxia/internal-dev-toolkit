@@ -24,11 +24,11 @@ function Handoff({ batch }: { batch: Batch }) {
   const excluded = batch.tasks.length - eligible.length
   const original = copyResults(batch, true)
   const counts = '已核验 ' + eligible.length + ' 项 · 排除 ' + excluded + ' 项'
-  if (!original) return <p className="ks-note">当时已核验 0 项 · 排除 {excluded} 项。暂无可交接的完整回执。</p>
+  if (!original) return <p className="ks-note">当时已核验 0 项 · 排除 {excluded} 项。暂无可以交接的包。</p>
 
   // 每轮限四路，只读原运行。任意一项漂移即作废整份复核，不能悄悄复制剩余项。
   function review(previous?: Verified) {
-    return act(previous ? '复制前复核原运行' : '正在核验流水线回执', async () => {
+    return act(previous ? '复制前复核原运行' : '正在检查原打包记录', async () => {
       setCopied(undefined)
       setResult(undefined)
       const expires = previous?.expires ?? Date.now() + POLICY.previewTtl
@@ -61,16 +61,17 @@ function Handoff({ batch }: { batch: Batch }) {
 
   return <section className="ks-stack ks-divider" aria-label="生产包交接">
     <h3>生产包交接</h3>
-    <p className="ks-meta">当时{counts}。仅包含构建与推送回执，生产实例另查。</p>
+    <p className="ks-meta">当时{counts}。这里只记录打包结果。点击「对比生产版本」可以查看生产环境是否在用这个包。</p>
     <details>
       <summary>查看当时记录</summary>
-      <code style={{ whiteSpace: 'pre-wrap' }}>{original}</code>
+      {eligible.map(task => <p key={task.service.id}>{task.service.alias || task.service.pipeline} · {task.branch} · #{task.run?.number}</p>)}
+      <p className="ks-meta">复制时会附上交接需要的完整版本信息。</p>
     </details>
     <button className="btn btn-ghost" disabled={!!busy} onClick={() => act('复制当时记录', async () => {
       if (!current()) return
       setCopied(undefined)
       await navigator.clipboard.writeText('当时记录 · ' + counts + '\n' + original)
-        .catch(() => { throw new Error('复制失败，请展开当时记录手动复制。') })
+        .catch(() => { throw new Error('复制失败，请检查剪贴板权限后重试。') })
       if (mounted.current && current()) setCopied('original')
     })}>复制当时记录</button>
     {copied === 'original' && <span role="status">已复制当时记录</span>}

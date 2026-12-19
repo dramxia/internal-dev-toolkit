@@ -6,6 +6,8 @@ import { linked, prepare, progress, recover, waveReview, type DraftWave } from '
 import { accountFields, type Checks } from './api'
 import { useServices } from './context'
 import { CommitChoice, Preview } from './Preview'
+import { useParameters } from './RunSettings'
+import { SearchSelect } from './SearchSelect'
 import { Busy, controlNames, Dialog, ErrorNote, serviceName, time, useAction } from './shared'
 
 interface Props {
@@ -23,7 +25,7 @@ export function ReleaseGroups(props: Props) {
 
 function draft(group: Group | undefined, selected: Service[]): DraftWave[] {
   return group ? group.waves.map(w => ({ branch: w.branch, checks: w.checks, expectedCommits: w.expectedCommits,
-    ids: w.members.map(m => m.id) })) : [{ ids: selected.map(s => s.id), branch: 'develop', checks: {}, expectedCommits: {} }]
+    ids: w.members.map(m => m.id) })) : [{ ids: selected.map(s => s.id), branch: '', checks: {}, expectedCommits: {} }]
 }
 
 function Editor({ services, selected, hidden, group, save, back, locked }: Props & {
@@ -32,18 +34,27 @@ function Editor({ services, selected, hidden, group, save, back, locked }: Props
   const [name, rename] = useState(group?.name ?? '')
   const [waves, update] = useState(() => draft(group, selected))
   const ids = waves.flatMap(w => w.ids)
-  const [query, search] = useState('')
-  const available = services.filter(s => !ids.includes(s.id) &&
-    [s.alias, serviceName(s)].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
+  const available = services.filter(s => !ids.includes(s.id))
+  const parameters = useParameters(services.filter(s => ids.includes(s.id)))
+  const branches = (w: DraftWave) => w.ids.map(id => parameters.data?.find(row => row.id === id)?.fields.find(p => p.name === 'BRANCH'))
+  useEffect(() => {
+    if (!parameters.data) return
+    update(old => old.map(w => {
+      const defaults = new Set(branches(w).map(p => p?.value))
+      const first = [...defaults][0]
+      return !w.branch && defaults.size === 1 && typeof first === 'string' ? { ...w, branch: first } : w
+    }))
+  }, [parameters.data, JSON.stringify(waves.map(w => w.ids))])
   function move(id: string, dest: number) {
-    const commit = waves.find(w => w.ids.includes(id))?.expectedCommits[id]
+    const source = waves.find(w => w.ids.includes(id))
+    const commit = source?.expectedCommits[id]
     const next = waves.map(w => {
       const expectedCommits = { ...w.expectedCommits }
       delete expectedCommits[id]
       return { ...w, expectedCommits, ids: w.ids.filter(v => v !== id) }
     })
     if (dest >= 0) {
-      const w = next[dest] ??= { ids: [], branch: 'develop', checks: {}, expectedCommits: {} }
+      const w = next[dest] ??= { ids: [], branch: source?.branch ?? '', checks: {}, expectedCommits: {} }
       w.ids.push(id)
       if (commit !== undefined) w.expectedCommits[id] = commit
     }
@@ -53,14 +64,16 @@ function Editor({ services, selected, hidden, group, save, back, locked }: Props
   return <fieldset className="ks-stack ks-verification" disabled={locked}>
     <label>组合名称<input className="field-input" value={name} maxLength={60}
       onChange={e => rename(e.target.value)} /></label>
-    <p className="ks-meta">公共依赖放在前面，同批服务可并行。保存会核对所有批次的目标和参数，只在本机记录发布意图。</p>
+    <p className="ks-meta">把需要先部署的服务放到第一批。同批服务可以一起运行，保存组合不会开始部署。</p>
     {waves.map((w, i) => {
       function patch(fields: Partial<DraftWave>) {
         update(waves.map((v, n) => n === i ? { ...w, ...fields } : v))
       }
       return <section className="ks-stack ks-divider" key={i}>
         <strong>第 {i + 1} 批 · {w.ids.length} 项</strong>
-        <label>构建分支<input className="field-input" value={w.branch} onChange={e => patch({ branch: e.target.value })} /></label>
+        <div>构建分支<SearchSelect label="构建分支" editable value={w.branch} placeholder="搜索或输入同批服务的分支"
+          options={[...new Set(branches(w).flatMap(p => p?.choices ?? []))].filter(b => branches(w).every(p => !p?.choices || p.choices.includes(b)))}
+          onChange={branch => patch({ branch })} /></div>
         <details>
           <summary>本批检查及构建选项</summary>
           {(Object.keys(controlNames) as (keyof Checks)[]).map(k => <label key={k}>{controlNames[k]}
@@ -69,7 +82,7 @@ function Editor({ services, selected, hidden, group, save, back, locked }: Props
               if (!e.target.value) delete checks[k]
               else checks[k] = e.target.value === 'true'
               patch({ checks })
-            }}><option value="">沿用流水线定义</option><option value="true">开启</option><option value="false">关闭</option></select>
+            }}><option value="">使用默认值</option><option value="true">开启</option><option value="false">关闭</option></select>
           </label>)}
         </details>
         {w.ids.map(id => {
@@ -83,23 +96,20 @@ function Editor({ services, selected, hidden, group, save, back, locked }: Props
               patch({ expectedCommits })
             }} /> : <ErrorNote error={id + ' · 已离开目录'} />}
             <div className="ks-row ks-wrap">
-              <select className="field-input ks-flex" aria-label={id + ' 所属批次'} value={i}
-                onChange={e => move(id, Number(e.target.value))}>
-                {waves.map((_, n) => <option key={n} value={n}>第 {n + 1} 批</option>)}
-                <option value={waves.length}>移到新批次</option>
-              </select>
+              <div className="ks-flex">
+                <SearchSelect label={id + ' 所属批次'} value={String(i)} onChange={value => move(id, Number(value))}
+                  options={[...waves.map((_, n) => ({ value: String(n), label: '第 ' + (n + 1) + ' 批' })),
+                    { value: String(waves.length), label: '移到新批次' }]} />
+              </div>
               <button className="ks-text" aria-label={'移除 ' + id} onClick={() => move(id, -1)}>移除</button>
             </div>
           </div>
         })}
       </section>
     })}
-    <label>查找并添加服务<input className="field-input" value={query} onChange={e => search(e.target.value)} /></label>
-    <select className="field-input" aria-label="添加组合服务" value="" onChange={e => {
-      if (e.target.value) move(e.target.value, Math.max(0, waves.length - 1))
-    }}><option value="">添加到最后一批</option>
-      {available.map(s => <option key={s.id} value={s.id}>{serviceName(s)}</option>)}
-    </select>
+    <div>查找并添加服务<SearchSelect label="添加组合服务" searchable value="" placeholder="搜索并添加到最后一批"
+      options={available.map(s => ({ value: s.id, label: serviceName(s), keywords: s.alias + ' ' + s.repository }))}
+      onChange={id => move(id, Math.max(0, waves.length - 1))} /></div>
     <ErrorNote error={issue} />
     <div className="ks-row ks-wrap">
       <button className="btn btn-ghost" onClick={back}>返回组合</button>
@@ -107,6 +117,17 @@ function Editor({ services, selected, hidden, group, save, back, locked }: Props
         onClick={() => save(name.trim(), waves)}>核对并保存组合</button>
     </div>
   </fieldset>
+}
+
+function progressLabel(label: string) {
+  if (label === '已核实完成') return '部署成功'
+  if (label === '可重新预览') return label
+  if (label === '未发出') return '未开始'
+  if (label === '准备确认，尚未发送') return '待确认'
+  if (label === '回执待核' || label === '受理待核') return '提交结果待确认'
+  if (label.startsWith('已部署待核')) return '已部署，正在确认结果'
+  if (label.includes('运行中') || label.includes('排队中')) return '部署中'
+  return '请查看原任务'
 }
 
 function Library(props: Props) {
@@ -135,7 +156,8 @@ function Library(props: Props) {
   }
   useEffect(() => {
     if (open && enabled && !attempt && !editor) refresh()
-  }, [open, enabled, attempt, editor])
+    // 保存成功已替换列表，返回列表时沿用这份结果，避免再锁住关闭按钮。
+  }, [open, enabled, attempt])
   function close() {
     setOpen(false)
     review(undefined)
@@ -170,7 +192,7 @@ function Library(props: Props) {
   }
   return <>
     <button className="ks-text" disabled={!enabled} onClick={() => setOpen(true)}>
-      {selected.length ? '保存组合与分批发布' : '服务组合与分批进度'}
+      {selected.length ? '保存为发布组合' : '分批发布'}
     </button>
     {open && <Dialog title={(target === 'test' ? '测试' : '预生产') + ' · 分批发布'} close={close} locked={!!busy}>
       {busy && <Busy>{busy}…</Busy>}
@@ -178,7 +200,7 @@ function Library(props: Props) {
       {error && <button className="ks-text" onClick={() => runs()}>到运行中心核对原任务</button>}
       {editor ? <Editor {...props} group={editor.group} save={save} back={() => edit(undefined)} locked={!enabled || !!busy} />
         : <fieldset className="ks-verification ks-stack" disabled={!enabled || !!busy} style={{ overflowWrap: 'anywhere' }}>
-          <p className="ks-meta">仅恢复进度。每批须重新审阅和确认，核实完成后才能继续。跟随分支时排队期间代码可能变化。</p>
+          <p className="ks-meta">每批都需要你确认。上一批部署成功后，才能继续下一批。</p>
           <div className="ks-row ks-wrap">
             <button className="btn btn-ghost" disabled={!groups} onClick={() => { clear(); edit({}) }}>
               {selected.length ? '用已选 ' + selected.length + ' 项新建组合' : '新建组合'}
@@ -191,15 +213,16 @@ function Library(props: Props) {
             const started = g.waves.some(w => w.members.some(m => m.batch))
             const done = state.index === -1
             return <section className="ks-stack ks-divider" key={g.id} aria-label={g.name}>
-              <strong>{g.name} · {done ? '全部核实完成' : '第 ' + (state.index + 1) + ' / ' + g.waves.length + ' 批'}</strong>
+              <strong>{g.name} · {done ? '全部部署成功' : '第 ' + (state.index + 1) + ' / ' + g.waves.length + ' 批'}</strong>
               {state.waves.map((rows, i) => <div key={i} className="ks-stack">
                 <p>第 {i + 1} 批 · {g.waves[i]!.branch}</p>
                 {rows.map(m => <div key={m.id} className="ks-meta">
-                  {m.id} · {m.label} · {g.waves[i]!.expectedCommits[m.id] || '跟随分支'}
+                  {services.find(s => s.id === m.id)?.project} · {services.find(s => s.id === m.id)?.alias || m.id.split(':').at(-1)} · {progressLabel(m.label)}
+                  {g.waves[i]!.expectedCommits[m.id] && ' · 已指定版本'}
                   {m.batch && <button className="ks-text" onClick={() => runs(m.batch!)}>核对原任务</button>}
                 </div>)}
               </div>)}
-              {state.paused && <p className="ks-note">进度已暂停，请先核对原批次。已受理项只跟踪原运行。</p>}
+              {state.paused && <p className="ks-note">已暂停，请先查看上一批的运行结果。已提交的任务不会重复运行。</p>}
               {g.pending && <div className="ks-stack">
                 <button className="ks-text" onClick={() => runs()}>到运行中心核对原任务</button>
                 {!g.pending.batchId ? <p className="ks-note">旧记录缺少确认编号，无法自动关联。请在运行中心逐项核对，勿重复提交。</p>

@@ -16,13 +16,20 @@ export function evidence(preview: Preview): Evidence {
   }
 }
 
-export async function previewPre(binding: Binding, previous?: Job, expectedCommit?: string, retry?: RetrySource,
-  expected?: AccountScope) {
+interface PreCheck {
+  previous?: Job
+  expectedCommit?: string
+  retry?: RetrySource
+  bindingOnly?: boolean
+}
+
+export async function previewPre(binding: Binding, expected: AccountScope,
+  { previous, expectedCommit, retry, bindingOnly }: PreCheck) {
   const { serviceId, target: branch, host, repository } = binding
   requireValue(previous?.retryOf === retry?.jobId, '缺少原部署依据，请核对运行中心')
   const verifyOnly = !!expectedCommit && previous?.verifyOnly === true && previous.supportsPin === false
   const preview = await preparePre({ serviceId, branch, host, repository, expectedCommit,
-    policySignature: previous?.policySignature, verifyOnly }, { retry, recheck: !!previous && !retry, expected })
+    policySignature: previous?.policySignature, verifyOnly }, { retry, recheck: !!previous && !retry, expected, bindingOnly })
   requireValue(typeof preview.accountKey === 'string' && preview.accountKey.trim(),
     '无法核实登录账号或会话，请重新登录后确认')
   requireValue(!preview.error && !preview.duplicate && preview.signature &&
@@ -48,7 +55,7 @@ export async function previewPre(binding: Binding, previous?: Job, expectedCommi
   return preview
 }
 
-export async function validate(input: Binding, expected?: AccountScope) {
+export async function validate(input: Binding, expected: AccountScope, purpose: 'binding' | 'release' = 'release') {
   requireValue(input && typeof input.id === 'string', '请检查项目关联')
   const { id, revision, repoId, remote, path, host, repository, confirm } = input
   const name = field(input.name, '项目显示名').trim()
@@ -59,7 +66,7 @@ export async function validate(input: Binding, expected?: AccountScope) {
   const account = await runAccount(undefined, expected)
   const info = await inspect(repoId, field(remote, '远程名称'), target, true)
   checkIdentity(binding, info)
-  const preview = await previewPre(binding, undefined, undefined, undefined, account)
+  const preview = await previewPre(binding, account, { bindingOnly: purpose === 'binding' })
   return { info, binding, preview }
 }
 

@@ -4,10 +4,11 @@ import { verifyDependencies, waveSnapshot } from './mate/waveDependencies'
 import { validPanelRequest, type WaveRef } from './commands'
 import { diagnostics } from './diagnostics'
 import { runAccount } from './mate/accountScope'
-import { history } from './mate/api'
+import { details, history } from './mate/api'
+import { parameterSet } from './mate/parameters'
 import { beginEvidence } from './mate/evidenceScope'
 import { POLICY, DEFAULT_CLUSTER, PRODUCTION_CLUSTER, TEST_CLUSTER } from './mate/defaults'
-import { latestForCard } from './mate/deployedBranch'
+import { historySummary, latestForCard } from './mate/deployedBranch'
 import { assertSessionForSubmit, poll, recheck, resolve, submit } from './mate/jobs'
 import { startDingTalk } from './mate/login'
 import { checkTarget } from './mate/mateRequests'
@@ -18,7 +19,6 @@ import { packageHistory } from './mate/packageHistory'
 import { plan } from './mate/planner'
 import { targetRevision } from './mate/targetRevision'
 import { checkPlanVersion, consumePlan, savePlan, submitPlan } from './mate/planTicket'
-import { summary } from './mate/runstate'
 import { describeError, KsError, object, parallel, string } from './mate/shared'
 import { snapshotScope } from './mate/storage'
 import { favorite, readActiveTargets, readPanel, readPanelCatalog, submissionVersion, sync, syncAfterLogin } from './mate/store'
@@ -94,6 +94,24 @@ function commitMap(ids: string[], value: unknown) {
   return result
 }
 
+async function parameters(payload: Payload) {
+  const account = panelAccount(payload)
+  const deadline = Date.now() + POLICY.prepareTimeout
+  await runAccount(deadline, account)
+  const state = await readPanelCatalog()
+  const results = await parallel(payload.ids as string[], async id => {
+    try {
+      const service = serviceById(state, id)
+      return await parameterSet(service, await details(service, deadline, true))
+    } catch (e) {
+      if (e instanceof KsError && e.code === 401) throw e
+      return { id, version: '', fields: [], mandatory: [], error: describeError(e) }
+    }
+  })
+  await runAccount(deadline, account)
+  return results
+}
+
 async function previewBatch(payload: Payload) {
   const { ids, target } = payload
   const options = runOptions(payload)
@@ -107,8 +125,14 @@ async function previewBatch(payload: Payload) {
     ids.some((id) => typeof id !== 'string' || !id)
   )
     throw new KsError('请选择 1 到 30 个不同的服务', 400)
-  if (mode === 'package' && branch !== 'release') throw new KsError('生产打包只允许 release 分支', 400)
-  const allowed = ['target', 'branch', 'ids', 'checks', 'expectedCommits', 'expectedSubject', 'expectedEpoch', 'compareOnly', 'wave']
+  const inputs = object(payload.inputs)
+  const buildOnly = payload.buildOnly === true
+  if ((payload.inputs !== undefined && (inputs !== payload.inputs || Object.keys(inputs).length !== ids.length ||
+      ids.some(id => !Object.hasOwn(inputs, id)) || payload.wave)) ||
+      (payload.buildOnly !== undefined && (!buildOnly || !payload.inputs || mode !== 'package')))
+    throw new KsError('运行参数与所选服务不一致，请重新设置', 400)
+  if (mode === 'package' && !buildOnly && branch !== 'release') throw new KsError('生产打包只允许 release 分支', 400)
+  const allowed = ['target', 'branch', 'ids', 'checks', 'expectedCommits', 'expectedSubject', 'expectedEpoch', 'compareOnly', 'wave', 'inputs', 'buildOnly']
   if (Object.keys(payload).some(key => !allowed.includes(key))) throw new KsError('预览含不支持的选项', 400)
   const commits = commitMap(ids, payload.expectedCommits)
   const state = await readActiveTargets()
@@ -116,13 +140,22 @@ async function previewBatch(payload: Payload) {
   const deadline = Date.now() + POLICY.prepareTimeout
   const previews: Preview[] = []
   const items = await parallel(ids, async (id: string) => {
+    const input = object(inputs[id])
+    const selected = payload.inputs ? string(input.branch) : branch
     try {
+      if (payload.inputs && (!/^[a-f0-9]{64}$/.test(string(input.version)) || !selected || selected.trim() !== selected ||
+          Object.keys(input).some(key => !['version', 'branch', 'checks', 'settings'].includes(key)) ||
+          (mode === 'package' && !buildOnly && selected !== 'release')))
+        throw new KsError('请重新选择构建分支并检查服务参数', 400)
+      const settings = input.settings as Record<string, string> | undefined
+      const switches = payload.inputs ? runOptions({ target, checks: input.checks }) : options
       const expected = panelAccount(payload)
       const service = serviceById(state, id)
       const expectedCommit = commits.get(id)
-      const { preview, authorize, candidateRun } = await plan(
-        { service, mode, branch, checks: {}, options, expectedCommit, requirePin: !!expectedCommit },
-        undefined, { expected, catalog: state, deadline },
+      const { preview, authorize, candidateRun, formFields } = await plan(
+        { service, mode, branch: selected, checks: {}, options: switches, expectedCommit, requirePin: !!expectedCommit,
+          ...(buildOnly && { buildOnly: true }), settings },
+        undefined, { expected, catalog: state, deadline, version: payload.inputs ? string(input.version) : undefined },
       )
       const { signature, controls, duplicate, buildStages, deployStages, versionPinned, supportsPin,
         versionMode, releaseTarget, imageTargets, armRequested, mandatoryScans } = preview
@@ -132,7 +165,7 @@ async function previewBatch(payload: Payload) {
         : '旧流水线无法锁定提交，按分支取代码，排队期间分支可能变化。']
       if (releaseTarget?.action === 'restart') warnings.push('只重启工作负载，未指定更新镜像。')
       const item = {
-        id, branch, branches, controls, signature, duplicate, buildStages, deployStages,
+        id, branch: selected, branches, controls, signature, duplicate, buildStages, deployStages,
         scanStages: preview.scanStages, armRequested, mandatoryScans, releaseTarget, imageTargets,
         versionPinned, supportsPin, versionMode, expectedCommit, warnings, submissionVersion: preview.submissionVersion,
         targetRevision: preview.targetRevision,
@@ -141,10 +174,12 @@ async function previewBatch(payload: Payload) {
       checkTarget(state, service)
       await authorize()
       previews.push({ ...preview, params: [] })
-      return { ...item, candidateRun: !duplicate ? candidateRun : undefined,
+      const fields = (payload.wave || mode === 'package') && !payload.compareOnly && !payload.inputs
+        ? await formFields().catch(() => undefined) : undefined
+      return { ...item, fields, candidateRun: !duplicate ? candidateRun : undefined,
         candidateStatus: !duplicate && candidateRun ? 'unverified' as const : undefined }
     } catch (error) {
-      return { id, branch, branches: [], signature: '', error: describeError(error) }
+      return { id, branch: selected, branches: [], signature: '', error: describeError(error) }
     }
   })
   previews.sort((a, b) => ids.indexOf(a.service.id) - ids.indexOf(b.service.id))
@@ -179,7 +214,6 @@ async function previewBatch(payload: Payload) {
 }
 
 async function submitTicket(payload: Payload) {
-  if (Object.keys(payload).some((key) => key !== 'token')) throw new KsError('请只提交预览编号', 400)
   const restore = await consumePlan(string(payload.token))
   return submitPlan(restore, async ticket => {
     const account = await runAccount()
@@ -237,7 +271,7 @@ export async function panelCommand(ks: string, payload: Payload) {
     }
     case 'history': {
       const state = await cardDirectory()
-      return (await history(serviceById(state, id), undefined, undefined, state)).map(summary)
+      return (await history(serviceById(state, id), undefined, undefined, state)).map(historySummary)
     }
     case 'watch':
       return watchCommand(payload as WatchRequest, panelAccount(payload))
@@ -245,6 +279,8 @@ export async function panelCommand(ks: string, payload: Payload) {
       return diagnostics(payload)
     case 'observe':
       return observe(payload.request as Observation)
+    case 'parameters':
+      return parameters(payload)
     case 'preview':
       return previewBatch(payload)
     case 'submit':

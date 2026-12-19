@@ -34,9 +34,18 @@ export function serviceById(state: Store, id: string) {
 // 预检也供关联测试使用。只有核实过合并版本的预览才能提交，不接受面板构造的预览。
 const prepared = new WeakMap<Preview, { snapshot: Preview; expires: number; retry?: RetrySource }>()
 
+interface PreOptions {
+  recheck?: boolean
+  retry?: RetrySource
+  expected?: AccountScope
+  bindingOnly?: boolean
+}
+
 export async function preparePre(target: Target,
-  { recheck = false, retry, expected }: { recheck?: boolean; retry?: RetrySource; expected?: AccountScope } = {}): Promise<Preview> {
+  { recheck = false, retry, expected, bindingOnly }: PreOptions = {}): Promise<Preview> {
   const { serviceId, branch, host, repository, expectedCommit } = target
+  if (bindingOnly && (recheck || retry || expectedCommit !== undefined))
+    throw new KsError('项目关联检查仅用于测试和保存关联', 400)
   const invalid = typeof branch === 'string' ? branchError(branch) : '请选择目标分支'
   if (invalid) throw new KsError(invalid, 400)
   if (
@@ -64,7 +73,7 @@ export async function preparePre(target: Target,
       pinAfterMerge: expectedCommit === undefined,
     },
     undefined,
-    { recheck, retry, expected, catalog: state },
+    { recheck, retry, expected, bindingOnly, catalog: state },
   )
   const { preview, template } = fresh
   if (host !== fresh.host) throw new KsError('本机仓库主机与流水线 GITURL 不一致', 409)

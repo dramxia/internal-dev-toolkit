@@ -42,7 +42,8 @@ function CopyPackage({ review, receipt }: { review: History; receipt: Receipt })
 function TargetCommit({ review, receipt }: { review: History; receipt: Receipt }) {
   const [expected, setExpected] = useState(review.item.expectedCommit ?? '')
   return <>
-    <code style={{ whiteSpace: 'pre-wrap' }}>{receiptText(review.service, receipt)}</code>
+    <p>已确认打包成功。请核对要复用的代码版本。</p>
+    <p>打包时的提交号 <code>{receipt.commit}</code></p>
     <ProductionVersion service={review.service} images={receipt.images} />
     <label><span className="field-label">要复用的目标提交号</span>
       <input className="field-input ks-mono" value={expected} placeholder="输入目标版本的完整提交号" spellCheck={false}
@@ -88,7 +89,7 @@ function HistoryList({ review }: { review: History }) {
     setPicked(undefined)
   }
   return <div className="ks-stack ks-divider">
-    <p className="ks-meta">选择 release 打包记录后核验构建、扫描和推送回执。</p>
+    <p className="ks-meta">选择一次打包记录，查看能否直接复用。</p>
     {list.loading && <Busy>查询历史包…</Busy>}
     <ErrorNote error={list.error} retry={list.retry} />
     {list.data?.runs?.map((row, index) => {
@@ -102,7 +103,7 @@ function HistoryList({ review }: { review: History }) {
               setPicked(run)
               update(n => n + 1)
             }}>核验此包</button>
-            : <span className="ks-meta">缺少可靠身份或配置</span>}
+            : <span className="ks-meta">暂时无法复用</span>}
       </div>
     })}
     {list.data && !list.data.runs?.length && <p>本页无可用记录</p>}
@@ -127,7 +128,7 @@ function HistoryPanel({ review }: { review: History }) {
       {expanded && <RecordReview review={review} picked={candidateRun} />}
     </>}
     {!history && !candidateRun && reusable && <p className="ks-note">历史候选包 #{reusable.number} ·
-      {reusable.images?.some(i => !i.digest) ? '缺少不可变的镜像摘要' : '缺少原运行身份'}，请从历史记录重新核验。</p>}
+      {reusable.images?.some(i => !i.digest) ? '版本信息不完整' : '找不到原运行记录'}，请从历史记录重新核验。</p>}
     <button className="ks-text" aria-expanded={history}
       onClick={() => { setExpanded(false); setHistory(!history) }}>{history ? '收起历史包' : '查找历史包'}</button>
     {history && <HistoryList review={review} />}

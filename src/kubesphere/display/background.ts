@@ -3,10 +3,9 @@ import { cardAccount, type CardAccount } from '../mate/cardQuery'
 import { history } from '../mate/api'
 import { isSegment } from '../mate/catalog'
 import { POLICY } from '../mate/defaults'
-import { latestForCard } from '../mate/deployedBranch'
+import { historySummary, latestForCard } from '../mate/deployedBranch'
 import { WORKLOAD_CLUSTERS } from '../mate/deployments'
 import { observe, type Observation } from '../mate/observation'
-import { summary } from '../mate/runstate'
 import { KsError, object } from '../mate/shared'
 import { readPanelCatalog } from '../mate/store'
 import { requestErrors } from '../mate/transport'
@@ -75,7 +74,7 @@ async function read({ ks, session, payload, request }: ReturnType<typeof parse>,
   verify(state)
   const service = serviceById(state, payload.id as string)
   if (ks === 'latest') return latestForCard(service, payload.cluster as string, state, signal)
-  return (await history(service, undefined, undefined, state, signal)).map(summary)
+  return (await history(service, undefined, undefined, state, signal)).map(historySummary)
 }
 
 function problem(step: string, e: unknown) {

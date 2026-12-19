@@ -1,3 +1,4 @@
+import { SearchSelect } from './SearchSelect'
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { lookup, type LookupRole, type LookupView, type Observation } from '../lookup/client'
 import { taskStatus } from '../mate/runstate'
@@ -114,13 +115,11 @@ export function useVerification(services: Service[], target: Target) {
     {enabled && <>
       {requests.loading && <Busy>核实同窗口原页…</Busy>}
       {!!options.length && <label>选择原页请求与本批服务
-        <select className="field-input" value={selected ? options.indexOf(selected) : ''}
-          onChange={e => setPicked(e.target.value ? options[Number(e.target.value)]?.item : undefined)}>
-          <option value="">请选择请求、环境和服务</option>
-          {options.map(({ view, item, service }, i) => <option key={item.id + item.serviceId} value={i}>
-            {time(view.before.timestamp, true)} · {view.method} {view.host} {view.template} · {environments[item.environment]} · {serviceName(service)}
-          </option>)}
-        </select></label>}
+        <SearchSelect label="选择原页请求与本批服务" placeholder="请选择请求、环境和服务"
+          value={selected ? String(options.indexOf(selected)) : ''} onChange={v => setPicked(options[Number(v)]?.item)}
+          options={options.map(({ view, item, service }, i) => ({ value: String(i),
+            label: [time(view.before.timestamp, true), view.method, view.host, view.template, environments[item.environment], serviceName(service)].join(' '),
+          }))} /></label>}
       {!options.length && !requests.loading && <p className="ks-note">暂无适用请求。请先在同窗口开发者工具选中请求，点击“查服务”。也可填写查服务页的短号。</p>}
       {selected && <p className="ks-meta">原页 {selected.view.pageHost} · {sources[selected.view.before.source]} ·
         {selected.view.candidates.length ? '路由候选' : '手选关联，实际去向待核'} · 有效至 {time(selected.view.expiresAt, true)}</p>}
@@ -164,22 +163,21 @@ function Verify({ view, batch, refresh }: { view: LookupView; batch: Batch; refr
   if (error) return <ErrorNote error={error} />
   const manual = view.manual
   return <section className="ks-stack ks-divider" aria-label="原页验证">
-    <strong>原页验证 · {environments[binding.environment]} · {serviceName(task.service)}</strong>
-    <p>{status.deployed ? '平台已部署' : '部署待核'} · {status.ready ? '实例已就绪' : '实例就绪待核'} ·
+    <strong>原页验证 · {environments[binding.environment]} · {task.service.alias || task.service.pipeline}</strong>
+    <p>{status.ready ? '部署成功，服务运行正常' : status.deployed ? '已部署，服务状态待确认' : '部署结果待确认'} ·
       {manual ? (manual.result === 'passed' ? '人工确认通过' : '人工确认未通过') + ' ' + time(manual.at, true) : '页面待验证'}</p>
-    <p>部署时运行版本 · {status.ready && task.image && task.releaseTarget?.action === 'setImage'
-      ? <code>{task.image.ref}@{task.image.digest}</code> : '待核验'}</p>
+    <p>本次分支 · <bdi>{task.branch}</bdi></p>
     <p className="ks-meta">原页 {view.pageHost} · {view.method} {view.host} {view.template} · 有效至 {time(view.expiresAt, true)}</p>
     <ObservationLine row={view.before} label="操作前" />
     {view.after && <ObservationLine row={view.after} label="操作后" />}
     {view.returnedAt && !view.after && <p className="ks-meta">{view.template ? '尚无同接口的后续观测。' : '缺少审定接口模板，仅可人工记录。'}</p>}
-    <label>原页角色（手选）
+    <label>原页角色
       <select className="field-input" value={role} disabled={busy || view.role !== 'unknown'}
         onChange={e => setRole(e.target.value as LookupRole | '')}>
         <option value="">请核对角色</option>
         {Object.entries(roles).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </select></label>
-    <p className="ks-meta">请核对环境与角色，变化后重新选取请求。返回只聚焦原标签，请亲自重做操作。模拟结果和人工记录均不能证明实际运行版本。</p>
+    <p className="ks-meta">请确认环境和角色。回到原页面后，请重新操作一次。验证结果只记录页面表现。</p>
     <div className="ks-row ks-wrap">
       <button className="btn btn-ghost" disabled={disabled} onClick={() => perform('return')}>返回原页验证</button>
       {view.returnedAt && <>

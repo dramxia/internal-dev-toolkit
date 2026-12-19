@@ -6,6 +6,8 @@ import { hash, KsError } from './shared'
 import { makeTemplate, requestedChecks, type CheckIntent } from './template'
 import type { Draft, Param, Store } from './types'
 import { assertRunnable } from './writeGuard'
+import { applySettings } from './parameters'
+import { helmProfile } from './helmPipeline'
 
 export const canonical = (values: Record<string, string>) =>
   Object.entries(values)
@@ -33,9 +35,10 @@ export async function resolveTemplate(
   if (draft.verifyOnly && (draft.requirePin || !draft.expectedCommit || draft.pinAfterMerge ||
       mode !== 'deploy' || !draft.options?.pre || draft.options.test))
     throw new KsError('仅一键预生产允许在运行后核对合并提交', 409)
-  const template = makeTemplate(params, d.file, mode, branch, d.mandatory, checks, draft.options, {
+  const helm = await helmProfile(s, d.file, params, d.jenkins)
+  const template = makeTemplate(applySettings(params, draft.settings), d.file, mode, branch, d.mandatory, checks, draft.options, {
     ...draft, requirePin: (draft.expectedCommit !== undefined && !draft.verifyOnly) || draft.requirePin,
-  })
+  }, helm)
   // 临时选择优先于偏好，提交复核时仍按原始类型和选项拼写核对。
   for (const p of template.params) {
     if (
@@ -46,7 +49,7 @@ export async function resolveTemplate(
   }
   const values = materialize(template.params)
   // 确认前后即便选中值没变，流水线被重建、参数类型或候选项变化也要重新预览。
-  if (mode === 'package' && branch !== 'release') throw new KsError('生产打包只允许 release 分支', 400)
+  if (mode === 'package' && !draft.buildOnly && branch !== 'release') throw new KsError('生产打包只允许 release 分支', 400)
   const release = template.error ? undefined :
     await resolveReleaseTargets(draft, template, d.file, catalog ?? { services: [], workloads: [] }, deadline)
   const { supportsPin, versionPinned, versionMode, mandatoryScans, armRequested, armRepository } = template

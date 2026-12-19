@@ -58,7 +58,7 @@ async function checkPreview(before: Store | undefined, account: AccountScope, bi
 async function save(input: Binding, test: boolean, account: AccountScope) {
   const old = input?.id ? await transaction(state => editable(state, input.id, input.revision),
     account.subject, account) : undefined
-  const { binding, info, preview } = await validate(input, account)
+  const { binding, info, preview } = await validate(input, account, 'binding')
   async function finish(persist: boolean) {
     await runAccount(undefined, account)
     return transaction(async (state, _b, _v, _s, catalog) => {

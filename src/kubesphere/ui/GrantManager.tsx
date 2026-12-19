@@ -29,7 +29,7 @@ export function GrantManager({ close }: { close: () => void }) {
       } else {
         const { pending } = await send('release.revoke', { repoId: item.repoId, path: item.path, confirmed: true })
         if (pending) {
-          setResult('已记录待撤销请求。重连后先核对关联、在途操作和残留，再尝试撤销。')
+          setResult('已记录待撤销请求，重新连接后将检查项目和任务，再尝试撤销。')
           return
         }
         setResult('已撤销目录授权，用户仓库已保留。')
@@ -38,13 +38,13 @@ export function GrantManager({ close }: { close: () => void }) {
     })
   }
   return <Dialog title="本机目录授权与残留" locked={!!busy} close={close}>
-    <p className="ks-meta">授权在此设备共享。撤销只移除辅助程序的登记，保留仓库和运行记录。</p>
+    <p className="ks-meta">本机共用这些授权。撤销后保留代码和运行记录。</p>
     {busy && <Busy>{busy}…</Busy>}
     {result && <p role="status" className="ks-note">{result}</p>}
     <ErrorNote error={error} />
     {selected ? <>
       {'taskId' in selected ? <>
-        <h3>确认清理临时对象？</h3><code>{selected.taskId}</code>
+        <h3>确认清理这次任务的临时文件？</h3><code>{selected.taskId}</code>
         <p>仅清理此任务的辅助程序残留，不会重新推送，也不会撤销已推送的提交。</p>
       </> : <>
         <h3>确认撤销本机目录授权？</h3><code>{selected.path}</code>
@@ -70,10 +70,12 @@ export function GrantManager({ close }: { close: () => void }) {
         </section>)}
         <h3>辅助程序残留 · {data.residues.length}</h3>
         {data.residues.map(row => <section className="ks-card ks-stack" key={row.taskId}>
-          <p>{time(row.createdAt, true)} · {row.phase}{row.pid && ' · 进程 ' + row.pid}</p>
-          <code>{row.taskId}</code>
+          <p>{time(row.createdAt, true)} · {row.phase === 'target-pushed' ? '目标分支已推送' : '任务未清理完'}</p>
           <p>{data.grants.find(g => g.repoId === row.repoId)?.path ?? '目录归属待核对'}</p>
-          {row.temporaryNames?.map(name => <code key={name}>{name}</code>)}
+          <details><summary>查看清理范围</summary>
+            <p>任务编号 · {row.taskId}</p>
+            {row.temporaryNames?.map(name => <code key={name}>{name}</code>)}
+          </details>
           {row.commit && <p>请核对远端提交 <code>{row.commit}</code></p>}
           <p>{row.blocked || row.reason}</p>
           <button className="ks-text ks-danger" disabled={!!busy || !!row.blocked || row.state !== 'recoverable'}

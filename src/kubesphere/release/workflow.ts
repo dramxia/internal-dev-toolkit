@@ -207,7 +207,7 @@ function checkpoint(job: Job, account: AccountScope, ticket?: Ticket, retry?: Re
 }
 
 async function beforeGit(job: Job, ticket: Ticket, account: AccountScope) {
-  await previewPre(job.binding, job, undefined, undefined, account)
+  await previewPre(job.binding, account, { previous: job })
   await runAccount(undefined, account)
   await checkpoint(job, account, ticket)
   requireValue(await ownsRecord('job', job.id, account) &&
@@ -265,7 +265,7 @@ async function execute(job: Job, account: AccountScope, ticket?: Ticket, retry?:
     job.phase = 'verify'
     setStep(job, 'verify', 'running', '预期提交 ' + job.commit)
     await checkpoint(job, account, ticket)
-    const preview = await previewPre(binding, job, job.commit, retry, account)
+    const preview = await previewPre(binding, account, { previous: job, expectedCommit: job.commit, retry })
     if (job.retryOf) requireValue(job.signature === preview.signature, '原部署参数已变化，请重新确认')
     Object.assign(job, evidence(preview))
     await verifyRemote(job, info)

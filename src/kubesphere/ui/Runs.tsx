@@ -8,7 +8,7 @@ import type { Batch, Phase, Task } from '../mate/types'
 import { confirmedTarget } from '../mate/resultEvidence'
 import { ProductionVersion } from '../versions/ProductionVersion'
 import { PackageHandoff } from './PackageHandoff'
-import { DraftPreview, resultGroup, TaskFacts } from './RunDiagnostics'
+import { DraftPreview, resultGroup, TaskFacts, taskLabel } from './RunDiagnostics'
 import { BatchVerification } from './LookupVerification'
 import { useServices } from './context'
 import { accountFields, send, type ReleaseJob } from './api'
@@ -25,6 +25,17 @@ function outcome(batch?: Batch, job?: ReleaseJob): Phase | 'partial' {
   if (job.status === 'running' || job.status === 'unverified') return job.status
   if (!batch) return job.status === 'failed' || hasReleaseProof(job) ? job.status : 'unverified'
   return single && batch.releaseJobId === job.id && releasePhase(single, job) === job.status ? job.status : 'unverified'
+}
+
+function releaseError(error?: string) {
+  if (!error) return
+  if (error.includes('未发送重试请求')) return '有更新的任务，未发送重试请求。'
+  if (/实际构建提交与预期版本不一致|检出并核对提交/.test(error)) return '分支上的代码已变化，请重新检查版本。'
+  if (/发布目标缺失、重复或已重建/.test(error)) return '找不到原来的服务，请刷新列表后重新选择。'
+  if (/编译上传镜像|镜像构建/.test(error)) return '打包失败，请查看运行记录。'
+  if (/发布阶段已成功|无法确认发布阶段是否已生效/.test(error)) return
+  if (/实例|容器|镜像|证据|工作负载|UID/.test(error)) return '暂时无法确认部署结果，请查看运行记录。'
+  return error
 }
 
 function Resolve({ task, batchId }: { task: Task; batchId: string }) {
@@ -67,9 +78,9 @@ function Resolve({ task, batchId }: { task: Task; batchId: string }) {
 
   return <div className="ks-stack ks-note">
     {task.phase === 'unknown' && <strong>{run ? '原运行状态待核实' : '受理不明'}</strong>}
-    <p>{run ? '请先查看流水线记录，核对原运行。' : '请先查看流水线记录，填入本次运行的资源名。'}请勿重复提交。</p>
+    <p>{run ? '请先查看 KubeSphere 中的运行记录。' : '请先查看 KubeSphere 中的运行记录，填入这次运行的名称。'}请勿重复提交。</p>
     <div className="ks-row">
-      <input className="field-input" aria-label="运行资源名" placeholder="资源名，如 api-7"
+      <input className="field-input" aria-label="运行资源名" placeholder="运行名称，如 api-7"
         value={runName} readOnly={!!run} disabled={disabled} onChange={e => setName(e.target.value.trim())} />
       <button className="btn btn-ghost" disabled={disabled || confirm || !isSegment(runName)} onClick={() =>
         act('核对原任务', async () => {
@@ -82,11 +93,11 @@ function Resolve({ task, batchId }: { task: Task; batchId: string }) {
     {!confirm && (busy ? <Busy>{busy}…</Busy> : <ErrorNote error={error} />)}
     {confirm && <Dialog title="结束本地跟踪" close={close} locked={!!busy}>
       <p>{serviceName(service)}</p>
-      <p className="ks-meta">{task.branch} → {targetName(taskTargets(task)) || '仅构建镜像'} · 批次 {batchId}</p>
+      <p className="ks-meta">{task.branch} → {targetName(taskTargets(task)) || '只打包，不部署'} · 批次 {batchId}</p>
       {run && <code>原运行 · {run.runName}{run.number && ' · #' + run.number}</code>}
-      <ConsoleLink service={service}>查看流水线记录</ConsoleLink>
+      <ConsoleLink service={service}>查看运行记录</ConsoleLink>
       <p className="ks-note"><strong>只结束本地跟踪，不会取消平台任务。</strong>平台可能仍在执行，请勿重复提交。</p>
-      <p>请先核对平台记录。确认后停止自动查询并解除本机占用，保留这条记录并标为「待核验」。</p>
+      <p>确认后停止自动查询并解除本机占用，保留这条记录并标为「结果待确认」。</p>
       <ErrorNote error={error} />
       <div className="ks-row ks-footer">
         <button className="btn btn-ghost" disabled={!!busy} onClick={close}>取消</button>
@@ -99,27 +110,39 @@ function Resolve({ task, batchId }: { task: Task; batchId: string }) {
 
 function TaskDetails({ task, batch, job }: { task: Task; batch: Batch; job?: ReleaseJob }) {
   const batchId = batch.id
-  const { service, run, stage, checkedOutCommit } = task
+  const { service, run, checkedOutCommit } = task
   const expected = job?.commit ?? task.expectedCommit
   const target = targetName(taskTargets(task))
   const workload = confirmedTarget(task)
   const status = taskStatus(task, batch, job)
-  const { phase, notAccepted, note } = status
+  const { phase } = status
   const { reload, active, online, catalog } = useServices()
   const { busy, error, act } = useAction()
-  return <div className="ks-stack ks-divider">
-    <div className="ks-row"><h3 className="ks-flex">{service.pipeline}</h3><Status value={task.trackingError && following(task) ? 'unknown' : phase}>{status.label}</Status></div>
-    <p className="ks-meta">{service.project} / {service.projectId} · {task.branch} → {target || '仅构建镜像'}</p>
+  const note = status.note
+  const hint = note && /手动结束跟踪|连续未找到原运行|手动关联|未发送重试请求|服务启动失败/.test(note)
+    ? note : undefined
+  return <div className="ks-stack ks-divider" data-project-id={service.projectId}>
+    {batch.tasks.length > 1 && <>
+      <div className="ks-row ks-wrap"><h3 className="ks-flex">{service.alias || service.pipeline}</h3>
+        <Status value={task.trackingError && following(task) ? 'unknown' : phase}>{task.trackingError && following(task)
+          ? '暂时查不到进度' : taskLabel(task, status)}</Status></div>
+      <p className="ks-meta">{service.project}{batch.tasks.some(t => t !== task && t.service.project === service.project &&
+          (t.service.alias || t.service.pipeline) === (service.alias || service.pipeline)) && ' / ' + service.projectId} · {target || '生产打包'} · 分支 <bdi>{task.branch}</bdi></p>
+    </>}
     <TaskFacts task={task} status={status} />
     {task.mode === 'package' && <ProductionVersion service={service} images={task.images ?? []} />}
-    {(note || status.missingEvidence) && <p className={phase === 'failed' ? 'ks-note ks-error' : 'ks-note'}>
-      {note || status.missingEvidence}</p>}
+    {hint && <p className="ks-note">{hint}</p>}
+    {expected && checkedOutCommit && expected !== checkedOutCommit
+      ? <p className="ks-note ks-error">版本不一致。请核对目标分支是否有其他推送。</p>
+      : phase === 'unverified' && <p className="ks-note">暂时无法确认这次{task.mode === 'package' ? '打包' : '部署'}是否成功，请查看原运行记录。</p>}
     {!!task.checkFailures && <div className="ks-note">
-      <strong>连续读取失败 {task.checkFailures} 次</strong>
-      {task.checkReason && <p>{task.checkReason}</p>}
-      <p>最近成功读取 · {task.lastCheckedAt ? time(task.lastCheckedAt, true) : '暂无记录'}</p>
-      {following(task) && task.nextCheckAt && <p>下次自动核对 · {time(task.nextCheckAt, true)}</p>}
+      <p>连续读取失败 {task.checkFailures} 次。{following(task) && task.nextCheckAt ? time(task.nextCheckAt) + ' 会自动再查。' : '请稍后再查。'}</p>
     </div>}
+    <div className="ks-row ks-wrap ks-meta">
+      <ConsoleLink service={service} run={run?.runName}>查看运行记录{run?.number && ' #' + run.number}</ConsoleLink>
+      {target && workload && <ConsoleLink workload={workload}>查看当前服务</ConsoleLink>}
+      {task.reused && <span>沿用原任务</span>}
+    </div>
     {canRecheck(task) && <>
       <button className="btn btn-ghost" disabled={!!busy || !active || !online} onClick={() =>
         act('正在重新核验', async () => {
@@ -132,45 +155,6 @@ function TaskDetails({ task, batch, job }: { task: Task; batch: Batch; job?: Rel
     {canEndTracking(task) && <Resolve key={[batchId, task.started, run?.runName, run?.number].join(':')}
       task={task} batchId={batchId} />}
     <DraftPreview task={task} batch={batch} job={job} />
-    <details>
-      <summary>完整编号与证据</summary>
-      <div className="ks-stack">
-        <div className="ks-row ks-wrap ks-meta">
-          <ConsoleLink service={service}>流水线</ConsoleLink>
-          {run && <ConsoleLink service={service} run={run.runName}>#{run.number || run.runName}</ConsoleLink>}
-          {task.reused && <span>复用原运行</span>}
-          {target && workload && <ConsoleLink workload={workload}>实例状态</ConsoleLink>}
-        </div>
-        <p className="ks-meta">{time(run?.created || task.started, true)}
-          {run?.duration != null && ' · ' + Math.round(run.duration / 1000) + ' 秒'}
-          {(stage || run?.stage) && ' · ' + (stage || run?.stage)}</p>
-        <p className="ks-meta">最近核对 · {time(status.checkedAt, true)}</p>
-        {workload && <code>{workload.cluster} / {workload.namespace} / {workload.name} · {workload.uid}
-          {workload.container && ' · 容器 ' + workload.container}</code>}
-        {run && <code>运行资源 · {run.runName}{run.uid && ' · UID ' + run.uid}</code>}
-        {task.requestId && <p className="ks-meta">请求编号 · {task.requestId}</p>}
-        {(expected || checkedOutCommit || job) && <>
-          {(expected || job) && <p>{job || batch.releaseJobId ? '预期合并提交' : '预期提交'} <code>{expected || '待核验'}</code></p>}
-          {!notAccepted && <p>实际构建提交 <code>{checkedOutCommit || '待核验'}</code></p>}
-          {expected && checkedOutCommit && expected !== checkedOutCommit &&
-            <p className="ks-note ks-error">版本不一致。请核对目标分支是否有其他推送。</p>}
-        </>}
-        {task.buildStages?.length ? <p className="ks-meta">构建阶段 · {task.buildStages.join(' → ')}</p> : null}
-        {task.mode === 'deploy' && task.image && <code>推送镜像 · {task.image.ref}@{task.image.digest}</code>}
-        {task.mode === 'package' && task.images?.map((image, i) => <code key={i}>{image.ref}{image.digest ? '@' + image.digest : ' · 仅推送回执，缺少镜像摘要'}</code>)}
-        {!!task.scanStages?.length && <p className="ks-meta">检查阶段 · {task.scanStages.join(' → ')}</p>}
-        <p className="ks-meta">强制检查 · {task.mandatoryScans?.join('、') || (task.mandatoryScans ? '无' : '未记录')}
-          {task.armRequested && ' · 要求 ARM 架构证据'}</p>
-        {target && !notAccepted && <>
-          <p className="ks-meta">{status.action === 'restart' ? '重启阶段' : '部署阶段'} · {task.deployStages?.join(' → ') || '待核验'}
-            {status.deployed && !!task.deployStages?.length && ' · 已核验'}</p>
-          {status.action !== 'restart' && <p className="ks-meta">新版本实例 · {status.ready ? '已就绪'
-            : task.readinessUntil ? '正在核对' : task.ready === false ? '未就绪' : '待核验'}</p>}
-          {status.instanceCheckedAt && <p>实例核对 · {time(status.instanceCheckedAt, true)}</p>}
-          {status.ready && task.image && <code>部署时运行版本 · {task.image.ref}@{task.image.digest}</code>}
-        </>}
-      </div>
-    </details>
   </div>
 }
 
@@ -200,8 +184,7 @@ function RetryDialog({ job, close }: { job: ReleaseJob; close: () => void }) {
   const confirm = useRef<HTMLButtonElement>(null)
   return <Dialog title="确认仅重试部署" close={close} locked={!!busy}>
     <p>{job.name} · 预生产 · {job.target}</p>
-    <code>{job.serviceId}</code>
-    <code>{job.commit}</code>
+    <details><summary>核对代码版本</summary><code>{job.commit}</code></details>
     <p>重新核对原服务、权限和远端版本后部署。跳过暂存提交、合并和推送。</p>
     {!job.versionPinned && <p className="ks-note">{unpinnedWarning}</p>}
     {check.loading && <Busy>正在复查原任务与最新部署…</Busy>}
@@ -222,7 +205,7 @@ function RetryDialog({ job, close }: { job: ReleaseJob; close: () => void }) {
 
 type Entry = { id: string; started: number; batch?: Batch; job?: ReleaseJob }
 function EntryCard({ entry, selected }: { entry: Entry; selected: boolean }) {
-  const { id, job, batch, started } = entry
+  const { job, batch, started } = entry
   const tasks = batch?.tasks ?? []
   const { online, active } = useServices()
   const [retry, setRetry] = useState<ReleaseJob>()
@@ -253,27 +236,32 @@ function EntryCard({ entry, selected }: { entry: Entry; selected: boolean }) {
   }
   const sections = [...groups].sort(([a], [b]) => Number(a === '已完成') - Number(b === '已完成'))
   const pushed = job?.steps?.find(step => step.title === '合并并推送目标分支')
-  const git = pushed?.status === 'success' && isCommit(job?.commit) ? 'Git 已推送到 ' + job.target
-    : pushed?.status === 'skipped' ? 'Git 沿用已有提交' : pushed?.status === 'failed' ? 'Git 合并或推送失败' : 'Git 推送待核'
-  return <article className={'ks-card ks-stack' + (selected ? ' ks-selected' : '')} aria-current={selected || undefined}>
+  const git = pushed?.status === 'success' && isCommit(job?.commit) ? '代码已推送到 ' + job.target
+    : pushed?.status === 'skipped' ? '沿用已有代码' : pushed?.status === 'failed' ? '代码合并或推送失败' : ''
+  const single = tasks.length === 1 ? tasks[0] : undefined
+  const title = job?.name || (single && (service?.alias || service?.pipeline)) || batchTitle(batch!)
+  const action = job ? '一键预发布' : batchTitle(batch!).replace('独立测试', '测试').replace('镜像构建', '打包')
+  const label = problem ? '暂时查不到进度' : single && status && checked === status.phase ? taskLabel(single, status)
+    : checked === 'unverified' ? '结果待确认' : checked === 'unknown' ? '提交结果待确认'
+    : checked === 'success' && job ? '部署成功' : undefined
+  return <article data-task-id={entry.id} className={'ks-card ks-stack' + (selected ? ' ks-selected' : '')} aria-current={selected || undefined}>
     <button ref={ref} className="ks-row ks-summary" aria-expanded={open} onClick={() => setOpen(!open)}>
       <div className="ks-identity">
-        <span className="ks-title">{job ? '一键预发布' : batchTitle(batch!)}{tasks.length > 1 && ' · ' + tasks.length + ' 项'}</span>
-        <span className="ks-meta">{time(started)} · {job?.name || (service && service.projectId + ' / ' + service.pipeline)}</span>
+        <span className="ks-title">{title}{tasks.length > 1 && ' · ' + tasks.length + ' 项'}</span>
+        <span className="ks-meta">{time(started)}{(job || single) && ' · ' + action}</span>
+        {(single || job) && <span>分支 <bdi className="ks-branch">{single?.branch || job?.target}</bdi></span>}
       </div>
-      <Status value={problem ? 'unknown' : checked}>{problem ? '跟踪异常' :
-        checked === status?.phase ? status.label : undefined}</Status><Icon name="arrow" />
+      <Status value={problem ? 'unknown' : checked}>{label}</Status><Icon name="arrow" />
     </button>
-    {job && <p style={{ overflowWrap: 'anywhere' }}>{git}{job.commit && <code> · {job.commit}</code>}</p>}
-    {!!groups.size && <p className="ks-meta">{sections.map(([name, rows]) => name + ' ' + rows.length + ' 项').join(' · ')}</p>}
+    {tasks.length > 1 && <p className="ks-meta">{sections.map(([name, rows]) => name + ' ' + rows.length + ' 项').join(' · ')}</p>}
     {open && <>
       {job && <>
         {!batch && hasReleaseProof(job) && job.proof && <>
-          <p>已归档 · 原运行 #{job.proof.number} · {job.proof.runName} · 实例已就绪</p>
-          <code>{job.proof.image.ref}@{job.proof.image.digest}</code>
+          <p>已归档 · 部署后服务运行正常</p>
         </>}
-        <ErrorNote error={job.error} />
-        {job.status === 'success' && checked === 'unverified' && <p className="ks-note">缺少完整的部署或版本记录，结果待核验。</p>}
+        {git && <p>{git}</p>}
+        <ErrorNote error={releaseError(job.error)} />
+        {job.status === 'success' && checked === 'unverified' && <p className="ks-note">暂时无法确认这次部署是否成功。</p>}
       </>}
       {sections.flatMap(([, rows]) => rows).map(task => <TaskDetails key={task.service.id} task={task} batch={batch!} job={job} />)}
       {batch && <BatchVerification batch={batch} />}
@@ -282,24 +270,17 @@ function EntryCard({ entry, selected }: { entry: Entry; selected: boolean }) {
         <button className="btn btn-ghost" disabled={!online || !active} onClick={() => setRetry(job)}>仅重试部署</button>
         {retry && <RetryDialog job={retry} close={() => setRetry(undefined)} />}
       </>}
-      <details>
-        <summary>任务编号与{job ? '一键发布步骤' : '批次时间'}</summary>
-        <p className="ks-meta">任务编号 · {id}</p>
-        <p className="ks-meta">开始 {time(started, true)}{finished && ' · 结束 ' + time(finished, true)}</p>
-        {job && <>
-          <p>{service ? serviceName(service) : job.serviceId}</p>
-          <code>{job.branch} → {job.target}</code>
-          {job.sourceCommit && <p>功能提交 <code>{job.sourceCommit}</code></p>}
-          {job.commit && <p>合并提交 <code>{job.commit}</code></p>}
-          {job.batchId && <p className="ks-meta">部署批次 · {job.batchId}</p>}
+      {finished && <p className="ks-meta">结束于 {time(finished, true)}</p>}
+      {job && <details>
+          <summary>一键发布步骤</summary>
+          <p>从 {job.branch} 合并到 {job.target}</p>
           <ol className="ks-steps">{job.steps?.map((step, index) => <li key={index}>
-            <div className="ks-row ks-wrap"><Status value={step.status} /><strong>{step.title}</strong>
+            <div className="ks-row ks-wrap"><Status value={step.status} /><strong>{step.title === '核对新版本实例就绪' ? '检查服务是否正常'
+                : step.title === '核对实际构建提交' ? '核对打包的代码版本' : step.title}</strong>
               {step.at && <span className="ks-meta ks-right">{time(step.at, true)}</span>}
             </div>
-            {step.note && <p className="ks-meta">{step.note}</p>}
           </li>)}</ol>
-        </>}
-      </details>
+      </details>}
     </>}
   </article>
 }
@@ -330,7 +311,8 @@ function matches(entry: Entry, filter: Filter) {
     if (filter.state === 'active' && job?.status !== 'running' && task && !following(task)) return false
     if (filter.state === 'attention' && task && !task.manualOnly && !task.trackingError &&
         !needsHelp(taskStatus(task, batch, job).phase) && !(job && needsHelp(outcome(batch, job)))) return false
-    if (filter.project && ![task?.service.projectId, task?.service.project, job?.serviceId?.split(':')[1]]
+    if (filter.project && ![task?.service.alias, task?.service.pipeline, task?.branch, job?.name, job?.branch,
+      job?.target, task?.service.projectId, task?.service.project, job?.serviceId?.split(':')[1]]
       .some(field => includes(field, filter.project))) return false
     if (filter.commit && ![job?.sourceCommit, job?.commit, task?.expectedCommit, task?.checkedOutCommit]
       .some(field => includes(field, filter.commit))) return false
@@ -342,6 +324,8 @@ function matches(entry: Entry, filter: Filter) {
 export function Runs({ selected }: { selected: string }) {
   const { catalog, releases } = useServices()
   const [filter, set] = useState(initial)
+  const [more, showMore] = useState(false)
+  const applied = [filter.environment, filter.state, filter.commit, filter.request].filter(Boolean).length
   const { batches } = catalog
   const jobs = releases?.jobs ?? []
   const linked = new Set(jobs.map(j => j.batchId))
@@ -356,40 +340,44 @@ export function Runs({ selected }: { selected: string }) {
   const active = entries.filter(underway)
   const history = entries.filter(e => !underway(e))
   return <div className="ks-stack">
-    <p className="ks-meta">关闭侧栏后任务继续。受理不明时只回查原任务。</p>
     <section aria-label="运行筛选" className="ks-stack">
       <div className="ks-row ks-wrap">
-        <input className="field-input ks-flex" aria-label="筛选项目" placeholder="项目名称或编号"
+        <input className="field-input ks-flex" aria-label="筛选项目" placeholder="搜索服务、项目或分支"
           value={filter.project} onChange={e => set({ ...filter, project: e.target.value })} />
-        <select className="field-input ks-flex" aria-label="筛选环境" value={filter.environment}
-          onChange={e => set({ ...filter, environment: e.target.value })}>
-          <option value="">全部环境</option><option value="test">测试</option>
-          <option value="pre">预生产</option><option value="package">生产打包</option>
-        </select>
+        <button className="ks-text" aria-expanded={more} onClick={() => showMore(!more)}>
+          {more ? '收起筛选' : '更多筛选'}{applied > 0 && ' · ' + applied}
+        </button>
       </div>
-      <div className="ks-row">
-        <input className="field-input" aria-label="筛选提交号" placeholder="提交号" value={filter.commit}
-          onChange={e => set({ ...filter, commit: e.target.value })} />
-        <input className="field-input" aria-label="筛选请求号" placeholder="请求号" value={filter.request}
-          onChange={e => set({ ...filter, request: e.target.value })} />
-      </div>
-      <div className="ks-row ks-wrap">
-        <select className="field-input ks-flex" aria-label="筛选运行状态" value={filter.state}
-          onChange={e => set({ ...filter, state: e.target.value })}>
-          <option value="">全部状态</option><option value="active">仅进行中</option><option value="attention">仅需处理</option>
-        </select>
-        <button className="ks-text" onClick={() => set(initial)}>清空筛选</button>
-      </div>
+      {more && <>
+        <div className="ks-row ks-wrap">
+          <select className="field-input ks-flex" aria-label="筛选环境" value={filter.environment}
+            onChange={e => set({ ...filter, environment: e.target.value })}>
+            <option value="">全部环境</option><option value="test">测试</option>
+            <option value="pre">预生产</option><option value="package">生产打包</option>
+          </select>
+          <select className="field-input ks-flex" aria-label="筛选运行状态" value={filter.state}
+            onChange={e => set({ ...filter, state: e.target.value })}>
+            <option value="">全部状态</option><option value="active">仅进行中</option><option value="attention">仅需处理</option>
+          </select>
+        </div>
+        <div className="ks-row">
+          <input className="field-input" aria-label="筛选提交号" placeholder="提交号" value={filter.commit}
+            onChange={e => set({ ...filter, commit: e.target.value })} />
+          <input className="field-input" aria-label="筛选请求号" placeholder="请求号" value={filter.request}
+            onChange={e => set({ ...filter, request: e.target.value })} />
+          <button className="ks-text" onClick={() => set(initial)}>清空筛选</button>
+        </div>
+      </>}
       {!!all.length && !entries.length && <p role="status">没有符合筛选条件的任务。</p>}
       {Object.values(filter).some(Boolean) && entries.some(e => (e.batch?.tasks.length ?? 0) > 1) &&
         <p className="ks-meta">命中任一项时显示完整批次，含已完成的服务。</p>}
     </section>
-    {selected && !all.some(e => e.id === chosen) && <p className="ks-note">暂未找到任务 {selected}，可能尚未同步或记录已过期。请刷新核对。</p>}
+    {selected && !all.some(e => e.id === chosen) && <p className="ks-note">暂未找到该任务，可能尚未同步或记录已过期。请刷新核对。</p>}
     {([['进行中', active], ['历史记录', history]] as const).map(([label, group]) =>
       <section key={label} className="ks-stack">
         <h2>{label} · {group.length}</h2>
         {group.length ? group.map(entry => <EntryCard key={entry.id + String(entry.id === chosen)}
-          entry={entry} selected={chosen === entry.id} />) : <p className="list-empty">暂无{label}{label === '进行中' && '任务'}</p>}
+          entry={entry} selected={chosen === entry.id} />) : label === '历史记录' && <p className="list-empty">暂无历史记录</p>}
       </section>)}
   </div>
 }

@@ -75,7 +75,7 @@ test('320 像素宽度键盘打开只读差异，单独试合并，正式发布�
   await button('影响清单').focus()
   await page.keyboard.press('Enter')
   const modal = page.getByRole('dialog')
-  await expect(modal).toContainText('本地超前 2')
+  await expect(modal).toContainText('本地有 2 次提交尚未推送')
   await expect(modal).toContainText('尚未试合并')
   await expect(modal).toContainText('路径仅作线索')
   await button('隔离试合并').click()
@@ -132,7 +132,7 @@ test('正常免确认只传一次令牌，旧模板即使返回免确认也显�
   await expect(button('影响清单')).toBeVisible()
   await page.evaluate(() => { f.options = { supportsPin: false, versionMode: 'branch' }; render('start') })
   await expect(button('确认预发布')).toBeEnabled()
-  await expect(page.getByRole('dialog')).toContainText('按分支构建')
+  await expect(page.getByRole('dialog')).toContainText('按分支打包')
   assert.deepEqual(await page.evaluate(() => f.calls.filter(c => c.ks === 'release.start').map(c => c.payload)), [{ token: 'once' }])
 }))
 

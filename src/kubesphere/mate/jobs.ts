@@ -169,6 +169,7 @@ async function submitOne({ id: batch, releaseJobId }: Batch, task: Task, input: 
       requestId: task.requestId,
       verifyOnly: input.verifyOnly,
       requirePin: input.requirePin,
+      buildOnly: input.buildOnly, settings: input.settings,
     }, undefined, { retry, expected: account, deadline })
     const { preview, template, previous } = fresh
     if (!input.accountKey) throw new KsError('缺少确认时的登录会话，请重新预览', 409)
@@ -337,7 +338,7 @@ export async function submit(previews: Preview[], releaseJobId?: string, retry?:
       (p.versionPinned && !p.supportsPin) || p.versionMode !== (p.versionPinned ? 'pinned' : 'branch') ||
       !options ||
       (mode === 'package'
-        ? branch !== 'release' || options.pre || options.test
+        ? (!p.buildOnly && branch !== 'release') || options.pre || options.test
         : options.pre === options.test)
     )
       throw new KsError('部署目标或构建参数无效，请重新预览', 400)

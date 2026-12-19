@@ -54,7 +54,7 @@ async function clickNotice(page, app, id, job) {
 async function checkSelection(page, id) {
   const card = selected(page)
   await expect(card).toHaveCount(1)
-  await contains(card, '任务编号 · ' + id)
+  await expect(card).toHaveAttribute('data-task-id', id)
   await expect(card.locator('.ks-summary')).toHaveAttribute('aria-expanded', 'true')
   await expect(card.locator('.ks-summary')).toBeFocused()
   await expect(serviceScript(page)).toHaveCount(1)
@@ -87,8 +87,9 @@ async function associate(page, api, git, server, automatic = false) {
   await expect(serviceScript(page)).toHaveCount(1)
   server.login = false
   await click(view, '刷新')
-  await contains(view, '已连接', api.project, api.other)
-  const card = view.locator('article').filter({ hasText: api.project })
+  await contains(view, '已连接')
+  await expect(view.locator('article[data-project-id="' + api.other + '"]')).toBeVisible()
+  const card = view.locator('article[data-project-id="' + api.project + '"]')
   await card.getByRole('button', { name: /^收藏 / }).click()
   await expect(card.getByRole('button', { name: /^取消收藏 / })).toBeVisible()
   await click(view, '我的收藏')
@@ -127,11 +128,13 @@ async function associate(page, api, git, server, automatic = false) {
 
 async function prepare(page, api, git, staged, ahead, { workingFiles = 1, automatic = false } = {}) {
   await click(panel(page), automatic ? '一键预发布 · 正常免确认' : '一键预发布')
-  await contains(dialog(page), '离线接口 · 预生产', api.project, 'api-java', git.branch + ' → origin/' + git.target,
-    '已暂存 ' + staged, '未暂存 ' + workingFiles, '未跟踪 ' + workingFiles, '本地超前 ' + ahead,
+  await contains(dialog(page), '离线接口 · 预生产', 'api-java', git.branch + ' → origin/' + git.target,
+    staged ? '已暂存 ' + staged : '没有暂存文件',
     '本地当前提交 ' + await git.git('rev-parse', 'HEAD'), '远端目标提交 ' + await git.tip(),
-    'Sonar 代码检查 · 开', '确认有效至', '后续部署失败不会撤销')
-  await contains(dialog(page), api.cluster + '/ai/deployments/api-java', '容器 app', 'registry.invalid/ai/api-java:SNAPSHOT-$BUILD_NUMBER')
+    '确认有效至', '后续部署失败不会撤销')
+  if (ahead) await contains(dialog(page), '还没推送的 ' + ahead + ' 次提交')
+  if (workingFiles) await contains(dialog(page), '未暂存 ' + workingFiles, '新文件 ' + workingFiles)
+  await expect(dialog(page)).not.toContainText(/容器 app|registry\.invalid|镜像|实例就绪/)
   if (staged) await contains(dialog(page), 'partial', '推送功能分支')
 }
 
@@ -180,15 +183,14 @@ async function checkDeployment(app, api, job, commit, source) {
 async function checkCenter(page, job, requestId) {
   await checkSelection(page, job.id)
   const card = selected(page)
-  await contains(card, job.batchId, '预期合并提交 ' + job.commit, '实际构建提交 ' + job.commit,
-    '检查阶段 · 代码分析', '请求编号 · ' + requestId, '平台已受理', '发布阶段已执行',
-    '容器 app', '部署时运行版本 · ' + job.proof.image.ref + '@' + job.proof.image.digest,
-    '部署阶段 · 发布到预生产环境 · 已核验', '新版本实例 · 已就绪')
-  await expect(card.locator('.ks-summary .ks-status')).toHaveText('成功')
+  await contains(card, job.target, '部署后服务运行正常', '查看运行记录 #' + job.proof.number)
+  await expect(card).not.toContainText(/sha256:|镜像|容器|实例|UID/)
+  await expect(card).not.toContainText(requestId)
+  await expect(card.locator('.ks-summary .ks-status')).toHaveText('部署成功')
   await card.locator('.ks-summary').click()
   await expect(card.locator('.ks-summary')).toHaveAttribute('aria-expanded', 'false')
   await card.locator('.ks-summary').click()
-  await contains(card, job.id, job.batchId)
+  await contains(card, job.target, '部署成功')
 }
 
 // 按实际发出的参数和平台记录独立计算，防止两端同时漏签提交号或把动态请求号计入签名。
@@ -313,7 +315,7 @@ test('A01、A02、A04–A11 · 离线 Chromium 真实扩展 → 原生 Git → �
     assert.equal(binding.target, git.target)
     assert.deepEqual(mate.services.filter(s => s.favorite).map(s => s.id), [api.serviceId])
     await prepare(page, api, git, 0, 1)
-    await contains(dialog(page), '合并后锁定完整提交号，构建前核对版本')
+    await contains(dialog(page), '将使用合并后的版本')
     const tickets = () => page.evaluate(async () => (await chrome.storage.session.get('ks.pre.tickets'))['ks.pre.tickets'])
     const pendingTickets = await tickets()
     assert.equal(pendingTickets.length, 1)
@@ -331,7 +333,7 @@ test('A01、A02、A04–A11 · 离线 Chromium 真实扩展 → 原生 Git → �
     assert.equal(server.posts.length, 0)
     assert.deepEqual(await git.pushes(), [])
     await click(dialog(page), '确认预发布')
-    await contains(panel(page), '任务编号')
+    await expect(selected(page)).toBeVisible()
     assert.deepEqual(await tickets(), [])
     await page.close()
     const first = await finished(app, 1, 'success')
@@ -382,7 +384,7 @@ test('A01、A02、A04–A11 · 离线 Chromium 真实扩展 → 原生 Git → �
 
     await click(panel(page), '我的收藏')
     await prepare(page, api, git, 1, 1)
-    await contains(dialog(page), 'staged-git-sync-commit')
+    await contains(dialog(page), '将提交已暂存的改动')
     await git.continueEditing()
     server.phase = 'Failed'
     await click(dialog(page), '确认预发布')
@@ -393,7 +395,7 @@ test('A01、A02、A04–A11 · 离线 Chromium 真实扩展 → 原生 Git → �
     assert.deepEqual([failedTask.phase, failedTask.stage, failedTask.deployed, failedTask.retrySafe],
       ['failed', '编译上传镜像', false, true])
     assert.deepEqual(failedTask.deployStages, ['发布到预生产环境'])
-    await contains(panel(page), failure.error, '部署阶段 · 发布到预生产环境', '仅重试部署')
+    await contains(panel(page), '打包失败', '本次没有部署服务', '仅重试部署')
     const source = await git.tip(git.branch)
     const merged = await git.tip()
     assert.equal(await git.git('rev-parse', 'HEAD'), source)
@@ -511,9 +513,10 @@ test('A01、A02、A04–A11 · 离线 Chromium 真实扩展 → 原生 Git → �
     assert.equal(mismatch.canRetry, false)
     assert.match(mismatch.error, /实际构建提交与预期版本不一致/)
     const latest = selected(page)
-    await contains(latest, mismatch.id, '版本不一致')
-    await expect(latest.locator('.ks-summary .ks-status')).toHaveText('结果待核验')
-    await contains(latest, '预期合并提交 ' + merged, '实际构建提交 ' + target, '新版本实例 · 待核验')
+    await expect(latest).toHaveAttribute('data-task-id', mismatch.id)
+    await contains(latest, '版本不一致')
+    await expect(latest.locator('.ks-summary .ks-status')).toHaveText('结果待确认')
+    await expect(latest).not.toContainText(/新版本实例|实际构建提交/)
     await expect(latest.getByRole('button', { name: '仅重试部署' })).toHaveCount(0)
     await click(dialog(second), '重新部署此版本')
     await contains(dialog(second), '已有更新的运行记录')
@@ -600,7 +603,7 @@ test('A04、A06、A09、A10 · 换账号重确认，发布中断或发布后失�
     await contains(panel(page), '当前账号没有此项目的访问或运行权限')
     await page.goto(app.url + runRoute(changed.id))
     await page.reload()
-    await contains(panel(page), '历史记录 · 0', '暂未找到任务 ' + changed.id)
+    await contains(panel(page), '历史记录 · 0', '暂未找到该任务')
     assert.deepEqual((await app.trace()).notices, [])
     await expect(panel(page)).not.toContainText(changed.error)
     await expect(selected(page)).toHaveCount(0)
@@ -613,7 +616,8 @@ test('A04、A06、A09、A10 · 换账号重确认，发布中断或发布后失�
     account = 'fixture-user-one'
     await page.goto(app.url + runRoute(changed.id))
     await page.reload()
-    await contains(selected(page), changed.id, changed.error)
+    await expect(selected(page)).toHaveAttribute('data-task-id', changed.id)
+    await contains(selected(page), changed.error)
     const again = await partitions(page)
     assert.equal(again('connection').accountSubject, again('jobs.order')[0][1])
 
@@ -643,26 +647,28 @@ test('A04、A06、A09、A10 · 换账号重确认，发布中断或发布后失�
       assert.equal(job.canRetry, false)
       assert.equal(server.posts.length, i)
       const card = selected(page)
-      await contains(card, job.id, stage, i === 1 ? '无法确认发布阶段是否已生效' : '发布阶段已成功')
-      await expect(card.locator('.ks-summary .ks-status')).toHaveText(i === 1 ? '结果待核验' : '失败')
+      await expect(card).toHaveAttribute('data-task-id', job.id)
+      await contains(card, i === 1 ? '暂时无法确认这次部署是否成功' : '已部署，但后续步骤失败')
+      await expect(card.locator('.ks-summary .ks-status')).toHaveText(i === 1 ? '结果待确认' : '后续步骤失败')
       await expect.poll(async () => (await app.trace()).notices.find(n => n.id === 'ks-run-' + batch.id)?.title)
         .toBe('一键预发布 · ' + (i === 1 ? '结果待核验' : '失败'))
       await expect(card.getByRole('button', { name: '仅重试部署' })).toHaveCount(0)
       assert.doesNotMatch(JSON.stringify(state), /fixture-user-|_snapshot|do-not-store|private-script/)
     }
-    // 已有批次和本地任务时切换工作区，重入须重查身份，不沿用先前的服务或运行。
+    // 在其他工作区收到平台换号通知，重入不能沿用先前的服务或运行。
     const dock = page.locator('.workspace-dock-item')
     const view = panel(page)
     const old = (await app.storage()).ksRelease.jobs[0]
     await dock.first().click()
     account = 'fixture-user-two'
+    await page.evaluate(() => chrome.runtime.sendMessage({ ks:'observe', payload:{request:{action:'identity'}} }))
     await dock.last().click()
     await contains(view, '历史记录 · 0')
     await expect(view.getByRole('article')).toHaveCount(0)
     await expect(view).not.toContainText(old.commit)
     await click(view, '全部服务')
-    await contains(view.getByRole('article').filter({ hasText: api.other }), 'api-java')
-    await expect(view.getByRole('article').filter({ hasText: api.project })).toHaveCount(0)
+    await contains(view.locator('article[data-project-id="' + api.other + '"]'), '服务状态')
+    await expect(view.locator('article[data-project-id="' + api.project + '"]')).toHaveCount(0)
     await expect(view.getByRole('button', { name: /^一键预发布/ })).toHaveCount(0)
     await expect(serviceScript(page)).toHaveCount(1)
     const hidden = await partitions(page)
@@ -673,11 +679,11 @@ test('A04、A06、A09、A10 · 换账号重确认，发布中断或发布后失�
     account = ''
     await click(view, '刷新')
     await contains(view, '账号或会话信息不完整，仅可查看', '打开 KubeSphere 控制台')
-    await contains(view.getByRole('article').filter({ hasText: api.project }), 'api-java')
-    await expect(view.getByRole('button', { name: /一键预发布|关联项目|预生产部署|生产打包/ })).toHaveCount(0)
+    await contains(view.locator('article[data-project-id="' + api.project + '"]'), '服务状态')
+    await expect(view.getByRole('button', { name: /一键预发布|关联项目|^运行$|生产打包/ })).toHaveCount(0)
     account = 'fixture-user-one'
     await click(view, '刷新')
-    await contains(view.getByRole('article').filter({ hasText: api.project }), '一键预发布')
+    await contains(view.locator('article[data-project-id="' + api.project + '"]'), '一键预发布')
     await click(view, '运行中心')
     await contains(view, '历史记录 · 3')
     assert.equal(server.posts.length, 2)
@@ -735,7 +741,8 @@ test('P0-01、P1-04 · 旧平台必须确认一键与重试，回执丢失后只
     assert.equal(failed.commit, commit)
     const pushes = [git.prior + ' ' + commit + ' refs/heads/' + git.target]
     assert.deepEqual(await git.pushes(), pushes)
-    await contains(selected(page), failed.id, '仅重试部署')
+    await expect(selected(page)).toHaveAttribute('data-task-id', failed.id)
+    await contains(selected(page), '仅重试部署')
     for (const action of ['取消', '确认重试部署']) {
       await click(selected(page), '仅重试部署')
       await contains(form, commit, git.target, '流水线无法锁定提交', '排队时分支可能更新', '跳过暂存提交、合并和推送')
@@ -779,7 +786,8 @@ test('P0-01、P1-04 · 旧平台必须确认一键与重试，回执丢失后只
     await click(view, '刷新')
     const result = await finished(app, 2, 'success')
     await checkDeployment(app, api, result, commit, git.ahead)
-    await contains(card, result.id, '实际构建提交 ' + commit, '新版本实例 · 已就绪')
+    await expect(card).toHaveAttribute('data-task-id', result.id)
+    await contains(card, '部署后服务运行正常')
     const trace = await app.trace()
     assert.deepEqual(trace.messages.filter(m => m.ks === 'release.retry').map(m => [m.jobId, m.keys]),
       [[failed.id, ['expectedSubject', 'expectedEpoch', 'jobId', 'confirmUnpinned']]])
@@ -833,7 +841,8 @@ test('P0-01、P0-02、P1-03、P1-05 · 复查权限与签名，排队换版拦�
     await click(form, '确认预发布')
     const changed = await finished(app, 1, 'failed')
     assert.match(changed.error, /合并前后发布目标或流水线策略已变化/)
-    await contains(selected(page), changed.id, changed.error)
+    await expect(selected(page)).toHaveAttribute('data-task-id', changed.id)
+    await contains(selected(page), changed.error)
     scan.default_value = true
     await click(view, '我的收藏')
     await prepare(page, api, git, 0, 1)
@@ -864,7 +873,8 @@ test('P0-01、P0-02、P1-03、P1-05 · 复查权限与签名，排队换版拦�
     const skipped = (await app.storage()).mate.batches[0].tasks[0]
     assert.deepEqual([skipped.stage, skipped.deployed, skipped.image, skipped.ready],
       ['检出并核对提交', false, undefined, undefined])
-    await contains(selected(page), failed.id, '检出并核对提交', '仅重试部署')
+    await expect(selected(page)).toHaveAttribute('data-task-id', failed.id)
+    await contains(selected(page), '分支上的代码已变化', '仅重试部署')
     const pushes = [git.prior + ' ' + failed.commit + ' refs/heads/' + git.target]
     assert.deepEqual(await git.pushes(), pushes)
 
@@ -873,24 +883,25 @@ test('P0-01、P0-02、P1-03、P1-05 · 复查权限与签名，排队换版拦�
     await expect(form.getByRole('button', { name: '确认重试部署' })).toBeEnabled()
     const other = await app.open('#service-runs')
     await click(panel(other), '我的收藏')
-    await click(panel(other), '预生产部署')
+    await click(panel(other), '运行')
     const normal = dialog(other)
-    await contains(normal, '预览有效至', 'Sonar 代码检查 · 开', '检查阶段 · 代码分析',
-      '更新镜像 · 容器 app', '对象 UID · dep-' + api.cluster + '-ai', '模板支持指定提交', '按分支取代码，排队期间分支可能变化')
-    await normal.getByLabel('构建分支').fill(git.branch)
-    await normal.getByLabel('Sonar 代码检查').selectOption('false')
-    await click(normal, '重新预览')
-    await contains(normal, '预览有效至', 'Sonar 代码检查 · 关', 'ai/api · ' + git.branch)
-    await expect(normal).not.toContainText('检查阶段 · 代码分析')
+    const branch = normal.getByRole('combobox', { name: 'BRANCH' })
+    await branch.fill(git.branch)
+    await branch.press('Enter')
+    await normal.locator('[data-field=INSTALLTEST]').getByText('False').click()
+    await normal.locator('[data-field=check-code]').getByText('False').click()
+    await expect(branch).toHaveValue(git.branch)
+    await contains(normal, '部署到预生产')
     const tickets = await other.evaluate(() => chrome.storage.session.get(null))
     assert.doesNotMatch(JSON.stringify(tickets), /"token"|_snapshot|private-script|jenkinsfile|do-not-store/)
     const plans = Object.keys(tickets).filter(k => k.startsWith('ks.plan.'))
-    assert.equal(plans.length, 2)
+    assert.equal(plans.length, 0)
     await expect(form.getByRole('button', { name: '确认重试部署' })).toBeEnabled()
-    await click(normal, '确认部署')
-    await contains(selected(other), '实际构建提交 ' + git.start, '新版本实例 · 已就绪')
+    await click(normal, '确定')
+    await contains(selected(other), git.branch, '部署后服务运行正常')
     await expect(form).toHaveCount(0)
-    await contains(selected(page), failed.id, '检出并核对提交')
+    await expect(selected(page)).toHaveAttribute('data-task-id', failed.id)
+    await contains(selected(page), '分支上的代码已变化')
     await expect(selected(page).getByRole('button', { name: '仅重试部署' })).toHaveCount(0)
     const { mate, ksRelease } = await app.storage()
     assert.equal(ksRelease.jobs.length, 3)
@@ -911,7 +922,7 @@ test('P0-01、P0-02、P1-03、P1-05 · 复查权限与签名，排队换版拦�
     assert.notEqual(params.IDT_REQUEST_ID, skipped.requestId)
     assert.equal(task.signature, signature(params, server.runs[0], task.configuration))
     const after = await other.evaluate(() => chrome.storage.session.get(null))
-    assert.equal(plans.filter(k => Object.hasOwn(after, k)).length, 1)
+    assert.equal(Object.keys(after).filter(k => k.startsWith('ks.plan.')).length, 0)
     const trace = await app.trace()
     assert.deepEqual(trace.messages.filter(m => m.ks === 'submit').map(m => m.keys), [['token']])
     assert.deepEqual(trace.messages.filter(m => m.ks === 'release.retry'), [])
@@ -969,10 +980,10 @@ for (const round of [1, 2]) test('P2-04、P3-04 · 第 ' + round + ' 轮查重�
       .toBe(round === 1 ? '一键预发布失败' : '一键预发布 · 失败')
     const verify = async () => {
       const card = selected(page)
-      await contains(card, job.id, '未发送重试请求')
-      await expect(card.locator('.ks-summary .ks-status')).toHaveText('失败')
-      await expect(card).not.toContainText('待核验')
-      if (round === 2) await expect(card.locator('.ks-divider .ks-status')).toHaveText('失败')
+      await expect(card).toHaveAttribute('data-task-id', job.id)
+      await contains(card, '未发送重试请求')
+      await expect(card.locator('.ks-summary .ks-status')).toHaveText(round === 1 ? '失败' : '未提交')
+      await expect(card).not.toContainText('结果待确认')
       await expect(panel(page).getByRole('button', { name: '仅重试部署' })).toHaveCount(0)
     }
     await verify()
@@ -1035,7 +1046,8 @@ test('P1-04、P1-07 · 冲突回执只按请求号找回原运行，手工重核
     assert.equal(task.checkedOutCommit, git.prior)
     assert.equal(job.canRetry, false)
     const card = selected(page)
-    await contains(card, job.id, '版本不一致', '实际构建提交 ' + git.prior, task.requestId,
+    await expect(card).toHaveAttribute('data-task-id', job.id)
+    await contains(card, '版本不一致', '查看运行记录 #' + task.run.number,
       '重新核验原运行', '只查询原运行，不会重新部署或推送')
     await expect(card).not.toContainText(unrelated)
     await expect(card.getByRole('button', { name: '仅重试部署' })).toHaveCount(0)
@@ -1043,8 +1055,9 @@ test('P1-04、P1-07 · 冲突回执只按请求号找回原运行，手工重核
     const since = server.requests.length
     server.commit = await git.tip()
     await click(card, '重新核验原运行')
-    await expect(card.locator('.ks-summary .ks-status')).toHaveText('成功', { timeout: 12000 })
-    await contains(card, job.id, job.batchId, '实际构建提交 ' + job.commit, '新版本实例 · 已就绪')
+    await expect(card.locator('.ks-summary .ks-status')).toHaveText('部署成功', { timeout: 12000 })
+    await expect(card).toHaveAttribute('data-task-id', job.id)
+    await contains(card, job.target, '部署后服务运行正常')
     await expect(card.getByRole('button', { name: '重新核验原运行' })).toHaveCount(0)
     const current = await finished(app, 1, 'success')
     assert.equal(current.id, job.id)

@@ -78,6 +78,8 @@ function fakeChrome(id) {
         if (ks === 'latest') return ok(null)
         if (['read', 'sync', 'poll'].includes(ks)) return ok(store)
         if (ks === 'release.read') return ok({ jobs: [], bindings: [], confirm: true, settingsRevision: 3 })
+        if (ks === 'parameters') return ok([{ id: service.id, version: 'f'.repeat(64), mandatory: [],
+          fields: [{ name:'BRANCH', kind:'string', value:'develop' }] }])
         if (ks === 'preview') {
           if (p.expectedSubject !== store.accountSubject || p.expectedEpoch !== store.accountEpoch)
             return { ok: false, error: '账号已变化' }
@@ -147,7 +149,7 @@ test('同窗端口重连、按需加载、手选与脱敏，普通预览绑定�
   await page.getByLabel('系统', { exact: true }).selectOption('AI平台')
   await page.getByLabel('服务环境', { exact: true }).filter({ visible: true }).last().selectOption('pre')
   await page.getByLabel('选择服务查看详情').selectOption('learnking-pre:learn:api')
-  await expect(page.getByRole('dialog')).toContainText('学院 / learn / api')
+  await expect(page.getByRole('dialog').locator('.ks-facts dt')).toHaveText(['服务状态', '部署分支', '最近部署'])
   await page.keyboard.press('Escape')
   await button(page, '关闭查询').click()
   await expect(service(page)).toBeFocused()
@@ -156,11 +158,12 @@ test('同窗端口重连、按需加载、手选与脱敏，普通预览绑定�
   await expect(service(page)).toHaveValue('')
   await expect(page.locator('#panel-service')).not.toContainText('SECRET')
   await button(page, '关闭查询').click()
-  await button(page, '预生产部署').click()
+  await button(page, '运行').click()
+  await page.getByText('原页验证提醒').click()
   await page.getByLabel('完成后提醒我验证').check()
-  await expect(button(page, '确认部署')).toBeDisabled()
+  await expect(button(page, '确定')).toBeDisabled()
   await page.getByLabel('选择原页请求与本批服务').selectOption('0')
-  await button(page, '确认部署').click()
+  await button(page, '确定').click()
   await expect(page.getByRole('region', { name: '原页验证' })).toBeVisible()
   const back = button(page, '返回原页验证')
   await expect(back).toBeDisabled()
@@ -168,7 +171,9 @@ test('同窗端口重连、按需加载、手选与脱敏，普通预览绑定�
   await back.click()
   await button(page, '人工确认通过').click()
   await expect(page.getByText(/人工确认通过 /)).toBeVisible()
-  await expect(page.getByText(/部署时运行版本/)).toContainText('待核验')
+  const original = page.getByRole('region', { name: '原页验证' })
+  await expect(original).toContainText('待确认')
+  await expect(original).not.toContainText(/镜像|实例|sha256:|部署成功/)
   const messages = await calls(page)
   assert.deepEqual(messages.filter(m => m.ks === 'submit'), [{ ks: 'submit', payload: { token: 'verified' } }])
   assert.deepEqual(messages.find(m => m.lookup === 'bind'), {
@@ -193,9 +198,9 @@ test('同账号失焦保留草稿与选择，切号、同号换代及迟到响�
     fixture.hold = true
     window.dispatchEvent(new Event('focus'))
   })
-  await page.waitForFunction(() => fixture.release)
-  await expect(service(page)).toBeHidden()
-  await page.evaluate(() => { fixture.hold = false; fixture.release() })
+  await expect(service(page)).toBeVisible()
+  assert.equal(await page.evaluate(() => typeof fixture.release), 'undefined')
+  await page.evaluate(() => { fixture.hold = false })
   await expect(service(page)).toHaveValue('课程')
   await expect(page.getByRole('checkbox', { name: /选择 课程/ })).toBeChecked()
   await page.evaluate(() => {
@@ -207,7 +212,7 @@ test('同账号失焦保留草稿与选择，切号、同号换代及迟到响�
   await page.evaluate(() => {
     fixture.hold = true
     delete fixture.release
-    window.dispatchEvent(new Event('focus'))
+    fixture.changes.fire({ 'ks.connection': { newValue: { ...fixture.store, accountEpoch:'pending' } } }, 'local')
   })
   await page.waitForFunction(() => fixture.release)
   await page.evaluate(() => {
@@ -216,6 +221,7 @@ test('同账号失焦保留草稿与选择，切号、同号换代及迟到响�
     fixture.store.accountSubject = 'd'.repeat(64)
     fixture.store.accountEpoch = 'epoch-3'
     fixture.service.alias = '新账号服务'
+    fixture.changes.fire({ 'ks.connection': {newValue:fixture.store} }, 'local')
     window.dispatchEvent(new Event('focus'))
     fixture.release()
   })
@@ -238,9 +244,9 @@ test('候选不预选，过期即时清除，缺少代次只能查看', async t 
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByText(/school.invalid/)).toHaveCount(0)
   await expect(page.getByText(/请求已失效/)).toBeVisible()
-  await page.evaluate(() => { delete fixture.store.accountEpoch; window.dispatchEvent(new Event('focus')) })
+  await page.evaluate(() => { delete fixture.store.accountEpoch; fixture.changes.fire({'ks.connection':{newValue:fixture.store}},'local') })
   await expect(page.locator('.ks-session')).toContainText('仅可查看')
-  await expect(button(page, '预生产部署')).toHaveCount(0)
+  await expect(button(page, '运行')).toHaveCount(0)
 })
 
 test('唯一候选按一次键打开详情，模拟通过与人工结论分开，人工任务保持占用但不轮询', async t => {
@@ -255,12 +261,13 @@ test('唯一候选按一次键打开详情，模拟通过与人工结论分开�
   const candidate = page.getByRole('button', { name: /查看版本与详情/ })
   await candidate.focus()
   await page.keyboard.press('Enter')
-  await expect(page.getByRole('dialog')).toContainText('学院 / learn / api')
+  await expect(page.getByRole('dialog').locator('.ks-facts dt')).toHaveText(['服务状态', '部署分支', '最近部署'])
   await page.keyboard.press('Escape')
-  await button(page, '预生产部署').click()
+  await button(page, '运行').click()
+  await page.getByText('原页验证提醒').click()
   await page.getByLabel('完成后提醒我验证').check()
   await page.getByLabel('选择原页请求与本批服务').selectOption('0')
-  await button(page, '确认部署').click()
+  await button(page, '确定').click()
   await page.getByLabel('原页角色').selectOption('teacher')
   await button(page, '返回原页验证').click()
   await button(page, '对比前后请求').click()
@@ -287,20 +294,17 @@ test('身份分类优先于文案，过期快照只能看且确认前保留草�
     fixture.store.lastSync -= 86400000
     window.dispatchEvent(new Event('focus'))
   })
-  await expect(page.getByText(/正在复核，暂时只读/)).toBeVisible()
-  await expect(page.getByText(/上次同步 · /)).toBeVisible()
-  await expect(button(page, '预生产部署')).toBeHidden()
-  await page.evaluate(() => fixture.release())
   await expect(page.locator('.ks-session')).toBeVisible()
+  assert.equal((await calls(page)).filter(m => m.ks === 'sync').length, 0)
   await page.evaluate(() => {
     fixture.identityError = { ok: false, error: '未登录', detail: { step: 'observe.identity', category: 'denied',
       message: '未登录', readRetry: true, possiblyAccepted: false } }
-    window.dispatchEvent(new Event('focus'))
+    fixture.changes.fire({'ks.connection':{newValue:{connection:'denied'}}},'local')
   })
   await expect(page.getByText(/当前账号无权读取登录信息/)).toBeVisible()
   await page.evaluate(() => {
     fixture.identityError = { ok: false, error: '登录已过期' }
-    window.dispatchEvent(new Event('focus'))
+    fixture.changes.fire({'ks.connection':{newValue:{connection:'login'}}},'local')
   })
   await expect(page.getByText(/未能核对登录账号/)).toBeVisible()
   await expect(button(page, '钉钉登录')).toHaveCount(0)
@@ -309,10 +313,11 @@ test('身份分类优先于文案，过期快照只能看且确认前保留草�
 test('没有来源时从普通预览引导选取，开发工具补选不关闭原对话框或丢分支', async t => {
   const page = await open(t)
   await page.locator('.workspace-dock-item').last().click()
-  await button(page, '预生产部署').click()
+  await button(page, '运行').click()
   const dialog = page.getByRole('dialog')
-  const branch = dialog.getByLabel('构建分支')
+  const branch = dialog.getByLabel('BRANCH')
   await branch.fill('feature/demo')
+  await dialog.getByText('原页验证提醒').click()
   await dialog.getByLabel('完成后提醒我验证').check()
   await expect(dialog.getByText(/暂无适用请求/)).toBeVisible()
   await page.evaluate(() => {
@@ -321,6 +326,6 @@ test('没有来源时从普通预览引导选取，开发工具补选不关闭�
   })
   await expect(dialog.getByLabel('选择原页请求与本批服务')).toBeVisible()
   await expect(branch).toHaveValue('feature/demo')
-  await expect(button(page, '确认部署')).toBeDisabled()
+  await expect(button(page, '确定')).toBeDisabled()
   assert.ok(!(await calls(page)).some(m => m.ks === 'submit' || m.lookup === 'bind'))
 })

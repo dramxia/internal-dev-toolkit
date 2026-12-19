@@ -53,6 +53,14 @@ async function resolveAction(
       containers.some(c => !isSegment(c.name) || !string(c.image).trim()) ||
       (action.action === 'setImage' && !names.includes(action.container)))
     throw new KsError('目标容器缺失、重名或配置不完整，请核对工作负载', 409)
+  if (template.helm) {
+    const annotations = object(meta.annotations)
+    if (object(meta.labels)['app.kubernetes.io/managed-by'] !== 'Helm' ||
+        annotations['meta.helm.sh/release-name'] !== action.name ||
+        annotations['meta.helm.sh/release-namespace'] !== action.namespace ||
+        containers.length !== 1 || imageName(string(containers[0]?.image)) !== template.imageRepository)
+      throw new KsError('Helm 发布归属、容器或镜像仓库不符，请在控制台核对当前部署', 409)
+  }
   return { ...action, uid: linked.uid }
 }
 
@@ -81,7 +89,10 @@ function imageTargets(draft: Draft, template: ResolvedTemplate, file: string): I
       result.push({ repository, tagPattern })
     } else if (draft.mode === 'package' || template.actions.some(a => a.action === 'setImage')) throw uncertainImage()
   }
-  if (template.armRequested) {
+  if (template.armRequested && template.helm) {
+    if (!template.armRepository || template.armRepository !== template.imageRepository + '-arm') throw uncertainImage()
+    result.push({ repository: template.armRepository, tagPattern: 'SNAPSHOT-' + variable })
+  } else if (template.armRequested) {
     // 只从模板检查过的唯一 buildx 命令补取标签，允许同仓库的不同架构使用互不相交的标签。
     const commands = [...file.matchAll(/\bdocker buildx build ([^'"\r\n]+?) \.(?=['"])/g)]
     const arm = /(?:^| )(?:-t|--tag)(?:=| +)([^ ]+)/.exec(commands[0]?.[1] ?? '')?.[1]

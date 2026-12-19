@@ -129,6 +129,17 @@ test('拒绝额外服务、错误格式、短提交、绕过指定提交或偷�
   assert.equal(f.server.posts.length, 0)
 })
 
+test('关联检查不签发发布凭据，面板不能指定只查关联的模式', async () => {
+  const f = await online()
+  const before = { ...target, expectedCommit: undefined }
+  const check = await f.ks.preparePre(before, { bindingOnly: true })
+  await assert.rejects(f.ks.submitPre(check, 'unconfirmed'), /失效/)
+  await assert.rejects(f.ks.preparePre(target, { bindingOnly: true }), /仅用于测试和保存关联/)
+  await assert.rejects(f.ks.preparePre(before, { bindingOnly: true, recheck: true }), /仅用于测试和保存关联/)
+  assert.equal((await f.send('preview', { ...pre, bindingOnly: true })).ok, false)
+  assert.equal(f.server.posts.length, 0)
+})
+
 test('一键在合并后锁定，复核同一策略并拒绝旧版降级和任意 Job 交接', async () => {
   const f = await online()
   const before = await f.ks.preparePre({ ...target, expectedCommit: undefined })

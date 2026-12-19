@@ -25,5 +25,5 @@ export function SyncProgress() {
   if (!counts) return null
   return <span role="status" className="ks-meta">{counts.phase === 'projects'
     ? `已读 ${counts.done} / ${counts.total} 个项目`
-    : `正在查工作负载 · ${counts.done} / ${counts.total}`}</span>
+    : `正在读取服务状态 · ${counts.done} / ${counts.total}`}</span>
 }

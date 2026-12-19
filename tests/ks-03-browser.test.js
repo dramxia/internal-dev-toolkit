@@ -123,7 +123,7 @@ function fakeChrome({ workspace, connection, sessionEvents, pageReadOnly }) {
       case 'history': return [last, prior]
       case 'latest':
         if (f.delay === p.cluster) await new Promise(resolve => { f.releaseLate = resolve })
-        return { ...last, deployment: { ...prior, cluster: p.cluster,
+        return { ...last, deployment: { ...prior, cluster: p.cluster, runPhase: prior.phase, at: prior.created,
           branch: p.cluster === 'learnking-test' ? 'test-deployed' : f.branch ?? 'pre-deployed' } }
       case 'observe': {
         const { action, cluster, deployment } = p.request
@@ -138,6 +138,16 @@ function fakeChrome({ workspace, connection, sessionEvents, pageReadOnly }) {
         if (action === 'images') return [{ container: 'api', image: 'registry.invalid/test:v1', count: 1 }]
         throw Error(action)
       }
+      case 'parameters': return p.ids.map(id => ({
+        id, version: 'd'.repeat(64), mandatory: [], fields: [
+          { name: 'DOMAIN', kind: 'string', value: 'test.invalid' },
+          { name: 'INSTALLPRE', kind: 'choice', choices: ['true','fale'], value: 'true' },
+          { name: 'INSTALLTEST', kind: 'boolean', value: false },
+          { name: 'BRANCH', kind: 'choice', choices: ['develop','dev','release'], value: 'develop' },
+          { name: 'check-code', kind: 'boolean', value: true },
+          { name: 'DOCKERARM', kind: 'boolean', value: false },
+        ],
+      }))
       case 'preview': {
         const issue = !p.compareOnly && !f.noToken && !f.invalid
         if (issue) { f.preview = p; f.token = 'plan-' + ++issued }
@@ -300,7 +310,7 @@ function fakeChrome({ workspace, connection, sessionEvents, pageReadOnly }) {
           readRetry: true, possiblyAccepted: false } }
       }
     }
-    const scoped = ['favorite', 'preview', 'packageHistory', 'resolve', 'recheck', 'release.test',
+    const scoped = ['parameters', 'favorite', 'preview', 'packageHistory', 'resolve', 'recheck', 'release.test',
       'release.save', 'release.settings', 'release.prepare', 'release.compare', 'release.retry']
     if (scoped.includes(message.ks) && (message.payload.expectedSubject !== f.identity ||
       message.payload.expectedEpoch !== f.epoch || store.connection !== 'online'))
@@ -399,9 +409,13 @@ test('A01、A02 · 六入口、工作区恢复、搜索收藏、实例及各环�
   await page.click('#workspaceBackBtn')
   await expect(panel).toBeVisible()
   await click(page, '查看详情 自动评测')
-  await expect(dialog(page)).toContainText('registry.invalid/test:v1')
-  await expect(dialog(page)).toContainText('registry.invalid/test:v2')
-  await expect(dialog(page)).toContainText('实例就绪 1 / 2')
+  await expect(dialog(page)).toContainText('部署分支pre-deployed')
+  await expect(dialog(page)).toContainText('运行历史')
+  await expect(dialog(page)).not.toContainText(/镜像|查看运行版本|registry\.invalid|sha256:/)
+  assert.equal((await commands(page, 'observe')).some(p => p.request.action === 'images'), false)
+  await expect(dialog(page)).toContainText('正在更新')
+  await expect(dialog(page).locator('.ks-facts dt')).toHaveText(['服务状态', '部署分支', '最近部署'])
+  await expect(dialog(page)).not.toContainText(/实例就绪|配置镜像|运行镜像|工作负载|容器|UID/)
   await layout(page)
   await page.keyboard.press('Escape')
   await page.getByLabel('搜索服务').fill('no-matching-service')
@@ -425,12 +439,12 @@ test('A01、A02 · 六入口、工作区恢复、搜索收藏、实例及各环�
   await page.waitForFunction(() => fixture.releaseLate)
   await click(page, '预生产')
   await page.evaluate(() => { fixture.delay = ''; fixture.releaseLate() })
-  await expect(card(page)).toContainText('test-branch')
+  await expect(card(page)).not.toContainText('test-branch')
   await expect(card(page)).toContainText('pre-deployed')
   await expect(card(page)).not.toContainText('test-deployed')
   for (const name of ['生产', '全部']) {
     await click(page, name)
-    await expect(panel).toContainText('当前视图只读')
+    await expect(panel).toContainText('这里只能查看')
     await expect(panel.getByRole('button', { name: /部署|打包|批量|关联项目/ })).toHaveCount(0)
   }
   await click(page, '测试')
@@ -462,39 +476,38 @@ test('A03、A04 · 批量目标隔离，拒绝项和部分失败保留服务身�
   await page.getByLabel('选择 自动评测').check()
   await page.getByLabel('选择 智能助手').check()
   await click(page, '批量部署')
+  await click(dialog(page), '确定')
   await expect(dialog(page)).toContainText('该项目没有运行权限')
-  await expect(dialog(page)).toContainText('教学中心 / peer / api')
-  await expect(dialog(page).getByRole('button', { name: '确认部署' })).toBeDisabled()
-  await expect(dialog(page).getByLabel('ARM 镜像')).toHaveCount(0)
+  await expect(dialog(page).getByLabel('BRANCH')).toHaveCount(2)
+  assert.equal(await count(page, 'submit'), 0)
   await page.evaluate(() => { fixture.invalid = false })
-  await expect(dialog(page).getByLabel('构建分支')).toHaveValue('develop')
-  await dialog(page).getByLabel('Sonar 代码检查').selectOption('true')
-  await click(dialog(page), '重新预览')
-  await expect(dialog(page)).toContainText('Sonar 代码检查 · 开')
+  await dialog(page).locator('[data-field=check-code]').first().getByText('True').click()
   await layout(page)
-  assert.deepEqual((await commands(page, 'preview')).at(-1), {
-    ...account, ids: [serviceId, peerId], branch: 'develop', target: 'pre', checks: { sonar: true },
-  })
-  await click(dialog(page), '确认部署 · 新建 2 项，跟踪 0 项')
+  await click(dialog(page), '确定')
   await expect(card(page)).toContainText('部分失败')
-  const failed = card(page).locator('.ks-divider').filter({ hasText: '教学中心 / peer ·' })
+  const { ids, inputs, target } = (await commands(page, 'preview')).at(-1)
+  assert.deepEqual(ids, [serviceId, peerId])
+  assert.equal(target, 'pre')
+  assert.equal(inputs[serviceId].branch, 'develop')
+  const failed = card(page).locator('.ks-divider').filter({ hasText: '智能助手' })
   await expect(failed).toContainText('服务启动失败')
-  await expect(failed.locator('.ks-status')).toHaveText('失败')
-  await expect(card(page).locator('.ks-divider').filter({ hasText: '教学中心 / academy ·' }).locator('.ks-status')).toHaveText('成功')
+  await expect(failed.locator('.ks-status')).toHaveText('部署失败')
+  await expect(card(page).locator('.ks-divider').filter({ hasText: '自动评测' }).locator('.ks-status')).toHaveText('部署成功')
   assert.deepEqual(await commands(page, 'submit'), [{ token: 'plan-1' }])
 }))
 
-test('A03 · 单项测试部署、在途复用和核验历史包，复用不提交', () => withPanel(async page => {
+test('A03 · 测试入口保留平台默认值，明确选择测试后才能提交，核验历史包不提交', () => withPanel(async page => {
   await click(page, '测试')
   await page.evaluate(() => { fixture.duplicate = true })
-  await click(card(page), '测试部署')
-  await expect(dialog(page).getByRole('button', { name: '跟踪原任务', exact: true })).toBeEnabled()
-  await expect(dialog(page)).toContainText('learnking-test / academy / deployments / api')
-  await expect(dialog(page)).toContainText('对象 UID · dep-learnking-test-academy')
-  await expect(dialog(page)).toContainText('更新镜像 · 容器 api')
-  await expect(dialog(page)).toContainText('模板支持指定提交 · 跟随分支')
-  await expect(dialog(page)).not.toContainText('本次已指定')
-  assert.equal((await commands(page, 'preview'))[0].target, 'test')
+  await click(card(page), '运行')
+  await expect(dialog(page).getByLabel('INSTALLPRE')).toHaveValue('true')
+  await expect(dialog(page).locator('[data-field=INSTALLTEST]').getByLabel('False')).toBeChecked()
+  await expect(dialog(page).getByRole('button',{name:'确定'})).toBeDisabled()
+  await dialog(page).locator('[data-field=INSTALLTEST]').getByText('True').click()
+  await expect(dialog(page)).toContainText('部署到测试')
+  await expect(dialog(page).getByLabel('INSTALLPRE')).toHaveValue('fale')
+  await expect(dialog(page).locator('[data-field=INSTALLTEST] :checked')).toHaveCount(1)
+  assert.equal(await count(page, 'preview'), 0)
   await page.keyboard.press('Escape')
   await page.evaluate(() => { fixture.duplicate = false; fixture.incomplete = true })
   await click(page, '预生产')
@@ -574,7 +587,7 @@ test('A05–A10 · 手动选择、关联持久化、同版确认、免确认与�
   await page.evaluate(() => { fixture.same = true })
   await click(card(page), '一键预发布 · 正常免确认')
   for (const message of ['同一版本已成功部署', '预生产', 'feature/detail', 'develop', '已暂存 2',
-    '未暂存 1', '本地超前 1', 'staged-git-sync-commit']) await expect(dialog(page)).toContainText(message)
+    '未暂存 1', '还没推送的 1 次提交', '推送功能分支']) await expect(dialog(page)).toContainText(message)
   await layout(page)
   await click(dialog(page), '取消')
   assert.equal(await count(page, 'release.start'), 0)
@@ -601,7 +614,7 @@ test('A05–A10 · 手动选择、关联持久化、同版确认、免确认与�
   await expect(dialog(page)).toHaveCount(0)
   assert.deepEqual(await commands(page, 'release.retry'), [{ ...account, jobId: 'job-1' }])
   assert.equal(await count(page, 'release.start'), 2)
-  await expect(page.locator('article[aria-current=true]')).toContainText('Git 沿用已有提交')
+  await expect(page.locator('article[aria-current=true]')).toContainText('沿用已有代码')
   await settings()
   await click(page, '删除')
   await click(page, '确认删除')
@@ -621,7 +634,7 @@ for (const [title, options] of [
   ['预生产部署', {}],
   ['独立测试部署', { branch: 'feature/one', targets: { pre: false, test: true }, deployStages: ['上线测试'] }],
 ]) {
-  test('F24-1 · 普通' + title + '成功项只显示实际构建提交', () => withPanel(async page => {
+  test('F24-1 · 普通' + title + '成功项只显示明确结果并隐藏版本编号', () => withPanel(async page => {
     await expect(page.locator('.ks-session')).toContainText('已连接')
     await page.evaluate(options => {
       const { store, task } = fixture
@@ -633,15 +646,13 @@ for (const [title, options] of [
     }, options)
     const summary = card(page).locator('.ks-summary')
     await expect(summary).toContainText(title)
-    await expect(summary.locator('.ks-status')).toHaveText(options.targets?.test ? '部分失败' : '成功')
+    const result = options.mode === 'package' ? '打包成功' : '部署成功'
+    await expect(summary.locator('.ks-status')).toHaveText(options.targets?.test ? '部分失败' : result)
     await summary.click()
-    const detail = card(page).locator('.ks-divider').filter({ hasText: '教学中心 / academy ·' })
-    await detail.getByText('完整编号与证据', { exact: true }).click()
-    await expect(detail.locator('.ks-status')).toHaveText('成功')
-    await expect(detail).toContainText('实际构建提交 ' + 'a'.repeat(40))
-    await expect(detail).not.toContainText('预期合并提交')
-    await expect(detail).not.toContainText('待核验')
-    if (options.mode !== 'package') await expect(detail).toContainText('新版本实例 · 已就绪')
+    const detail = card(page).locator('.ks-divider[data-project-id=academy]')
+    if (options.targets?.test) await expect(detail.locator('.ks-status')).toHaveText('部署成功')
+    await expect(detail).not.toContainText(/预期合并提交|实际构建提交|sha256:|实例就绪|待确认/)
+    await expect(detail).toContainText(options.mode === 'package' ? '本次只打包，不部署' : '部署后服务运行正常')
   }, { hash: '#service-runs' }))
 }
 
@@ -659,14 +670,12 @@ test('F24-1 · 有预期号的普通记录保留核验，一键记录缺预期�
       target: task.branch, branch: 'topic', status: 'success', started: task.started, canRetry: false, steps: [] }]
     fixture.changed()
   })
-  for (const [title, status, expected] of [['预生产部署', '成功', 'a'.repeat(40)], ['一键预发布', '结果待核验', '待核验']]) {
+  for (const [title, status] of [['预生产部署', '部署成功'], ['一键预发布', '结果待确认']]) {
     const row = page.locator('#panel-service article:visible').filter({ hasText: title })
     await expect(row.locator('.ks-summary .ks-status')).toHaveText(status)
     await row.locator('.ks-summary').click()
-    await expect(row.locator('.ks-divider .ks-status')).toHaveText(status)
-    await row.getByText('完整编号与证据').click()
-    await expect(row).toContainText((title === '预生产部署' ? '预期提交 ' : '预期合并提交 ') + expected)
-    await expect(row).toContainText('实际构建提交 ' + 'a'.repeat(40))
+    await expect(row).not.toContainText(/实际构建提交|预期合并提交|[a-f0-9]{40}/)
+    await expect(row).toContainText(title === '预生产部署' ? '部署后服务运行正常' : '暂时无法确认')
   }
 }, { hash: '#service-runs' }))
 
@@ -692,29 +701,26 @@ test('A04、A09、A10 · 通知进入运行中心，未知不补发，旧版实�
     fixture.changed()
   })
   const summary = card(page).locator('.ks-summary')
-  await expect(summary).toContainText('待核验')
+  await expect(summary).toContainText('结果待确认')
   await summary.click()
-  await card(page).getByText('完整编号与证据').click()
-  await expect(card(page)).toContainText('预期合并提交 ' + 'a'.repeat(40))
-  await expect(card(page)).toContainText('实际构建提交 待核验')
+  await expect(card(page)).toContainText('暂时无法确认')
   await page.evaluate(() => { fixture.task.checkedOutCommit = 'b'.repeat(40); fixture.changed() })
   await expect(card(page)).toContainText('版本不一致')
-  await expect(summary).toContainText('待核验')
-  await expect(card(page)).toContainText('实际构建提交 ' + 'b'.repeat(40))
+  await expect(summary).toContainText('结果待确认')
+  await expect(card(page)).not.toContainText('b'.repeat(40))
   await page.evaluate(() => { fixture.task.checkedOutCommit = 'a'.repeat(40); fixture.task.ready = false; fixture.changed() })
-  await expect(card(page)).toContainText('新版本实例 · 未就绪')
-  await expect(summary).toContainText('待核验')
+  await expect(card(page)).toContainText('暂时无法确认服务是否正常')
+  await expect(summary).toContainText('结果待确认')
   await page.evaluate(() => {
     fixture.task.ready = true
     fixture.task.instance.status = 'conflict'
     fixture.changed()
   })
-  await expect(card(page)).toContainText('实例或镜像证据冲突')
-  await expect(summary).toContainText('待核验')
+  await expect(card(page)).toContainText('服务状态或版本与预期不符')
+  await expect(summary).toContainText('结果待确认')
   await page.evaluate(() => { fixture.task.instance.status = 'ready'; fixture.changed() })
   await expect(summary).toContainText('成功')
-  await expect(card(page)).toContainText('预期合并提交 ' + 'a'.repeat(40))
-  await expect(card(page)).toContainText('实际构建提交 ' + 'a'.repeat(40))
+  await expect(card(page)).toContainText('部署后服务运行正常')
   await expect(card(page)).not.toContainText('版本不一致')
   assert.equal(await count(page, 'submit'), 0)
   assert.equal(await count(page, 'release.start'), 0)
@@ -766,14 +772,13 @@ for (const linked of [false, true]) {
     const original = { ...account, batchId: 'original-batch', id: serviceId }
     await expect(row).toContainText(linked ? '一键预发布' : '预生产部署 · 2 项')
     await expect(stop).toHaveCount(1)
-    await row.locator('.ks-divider').filter({ hasText: '教学中心 / academy ·' }).getByText('完整编号与证据').click()
-    await expect(row.getByRole('link', { name: '#10' })).toHaveAttribute('href', /academy\/pipelines\/api\/run\/api-7$/)
+    await expect(row.getByRole('link', { name: '查看运行记录 #10' })).toHaveAttribute('href', /academy\/pipelines\/api\/run\/api-7$/)
     await expect(row.getByLabel('运行资源名')).toHaveValue('api-7')
     await expect(row.getByLabel('运行资源名')).not.toBeEditable()
     await click(page, '全部服务')
-    await click(card(page), '预生产部署')
+    await click(card(page), '运行')
     await expect(dialog(page)).toContainText('已在运行中心跟踪')
-    await expect(dialog(page).getByText('确认部署')).toBeDisabled()
+    await expect(dialog(page).getByText('确定', { exact:true })).toBeDisabled()
     await page.keyboard.press('Escape')
     await page.locator('.ks-tabs').getByText('运行中心', { exact: true }).click()
     await stop.click()
@@ -781,7 +786,7 @@ for (const linked of [false, true]) {
     await expect(dialog(page)).toContainText('original-batch')
     await expect(dialog(page)).toContainText('api-7')
     await expect(dialog(page)).toContainText('只结束本地跟踪，不会取消平台任务')
-    await expect(dialog(page)).toContainText('待核验')
+    await expect(dialog(page)).toContainText('结果待确认')
     await expect(dialog(page).getByRole('link')).toHaveAttribute('href', /academy\/pipelines\/api\/activity$/)
     await layout(page)
     await click(dialog(page), '取消')
@@ -806,26 +811,25 @@ for (const linked of [false, true]) {
     await expect(dialog(page)).toBeVisible()
     await page.evaluate(() => fixture.finishResolve())
     await expect(dialog(page)).toHaveCount(0)
-    await expect(row.locator('.ks-summary')).toContainText('待核验')
-    await expect(row).toContainText('待核验')
+    await expect(row.locator('.ks-summary')).toContainText('结果待确认')
+    await expect(row).toContainText('结果待确认')
     await reopenRuns(page)
     await expect(page.getByRole('heading', { name: '进行中 · 0' })).toBeVisible()
     await expect(page.getByRole('heading', { name: '历史记录 · 1' })).toBeVisible()
     await row.locator('.ks-summary').click()
     await expect(row).toContainText('手动结束跟踪')
-    if (linked) await row.getByText('任务编号与一键发布步骤').click()
-    await expect(row).toContainText(linked ? '部署批次 · original-batch' : '教学中心 / peer')
-    await row.locator('.ks-divider').filter({ hasText: '教学中心 / academy ·' }).getByText('完整编号与证据').click()
-    await expect(row.getByRole('link', { name: '#10' })).toBeVisible()
+    if (linked) await row.getByText('一键发布步骤').click()
+    await expect(row).toContainText(linked ? '合并到' : '智能助手')
+    await expect(row.getByRole('link', { name: '查看运行记录 #10' })).toBeVisible()
     for (const name of ['仅重试部署', '结束本地跟踪', '核对原任务'])
       await expect(row.getByRole('button', { name, exact: true })).toHaveCount(0)
     await expect(row.getByRole('button', { name: '重新核验原运行', exact: true })).toBeEnabled()
-    if (!linked) await expect(row.locator('.ks-divider').filter({ hasText: '教学中心 / peer ·' }).locator('.ks-status')).toHaveText('成功')
+    if (!linked) await expect(row.locator('.ks-divider').filter({ hasText: '智能助手' }).locator('.ks-status')).toHaveText('部署成功')
     assert.deepEqual(await commands(page, 'resolve'), [{ ...original, runName: 'api-7' },
       { ...original, expectedStarted: await page.evaluate(() => fixture.store.batches[0].started), expectedRunName: 'api-7' }])
     await click(page, '全部服务')
-    await click(card(page), '预生产部署')
-    await expect(dialog(page).getByText('确认部署')).toBeEnabled()
+    await click(card(page), '运行')
+    await expect(dialog(page).getByText('确定', { exact:true })).toBeEnabled()
     await noResubmit(page)
   }, { hash: '#service-runs' }))
 }
@@ -862,7 +866,7 @@ test('F15-1/R01 · 未知资源名，失去授权、后台拒绝或明确失败�
   await page.evaluate(() => { delete fixture.errors.resolve })
   await stop.click()
   await click(dialog(page), '确认结束本地跟踪')
-  await expect(card(page).locator('.ks-summary')).toContainText('待核验')
+  await expect(card(page).locator('.ks-summary')).toContainText('结果待确认')
   assert.deepEqual(await commands(page, 'resolve'), Array(2).fill({ ...account, batchId: 'b', id: serviceId,
     expectedStarted: await page.evaluate(() => fixture.task.started), expectedRunName: '' }))
   await page.evaluate(() => { fixture.task.phase = 'failed'; fixture.changed() })
@@ -889,8 +893,7 @@ test('F15-1/R01 · 确认前原运行恢复，放弃旧确认并按原编号正�
   })
   await expect(card(page).locator('.ks-summary')).toContainText('成功')
   await card(page).locator('.ks-summary').click()
-  await card(page).getByText('完整编号与证据').click()
-  await expect(card(page).getByRole('link', { name: '#10' })).toBeVisible()
+  await expect(card(page).getByRole('link', { name: '查看运行记录 #10' })).toBeVisible()
   assert.equal(await count(page, 'resolve'), 0)
   await noResubmit(page)
 }, { hash: '#service-runs' }))
@@ -918,18 +921,18 @@ test('F15-1/R01 · 确认时的读取晚于恢复通知返回，旧结果不能�
   await noResubmit(page)
 }, { hash: '#service-runs' }))
 
-test('A03、A10 · 拒绝重复提交，改变分支后必须重新预览', () => withPanel(async page => {
-  await click(card(page), '预生产部署')
-  const submit = dialog(page).getByRole('button', { name: '确认部署' })
-  await expect(submit).toBeEnabled()
-  await expect(dialog(page).getByLabel('构建分支')).toHaveValue('develop')
-  await dialog(page).getByLabel('构建分支').fill('dev')
-  await expect(submit).toBeDisabled()
-  await click(dialog(page), '重新预览')
-  assert.equal((await commands(page, 'preview')).at(-1).branch, 'dev')
+test('A03、A10 · 确认时按选中的分支预检，拒绝重复提交', () => withPanel(async page => {
+  await click(card(page), '运行')
+  const submit = dialog(page).getByRole('button', { name: '确定' })
+  const branch = dialog(page).getByRole('combobox', {name:'BRANCH'})
+  await expect(branch).toHaveValue('develop')
+  await branch.fill('dev')
+  await dialog(page).getByRole('option', {name:'dev',exact:true}).click()
+  assert.equal(await count(page,'preview'), 0)
   await page.evaluate(() => { fixture.errors.submit = '受理不明，请核对原记录' })
   await submit.evaluate(button => { button.click(); button.click() })
   await expect(dialog(page)).toContainText('受理不明')
+  assert.equal((await commands(page, 'preview')).at(-1).branch, 'dev')
   await expect(submit).toBeDisabled()
   assert.equal(await count(page, 'submit'), 1)
   await page.keyboard.press('Escape')
@@ -1009,7 +1012,7 @@ test('A03 · 查包、翻页、核验和复制沿用同批 ARM 与扫描开关�
   const modal = dialog(page)
   await click(card(page), '生产打包')
   const checks = { arm: false, sonar: true, semgrep: true }
-  await modal.getByLabel('ARM 镜像').selectOption('false')
+  await modal.getByLabel('同时打包 ARM 版本').selectOption('false')
   await modal.getByLabel('Sonar 代码检查').selectOption('true')
   await modal.getByLabel('Semgrep 安全扫描').selectOption('true')
   await click(dialog(page), '重新预览')
@@ -1031,12 +1034,12 @@ test('A03 · 查包、翻页、核验和复制沿用同批 ARM 与扫描开关�
   assert.deepEqual(await commands(page, 'packageHistory'), [
     { ...query, page: 1 }, { ...query, page: 1 }, { ...query, page: 2 }, detail, detail,
   ])
-  await modal.getByLabel('ARM 镜像').selectOption('true')
+  await modal.getByLabel('同时打包 ARM 版本').selectOption('true')
   await expect(modal.getByText('复制复用清单')).toHaveCount(0)
   await click(dialog(page), '重新预览')
   await click(page, '查找历史包')
   await click(page, '核验此包')
-  await expect(modal).toContainText('缺少绑定本次运行和提交的强制检查或 ARM 架构证据')
+  await expect(modal).toContainText('无法确认这个包通过了所有必需的检查')
   await expect(modal.getByText('复制复用清单')).toHaveCount(0)
   const arm = { ...query, checks: { ...checks, arm: true }, expectedSignature: '7'.repeat(64) }
   assert.deepEqual((await commands(page, 'packageHistory')).slice(5), [
@@ -1079,14 +1082,14 @@ test('A03 · 同名其他服务、失效预览、缺签名、改编号或制品�
   await expect(modal).toContainText('缺少匹配的运行身份或构建参数，原运行可能已变化')
   await page.evaluate(() => { fixture.runOverride = {}; fixture.proofOverride = { images: [] } })
   await click(page, '核验此包')
-  await expect(modal).toContainText('缺少不可变的镜像摘要')
+  await expect(modal).toContainText('无法确认这个包的版本或上传位置')
   await expect(modal.getByLabel('要复用的目标提交号')).toHaveCount(0)
   await page.evaluate(() => { fixture.proofOverride = {} })
   await click(page, '核验此包')
   await modal.getByLabel('要复用的目标提交号').fill('c'.repeat(40))
   await page.evaluate(() => { fixture.proofOverride = { checkedOutCommit: 'd'.repeat(40) } })
   await click(page, '复制复用清单')
-  await expect(modal).toContainText('版本或制品证据已变化')
+  await expect(modal).toContainText('原来的包或代码版本已变化')
   await expect(copy).toHaveCount(0)
   await expect(modal).not.toContainText('已核验历史包')
   assert.deepEqual(await page.evaluate(() => fixture.copies), [])
@@ -1111,7 +1114,7 @@ test('A03 · 复制复核期间切换构建选项或服务仓库，迟到的核�
   })
   await click(page, '复制复用清单')
   await page.waitForFunction(() => fixture.allowCopy)
-  await modal.getByLabel('ARM 镜像').selectOption('false')
+  await modal.getByLabel('同时打包 ARM 版本').selectOption('false')
   await expect(modal).toContainText('请重新预览')
   await page.evaluate(() => fixture.allowCopy())
   await click(dialog(page), '重新预览')
@@ -1159,8 +1162,8 @@ test('A05、A06 · 仅检查可见关联，同目录合并读取，确认使用�
   await expect(card(page)).toContainText('pre-deployed')
   await click(card(page).getByRole('group', { name: '本地项目 0 · origin/integration', exact: true }), '一键预发布')
   await expect(dialog(page)).toContainText('feature/updated → origin/integration')
-  await expect(dialog(page)).toContainText('已暂存 0')
-  await expect(dialog(page)).toContainText('跳过 DSH')
+  await expect(dialog(page)).toContainText('没有暂存文件')
+  await expect(dialog(page)).toContainText('将使用本地已提交的代码')
   await click(dialog(page), '取消')
   await expect(info.first()).toContainText('feature/updated → origin/integration')
   await expect(info.first()).toContainText('已暂存 0')
@@ -1171,7 +1174,7 @@ test('A05、A06 · 仅检查可见关联，同目录合并读取，确认使用�
   await page.keyboard.press('Escape')
   await info.last().scrollIntoViewIfNeeded()
   await expect.poll(async () => (await commands(page, 'release.inspect')).some(v => v.repoId === 'repo-11')).toBe(true)
-  await expect(info.last()).toContainText('本机状态未知')
+  await expect(info.last()).toContainText('本地 暂时无法确认')
   await layout(page)
   assert.deepEqual(await commands(page, 'release.prepare'), [{ ...account, id: 'binding-0' }])
   for (const command of ['release.start', 'release.test', 'submit']) assert.equal(await count(page, command), 0)
@@ -1206,15 +1209,15 @@ test('A02、A05 · 刷新丢弃旧分支，辅助失败不阻塞搜索、部署�
   await page.evaluate(() => { fixture.errors['release.inspect'] = '本机辅助程序未安装' })
   await click(page, '刷新')
   await revealBinding(page)
-  await expect(card(page)).toContainText('本机状态未知')
+  await expect(card(page)).toContainText('本地 暂时无法确认')
   await expect(card(page)).not.toContainText('已暂存 7')
   await expect(card(page)).toContainText('origin/deploy/next')
   await page.getByLabel('搜索服务').fill('peer')
   await expect(card(page)).toContainText('智能助手')
   await click(page, '收藏 智能助手')
-  await click(card(page), '预生产部署')
-  await expect(dialog(page).getByLabel('构建分支')).toHaveValue('develop')
-  await expect(dialog(page).getByText('确认部署')).toBeEnabled()
+  await click(card(page), '运行')
+  await expect(dialog(page).getByLabel('BRANCH')).toHaveValue('develop')
+  await expect(dialog(page).getByText('确定', { exact:true })).toBeEnabled()
   assert.equal(await count(page, 'release.inspect'), 3)
   assert.equal(await count(page, 'release.prepare'), 0)
 }))
@@ -1292,10 +1295,11 @@ test('A05 · 辅助响应缓慢时限制并发，切换页签取消剩余读取�
   await click(page, '全部服务')
   await expect(card(page)).toContainText('已暂存 2')
   await page.clock.fastForward(61_000)
-  await expect(card(page)).toContainText('待刷新')
-  await expect(card(page)).not.toContainText('已暂存 2')
+  await expect(card(page)).toContainText('上次读取 · 已暂存 2')
   assert.equal(await count(page, 'release.inspect'), 3)
   await page.evaluate(() => { fixture.repo.branch = 'feature/focus'; window.dispatchEvent(new Event('focus')) })
+  assert.equal(await count(page, 'release.inspect'), 3)
+  await click(page, '刷新')
   await expect(card(page)).toContainText('feature/focus → origin/integration')
   assert.equal(await count(page, 'release.inspect'), 4)
 }))
@@ -1342,22 +1346,22 @@ async function reachable(locator) {
 
 test('P2-12 · 同页变宽和放大时正反向 Tab、Escape 返回和按钮文字边缘都可点击', () => withPanel(async page => {
   await expect(card(page)).toContainText('pre-deployed')
-  const trigger = card(page).getByRole('button', { name: '预生产部署', exact: true })
+  const trigger = card(page).getByRole('button', { name: '运行', exact: true })
   const modal = dialog(page)
   for (const width of [320, 380, 520]) for (const percent of [100, 200]) {
     await page.setViewportSize({ width, height: 660 })
     await page.evaluate(value => { document.documentElement.style.fontSize = value + '%' }, percent)
     await trigger.focus()
     await page.keyboard.press('Enter')
-    await expect(modal).toContainText('预览有效至')
-    const controls = modal.locator('button:enabled:visible, select:enabled:visible, input:enabled:visible, a[href]:visible')
+    await expect(modal).toContainText('BRANCH')
+    const controls = modal.locator('button:enabled:visible:not([tabindex="-1"]), select:enabled:visible, input:enabled:visible:not([type=radio]), input[type=radio]:checked:visible, a[href]:visible, summary:visible')
     const count = await controls.count()
     await checkFocus(modal.getByRole('button', { name: '关闭' }))
     for (let i = 1; i < count; i++) {
       await page.keyboard.press('Tab')
       await checkFocus(controls.nth(i))
     }
-    await expect(modal.getByRole('button', { name: '确认部署', exact: true })).toBeFocused()
+    await expect(modal.getByRole('button', { name: '确定', exact: true })).toBeFocused()
     await layout(page)
     await capture(page, 'tab-' + width + '-' + percent)
     for (let i = count - 2; i >= 0; i--) {
@@ -1381,7 +1385,7 @@ test('P2-12 · 同页变宽和放大时正反向 Tab、Escape 返回和按钮文
     }, text)
     assert.ok(hit.bottom < hit.dock, JSON.stringify(hit))
     await page.mouse.click(hit.x, hit.y)
-    await expect(modal).toContainText('预览有效至')
+    await expect(modal).toContainText('BRANCH')
     await page.keyboard.press('Escape')
     await expect(modal).toHaveCount(0)
     await checkFocus(trigger)
@@ -1392,7 +1396,7 @@ test('P2-12 · 同页变宽和放大时正反向 Tab、Escape 返回和按钮文
 test('P2-12 · 键盘焦点随字号变化保持可见，滚轮翻页后不再跟随旧焦点', () => withPanel(async page => {
   await page.setViewportSize({ width: 520, height: 660 })
   await expect(card(page)).toContainText('pre-deployed')
-  const trigger = card(page).getByRole('button', { name: '预生产部署', exact: true })
+  const trigger = card(page).getByRole('button', { name: '运行', exact: true })
   await trigger.focus()
   await page.keyboard.press('Shift+Tab')
   await page.keyboard.press('Tab')
@@ -1401,9 +1405,9 @@ test('P2-12 · 键盘焦点随字号变化保持可见，滚轮翻页后不再�
   await checkFocus(trigger)
   await page.keyboard.press('Enter')
   const modal = dialog(page)
-  await expect(modal).toContainText('预览有效至')
+  await expect(modal).toContainText('BRANCH')
   await page.keyboard.press('Tab')
-  const target = modal.getByRole('button', { name: '测试部署' })
+  const target = modal.getByLabel('DOMAIN')
   await checkFocus(target)
   const settle = () => page.evaluate(() => new Promise(resolve =>
     requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))))
@@ -1439,19 +1443,19 @@ test('P2-11/12 · 详情进入部署预览、键盘提交与定位结果，长�
   await page.setViewportSize({ width: 320, height: 660 })
   await click(page, '查看详情 自动评测')
   const modal = page.getByRole('dialog')
-  await expect(modal).toContainText('registry.invalid/test:v2')
-  await reachable(modal.getByRole('button', { name: '预生产部署', exact: true }))
+  await expect(modal).toContainText('最近部署')
+  await expect(modal).not.toContainText(/配置镜像|运行镜像|查看运行版本/)
+  await reachable(modal.getByRole('button', { name: '运行', exact: true }))
   await page.keyboard.press('Enter')
-  await expect(modal).toContainText('有效至')
-  await expect(modal).toContainText('教学中心 / academy / api')
+  await expect(modal).toContainText('部署到预生产')
+  await expect(modal).toContainText('教学中心')
   await capture(page, 'preview-320')
-  await reachable(modal.getByRole('button', { name: '确认部署' }))
+  await reachable(modal.getByRole('button', { name: '确定' }))
   await page.keyboard.press('Enter')
   await expect(card(page)).toHaveAttribute('aria-current', 'true')
   await expect(card(page).getByRole('button', { name: /预生产部署/ })).toHaveAttribute('aria-expanded', 'true')
-  await expect(card(page)).toContainText('已就绪')
-  await card(page).getByText('完整编号与证据').click()
-  await expect(card(page).getByText('部署时运行版本 · registry.invalid/academy/api:v5@sha256:' + 'e'.repeat(64))).toBeVisible()
+  await expect(card(page)).toContainText('部署后服务运行正常')
+  await expect(card(page)).not.toContainText(/实例|镜像|容器|sha256:|registry\.invalid|完整编号与证据/)
   await capture(page, 'runs-320')
   await layout(page)
   assert.equal(await count(page, 'submit'), 1)
@@ -1470,15 +1474,12 @@ test('P2-06/11 · 同名跨项目选择、隐藏项拦截、完整清单、阻�
   await page.evaluate(id => { fixture.invalid = true; fixture.duplicate = id }, serviceId)
   await click(page, '批量部署')
   const modal = page.getByRole('dialog')
-  await expect(modal).toContainText('新增 0 · 跟踪 1 · 阻断 1')
+  await expect(modal.getByRole('button', { name: '确定' })).toBeDisabled()
+  await modal.getByRole('checkbox', { name: /包含已隐藏的 1 个服务/ }).check()
+  await click(modal,'确定')
   await expect(modal).toContainText('该项目没有运行权限')
-  await expect(modal.getByRole('button', { name: '确认部署' })).toBeDisabled()
-  await page.evaluate(() => { fixture.invalid = false })
-  await click(modal, '重新预览')
-  await expect(modal).toContainText('新增 1 · 跟踪 1 · 阻断 0')
-  await expect(modal.getByRole('button', { name: '确认部署' })).toBeDisabled()
-  await modal.getByRole('checkbox', { name: /包含 1 项隐藏服务/ }).check()
-  await expect(modal.getByRole('button', { name: '确认部署' })).toBeEnabled()
+  await expect(modal.getByText('移除无法运行的服务')).toBeVisible()
+  assert.equal(await count(page, 'submit'), 0)
   await layout(page)
   await page.keyboard.press('Escape')
   await click(page, '已选清单')
@@ -1512,7 +1513,7 @@ test('P2-07/12 · 多关联与二倍字号、提交文件和未锁版提醒、�
   await trigger.click()
   const modal = page.getByRole('dialog', { name: '确认一键预发布' })
   for (const text of ['已暂存 22', '另有 2 个文件', 'src/module-20.ts', '无法锁定提交', 'a'.repeat(40),
-    'c'.repeat(40), 'Sonar 代码检查 · 开', '不会撤销']) await expect(modal).toContainText(text)
+    'c'.repeat(40), '核对代码版本', '不会撤销']) await expect(modal).toContainText(text)
   await expect(modal).not.toContainText('module-21.ts')
   await layout(page)
   await capture(page, 'confirmation-320')
@@ -1547,19 +1548,19 @@ test('P0-02/P1-10 · 继承扫描和强制项、旧模板锁版警告、服务�
       return reply
     }
   })
-  await click(card(page), '预生产部署')
+  await click(card(page), '生产打包')
   const modal = page.getByRole('dialog')
   await expect(modal).toContainText('旧流水线无法锁定提交')
-  await expect(modal).toContainText('Sonar 代码检查 · 开（固定）')
-  await expect(modal).toContainText('质量检查')
+  await expect(modal.getByRole('combobox', { name: 'Sonar 代码检查' }).locator('option:checked')).toHaveText('固定开启')
+  await expect(modal).not.toContainText('检查阶段 · 质量检查')
   await expect(modal.getByRole('combobox', { name: 'Sonar 代码检查' }).getByRole('option')).toHaveCount(2)
   await expect(modal.getByRole('option', { name: '关闭' })).toHaveCount(0)
   assert.deepEqual((await commands(page, 'preview'))[0].checks, {})
   await page.clock.fastForward(6000)
   await expect(modal).toContainText('预览已过期')
-  await expect(modal.getByRole('button', { name: '确认部署' })).toBeDisabled()
+  await expect(modal.getByRole('button', { name: '确认新打包' })).toBeDisabled()
   await click(modal, '重新预览')
-  await expect(modal.getByRole('button', { name: '确认部署' })).toBeEnabled()
+  await expect(modal.getByRole('button', { name: '确认新打包' })).toBeEnabled()
   await noResubmit(page)
 }))
 
@@ -1577,11 +1578,11 @@ test('P2-10 · 自动候选和历史包拒绝无摘要、摘要更换，支持�
   await expect(modal).toContainText('历史候选包 #5 · 未核验')
   assert.equal(await count(page, 'packageHistory'), 0)
   await click(modal, '核验候选包')
-  await expect(modal).toContainText('缺少不可变的镜像摘要')
+  await expect(modal).toContainText('无法确认这个包的版本或上传位置')
   await expect(modal.getByLabel('要复用的目标提交号')).toHaveCount(0)
   await click(modal, '查找历史包')
   await click(modal, '核验此包')
-  await expect(modal).toContainText('缺少不可变的镜像摘要')
+  await expect(modal).toContainText('无法确认这个包的版本或上传位置')
   await expect(modal.getByRole('button', { name: '复制复用清单', exact: true })).toHaveCount(0)
   await page.evaluate(() => {
     fixture.proofOverride = {}
@@ -1596,14 +1597,14 @@ test('P2-10 · 自动候选和历史包拒绝无摘要、摘要更换，支持�
     fixture.proofOverride = { images: [{ ...fixture.image, digest: 'sha256:' + 'd'.repeat(64) }] }
   })
   await click(modal, '复制复用清单')
-  await expect(modal).toContainText('制品证据已变化')
+  await expect(modal).toContainText('原来的包或代码版本已变化')
   await page.evaluate(() => { fixture.proofOverride = {} })
   await click(modal, '查找历史包')
   await click(modal, '核验此包')
   await modal.getByLabel('要复用的目标提交号').fill('c'.repeat(40))
   await page.evaluate(() => { fixture.proofOverride = { images: [{ ...fixture.image, digest: 'sha256:' + 'd'.repeat(64) }] } })
   await click(modal, '复制复用清单')
-  await expect(modal).toContainText('制品证据已变化')
+  await expect(modal).toContainText('原来的包或代码版本已变化')
   await expect(modal.getByRole('button', { name: '复制复用清单', exact: true })).toHaveCount(0)
   assert.equal(await page.evaluate(() => fixture.copies.length), 1)
   await noResubmit(page)
@@ -1640,7 +1641,7 @@ test('P1-06 · 旧关联按零版测试和保存，并发修改保留草稿，�
   assert.deepEqual(await commands(page, 'release.remove'), [{ id: 'binding-0', revision: 9 }])
 }))
 
-test('重开侧栏核对网页账号后复用新鲜的只读目录，过期后自动同步', () => withPanel(async page => {
+test('重开侧栏核对网页账号后复用新鲜的只读目录，过期后保留目录直到手动刷新', () => withPanel(async page => {
   await page.getByRole('button', { name: 'KubeSphere / 服务' }).click()
   const panel = page.locator('#panel-service')
   await expect(panel.locator('.ks-session')).toContainText('仅可查看')
@@ -1653,6 +1654,8 @@ test('重开侧栏核对网页账号后复用新鲜的只读目录，过期后�
     fixture.store.lastSync -= 16 * 60_000
     window.dispatchEvent(new Event('focus'))
   })
+  assert.equal(await count(page, 'sync'), 0)
+  await click(panel, '刷新')
   await expect.poll(() => count(page, 'sync')).toBe(1)
   await expect(panel.locator('.ks-session')).toContainText('仅可查看')
 }, { workspace: 'global:component', pageReadOnly: true }))
@@ -1768,7 +1771,7 @@ test('服务目录快速返回 · 同一网页账号保活不遮挡，离开期�
   assert.equal((await readCounts(page)).identity, before.identity + 1)
 }, { sessionEvents: true, pageReadOnly: true }))
 
-test('服务目录快速返回 · 离开期间目录过期，显示和聚焦事件只同步一次', () => withPanel(async page => {
+test('服务目录快速返回 · 离开超过 15 分钟也不会重新同步和核对账号', () => withPanel(async page => {
   await expect(card(page)).toContainText('pre-deployed')
   const before = await readCounts(page)
   await page.evaluate(() => window.dispatchEvent(new Event('blur')))
@@ -1778,9 +1781,9 @@ test('服务目录快速返回 · 离开期间目录过期，显示和聚焦事�
     document.dispatchEvent(new Event('visibilitychange'))
     window.dispatchEvent(new Event('focus'))
   })
-  await expect.poll(() => count(page, 'sync')).toBe(before.sync + 1)
+  await expect.poll(() => count(page, 'sync')).toBe(before.sync)
   await expect(card(page)).toContainText('pre-deployed')
-  assert.equal((await readCounts(page)).identity, before.identity + 1)
+  assert.equal((await readCounts(page)).identity, before.identity)
 }, { sessionEvents: true, pageReadOnly: true, clock: true }))
 
 test('目录超时有独立提示，重试强制重新同步，不直接显示仍在有效期内的旧目录', () => withPanel(async page => {
@@ -1896,7 +1899,7 @@ test('P1-03/P2-08 · 预生产受限时独立查询测试和生产，身份缺�
   const panel = page.locator('#panel-service')
   await expect(panel).toContainText('无权读取预生产')
   await click(page, '测试')
-  await expect(card(page)).toContainText('实例就绪')
+  await expect(card(page)).toContainText('服务状态')
   await expect(panel).not.toContainText('自动评测')
   const unavailable = async () => {
     for (const name of ['批量', '测试部署', '预生产部署', '生产打包', '关联项目'])
@@ -1906,14 +1909,17 @@ test('P1-03/P2-08 · 预生产受限时独立查询测试和生产，身份缺�
   await unavailable()
   await page.evaluate(() => { fixture.errors.deployments = '当前账号无权查看实例' })
   await click(page, '生产')
-  await expect(panel).toContainText('生产 · 当前账号无权查看实例')
+  await expect(panel).toContainText('生产 · 当前账号无权查看服务状态')
   await expect(panel).not.toContainText('暂无可查看')
   await page.evaluate(() => { delete fixture.errors.deployments })
   await click(page, '重试')
-  await expect(card(page)).toContainText('实例就绪')
+  await expect(card(page)).toContainText('服务状态')
   await unavailable()
   await click(page, '查看详情 api · 生产 · academy')
-  await expect(page.getByRole('dialog')).toContainText('registry.invalid/test:v1')
+  await expect(dialog(page)).toContainText('正在更新')
+  await expect(dialog(page).getByRole('link', { name: '在 KubeSphere 查看' })).toBeVisible()
+  await expect(dialog(page)).not.toContainText(/镜像|查看运行版本|registry\.invalid/)
+  assert.equal((await commands(page, 'observe')).some(p => p.request.action === 'images'), false)
   await page.keyboard.press('Escape')
   await page.evaluate(() => { fixture.identity = ''; fixture.store.connection = 'online' })
   await click(page, '刷新')
@@ -1948,6 +1954,7 @@ test('P1-03/P2-02/03 · 重新激活核对身份，屏蔽旧目录及迟到卡�
     const send = chrome.runtime.sendMessage
     fixture.identity = 'b'.repeat(64)
     fixture.store.services[0].alias = '新账号的应用'
+    fixture.changed({ 'ks.connection': {newValue: {accountSubject: fixture.identity, connection:'online'}} })
     chrome.runtime.sendMessage = async message => {
       if (message.payload?.request?.action === 'identity') {
         await new Promise(resolve => { fixture.finishIdentity = resolve })
@@ -1983,7 +1990,7 @@ function accountRace() {
   f.populate = old => {
     const label = old ? '上个账号' : '当前账号'
     f.store.services[0].alias = label + '目录'
-    const service = { ...f.store.services[0], pipeline: label + '批次' }
+    const service = { ...f.store.services[0], alias: label + '批次', pipeline: label + '批次' }
     f.store.batches = [{ id: label + '批次', started: f.task.started, mode: 'deploy',
       tasks: [{ ...f.task, service, phase: old ? 'running' : 'failed' }] }]
     f.releases.jobs = [{ id: old ? 'previous' : 'next', started: f.task.started, serviceId: service.id,
@@ -2066,6 +2073,7 @@ for (const early of [true, false]) {
       fixture.identity = 'b'.repeat(64)
       fixture.store.lastSync = 0
       fixture.hold('identity', 'identified')
+      fixture.changed({ 'ks.connection': {newValue: {accountSubject: fixture.identity, connection:'online'}} })
     })
     await page.locator('.workspace-dock-item').last().click()
     await page.waitForFunction(() => fixture.identified)
@@ -2156,7 +2164,7 @@ test('P1-03 · 身份失败、登录过期、旧只读和迟到通知均隐藏�
     fixture.releases.bindings[0].revision = 3
     fixture.identityCategory = 'login'; fixture.errors.identity = '登录已过期 ' + fixture.identity
     fixture.hold('identity', 'identified')
-    window.dispatchEvent(new Event('focus'))
+    fixture.changed({'ks.connection': {newValue: {connection:'login'}}})
   })
   await expect(page.locator('.ks-session-content')).toBeHidden()
   await page.evaluate(() => { fixture.watch(); fixture.identified() })
@@ -2209,24 +2217,24 @@ test('P1-07/08/P2-09 · 已知复用任务退避、异常二次确认结束和�
     store.batches = [{ id: 'recover', mode: 'deploy', started: task.started, tasks: [task] }]
     fixture.changed()
   })
-  await expect(card(page)).toContainText('下次自动核对')
+  await expect(card(page)).toContainText('会自动再查')
   await expect(card(page)).toContainText('连续读取失败 1 次')
   await expect(card(page).getByRole('button', { name: '结束本地跟踪' })).toHaveCount(0)
   await page.evaluate(() => {
     Object.assign(fixture.task, { trackingError: true, checkFailures: 8 })
     fixture.changed()
   })
-  await expect(card(page)).toContainText('跟踪异常')
+  await expect(card(page)).toContainText('暂时查不到进度')
   await expect(card(page).getByLabel('运行资源名')).toHaveValue('api-5')
   await capture(page, 'tracking-320')
   await click(page, '结束本地跟踪')
   await expect(page.getByRole('dialog')).toContainText('解除本机占用')
   await click(page, '确认结束本地跟踪')
-  await expect(card(page)).toContainText('待核验')
+  await expect(card(page)).toContainText('结果待确认')
   await card(page).getByRole('button', { name: /预生产部署/ }).click()
   await click(card(page), '重新核验原运行')
-  await expect(card(page).locator('.ks-summary .ks-status')).toHaveText('成功')
-  await expect(card(page)).toContainText('原运行已核实')
+  await expect(card(page).locator('.ks-summary .ks-status')).toHaveText('部署成功')
+  await expect(card(page)).toContainText('部署后服务运行正常')
   assert.deepEqual(await commands(page, 'recheck'), [{ ...account, batchId: 'recover', id: serviceId }])
   await noResubmit(page)
 }, { hash: '#service-runs' }))
@@ -2246,19 +2254,19 @@ test('P2-04/P3-03 · 指定任务深链、历史批次淘汰、缺证与二次�
   })
   const chosen = page.locator('#panel-service article[aria-current=true]')
   await expect(chosen).toContainText('已归档')
-  await expect(chosen).toContainText('sha256:')
+  await expect(chosen).not.toContainText('sha256:')
   await expect(chosen.getByRole('button', { name: /一键预发布/ })).toHaveAttribute('aria-expanded', 'true')
   await expect(chosen.getByRole('button', { name: /一键预发布/ })).toBeInViewport()
   await page.evaluate(() => { fixture.releases.jobs[0].proof.ready = false; fixture.changed() })
-  await expect(chosen).toContainText('结果待核验')
+  await expect(chosen).toContainText('结果待确认')
   await page.evaluate(() => { location.hash = '#service-runs/old' })
-  await expect(chosen).toContainText('任务编号 · old')
-  await expect(chosen).toContainText('结果待核验')
+  await expect(chosen).toHaveAttribute('data-task-id', 'old')
+  await expect(chosen).toContainText('结果待确认')
   await page.evaluate(() => { location.hash = '#service-runs/archive-batch' })
-  await expect(chosen).toContainText('任务编号 · 归档/任务')
+  await expect(chosen).toHaveAttribute('data-task-id', '归档/任务')
   await page.getByRole('button', { name: /后台账号$/ }).click()
   await page.evaluate(() => { location.hash = '#service-runs/old' })
-  await expect(chosen).toContainText('任务编号 · old')
+  await expect(chosen).toHaveAttribute('data-task-id', 'old')
   await expect(chosen.getByRole('button', { name: /预生产部署/ })).toBeFocused()
   await page.evaluate(() => { location.hash = '#service-runs' })
   await expect(chosen).toHaveCount(0)
@@ -2383,10 +2391,9 @@ test('P2-04/10 · 成功打包仅复制证据完整的项目，缺提交、部�
     fixture.changed()
   })
   await card(page).locator('.ks-summary').click()
-  const peer = card(page).locator('.ks-divider').filter({ hasText: '教学中心 / peer ·' })
-  await expect(peer.locator('.ks-status')).toHaveText('结果待核验')
-  await peer.getByText('完整编号与证据').click()
-  await expect(peer).toContainText('仅推送回执')
+  const peer = card(page).locator('.ks-divider').filter({ hasText: '智能助手' })
+  await expect(peer.locator('.ks-status')).toHaveText('结果待确认')
+  await expect(peer).toContainText('暂时无法确认这次打包是否成功')
   await expect(card(page)).toContainText('当时已核验 1 项 · 排除 1 项')
   await click(card(page), '复制当时记录')
   assert.equal(await count(page, 'packageHistory'), 0)
@@ -2447,14 +2454,98 @@ test('P2-12 · 320 像素双倍字号批量清单、键盘目标和预览不被�
   await page.keyboard.press('Escape')
   await click(page, '批量部署')
   const modal = page.getByRole('dialog')
-  await expect(modal).toContainText('预览有效至')
+  await expect(modal).toContainText('BRANCH')
   await layout(page)
-  await reachable(modal.getByLabel('构建分支'))
-  await reachable(modal.getByLabel('ARM 镜像'))
-  await reachable(modal.getByRole('button', { name: '确认部署' }))
+  await reachable(modal.getByRole('combobox', {name:'BRANCH'}).first())
+  await reachable(modal.locator('[data-field=DOCKERARM] :checked').first())
+  await reachable(modal.getByRole('button', { name: '确定' }))
   await capture(page, 'preview-200pct')
   await noResubmit(page)
 }))
+
+test('当前流水线 · 卡片和详情显示多次运行及各自发起人，切走暂停，结束后停止刷新', () => withPanel(async page => {
+  await expect(card(page)).toContainText('pre-deployed')
+  await page.evaluate(() => {
+    fixture.runs = [
+      { runName: 'api-12', number: '12', created: Date.now(), phase: 'success', initiator: '周宁', branch: 'release' },
+      { runName: 'api-11', number: '11', created: Date.now() - 10_000, phase: 'queued', initiator: '陈晨', branch: 'feature/menu' },
+      { runName: 'api-10', number: '10', created: Date.now() - 20_000, phase: 'running', initiator: 'lin.dev', branch: 'feature/login' },
+      { runName: 'api-9', number: '9', created: Date.now() - 30_000, phase: 'paused', branch: 'test' },
+    ]
+    const send = chrome.runtime.sendMessage
+    chrome.runtime.sendMessage = async message => {
+      const reply = await send(message)
+      if (message.payload?.id !== fixture.store.services[0].id) return reply
+      if (message.ks === 'latest') Object.assign(reply.value, fixture.runs[0], {
+        activeRuns: structuredClone(fixture.runs.filter(r => r.phase !== 'success')),
+      })
+      if (message.ks === 'history') reply.value = structuredClone(fixture.runs)
+      return reply
+    }
+  })
+  await click(page, '测试')
+  const row = card(page)
+  const activity = row.locator('.ks-activity')
+  const line = (el, number) => el.locator('.ks-run').filter({ hasText: '#' + number })
+  await expect(activity).toContainText('当前流水线api')
+  await expect(activity).toContainText('测试与预生产共用')
+  await expect(line(activity, '10')).toBeVisible()
+  await expect(activity.locator('.ks-run').first()).toContainText('#10')
+  await expect(line(activity, '10')).toContainText(/运行中.*发起人 lin.dev.*feature\/login/)
+  await expect(line(activity, '10').getByRole('link')).toHaveAttribute('href', /academy\/pipelines\/api\/run\/api-10$/)
+  await expect(activity).not.toContainText('周宁')
+  await expect(row.locator('.ks-facts')).toContainText('部署分支test-deployed')
+  await capture(page, 'activity-card-320')
+  await activity.locator('summary').click()
+  await expect(line(activity, '11')).toBeVisible()
+  await expect(line(activity, '11')).toContainText(/排队中.*陈晨/)
+  await expect(line(activity, '9')).toContainText(/等待审核.*发起人未知/)
+  await layout(page)
+  const before = await count(page, 'latest')
+  await page.evaluate(() => {
+    fixture.runs[2].phase = 'paused'
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.clock.fastForward(10_100)
+  assert.equal(await count(page, 'latest'), before)
+  await page.evaluate(() => {
+    delete document.hidden
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await expect(line(activity, '10')).toContainText('等待审核')
+  const reads = await count(page, 'latest')
+  await page.locator('.workspace-dock-item').first().click()
+  await page.clock.fastForward(30_000)
+  assert.equal(await count(page, 'latest'), reads)
+  await page.locator('.workspace-dock-item').last().click()
+  await click(page, '查看详情 自动评测')
+  const modal = dialog(page)
+  const current = modal.locator('.ks-activity')
+  await expect(line(current, '9')).toBeVisible()
+  await expect(line(current, '10')).toContainText(/等待审核.*lin.dev/)
+  await expect(line(current, '11')).toContainText(/排队中.*陈晨/)
+  await capture(page, 'activity-dialog-320')
+  await modal.getByText('运行历史', { exact: false }).click()
+  await expect(line(modal.locator('details'), '12')).toContainText(/运行成功.*周宁.*release/)
+  await page.evaluate(() => { fixture.runs[1].initiator = 'very-long-name-'.repeat(5) })
+  await page.clock.fastForward(10_100)
+  await expect(line(current, '11')).toContainText('very-long-name-')
+  await layout(page)
+  await page.evaluate(() => { for (const r of fixture.runs) r.phase = 'success' })
+  await page.clock.fastForward(10_100)
+  await expect(current).toContainText(/最近运行.*周宁/)
+  await expect(current).not.toContainText(/lin.dev|当前流水线/)
+  const completed = await count(page, 'history')
+  await page.clock.fastForward(30_000)
+  assert.equal(await count(page, 'history'), completed)
+  await page.evaluate(() => { fixture.runs[0].initiator = 'updated-user' })
+  await click(modal, '刷新流水线')
+  await expect(current).toContainText('updated-user')
+  await page.keyboard.press('Escape')
+  await expect(activity).toContainText(/最近运行.*updated-user/)
+  await noResubmit(page)
+}, { clock: true }))
 
 test('B1 · 停留 90 秒先提示分支和实例可能变化，手动刷新卡片后才更新', () => withPanel(async page => {
   const row = card(page)
@@ -2462,79 +2553,50 @@ test('B1 · 停留 90 秒先提示分支和实例可能变化，手动刷新卡�
   const reads = async () => (await commands(page, 'latest')).filter(p => p.id === serviceId).length
   const before = await reads()
   await page.evaluate(() => { fixture.branch = 'updated-branch' })
-  await expect(row.getByText('核对于')).toHaveCount(2)
+  await expect(row.getByText('可能已变化')).toHaveCount(0)
   await page.clock.fastForward(90000)
-  await expect(row.getByText('可能已变化')).toHaveCount(2)
-  await expect(row).toContainText('发布分支 · pre-deployed')
+  await expect(row.getByText('可能已变化')).toHaveCount(1)
+  await expect(row).toContainText('部署分支pre-deployed')
   assert.equal(await reads(), before)
+  await row.getByText('更多操作').click()
   await click(row, '刷新卡片 自动评测')
-  await expect(row).toContainText('发布分支 · updated-branch')
+  await expect(row).toContainText('部署分支updated-branch')
   await expect(row).not.toContainText('可能已变化')
   assert.equal(await reads(), before + 1)
   await noResubmit(page)
 }, { clock: true }))
 
-test('B2 · 失焦期间禁止确认，回焦只读比较原票，提交记录变化使旧票失效', () => withPanel(async page => {
-  await click(card(page), '预生产部署')
+test('B2 · 分支与检查选项切窗保留，无身份、同步或预览请求', () => withPanel(async page => {
+  await click(card(page), '运行')
   const modal = dialog(page)
-  const confirm = modal.getByRole('button', { name: '确认部署', exact: true })
-  await expect(confirm).toBeEnabled()
-  await modal.getByLabel('构建分支').fill('dev')
-  await modal.getByLabel('Sonar 代码检查').selectOption('false')
-  await click(modal, '重新预览')
-  await expect(confirm).toBeEnabled()
-  const before = await commands(page, 'preview')
-  assert.deepEqual(before[1], { ...account, branch: 'dev', ids: [serviceId], checks: { sonar: false }, target: 'pre' })
+  const branch = modal.getByRole('combobox', { name: 'BRANCH' })
+  await branch.fill('dev')
+  await modal.getByRole('option', { name: 'dev', exact:true }).click()
+  await modal.locator('[data-field=check-code]').getByText('False').click()
+  const before = await readCounts(page)
   await page.evaluate(() => {
-    const send = chrome.runtime.sendMessage
-    chrome.runtime.sendMessage = async message => {
-      if (message.payload?.request?.action === 'identity') {
-        chrome.runtime.sendMessage = send
-        await new Promise(resolve => { fixture.resumeIdentity = resolve })
-      }
-      return send(message)
-    }
-    window.dispatchEvent(new Event('blur'))
-    window.dispatchEvent(new Event('focus'))
+    for (let i=0;i<5;i++) for (const type of ['blur','focus']) window.dispatchEvent(new Event(type))
   })
-  await page.waitForFunction(() => !!fixture.resumeIdentity)
-  await expect(page.locator('#panel-service [aria-busy=true]')).toBeVisible()
-  await expect(page.locator('.ks-session-content')).toHaveAttribute('inert', '')
-  assert.equal(await count(page, 'preview'), 2)
-  await page.evaluate(() => fixture.resumeIdentity())
-  await expect(confirm).toBeEnabled()
-  await expect(modal.getByLabel('构建分支')).toHaveValue('dev')
-  await expect(modal.getByLabel('Sonar 代码检查')).toHaveValue('false')
-  const comparison = { ...before[1], compareOnly: true }
-  assert.deepEqual(await commands(page, 'preview'), [...before, comparison])
-  await page.evaluate(() => {
-    fixture.previewOverride = { submissionVersion: 1 }
-    window.dispatchEvent(new Event('focus'))
-  })
-  await expect(modal).toContainText('academy / api · 其他窗口提交记录已变化')
-  await expect(confirm).toBeDisabled()
-  assert.deepEqual(await commands(page, 'preview'), [...before, comparison, comparison])
+  await expect(modal).toBeVisible()
+  await expect(branch).toHaveValue('dev')
+  await expect(modal.locator('[data-field=check-code]').getByLabel('False')).toBeChecked()
+  assert.deepEqual(await readCounts(page), before)
+  assert.equal(await count(page, 'preview'), 0)
   await noResubmit(page)
 }))
 
-test('B2 · 一键预发布回焦只读比较权限和远端提交，不重签或自动发布', () => withPanel(async page => {
+test('B2 · 一键预发布切窗不重签、不自动发布', () => withPanel(async page => {
   await page.evaluate(seedBindings, 1)
   await revealBinding(page)
   await expect(card(page)).toContainText('已暂存 2')
   await click(card(page), '一键预发布')
   const modal = dialog(page)
-  await expect(modal).toContainText('合并后锁定完整提交号')
-  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-  await expect(modal).toContainText('已重新核对账号、版本和运行权限，未发现差异。')
+  await expect(modal).toContainText('将使用合并后的版本')
+  const before = await readCounts(page)
+  await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')) })
   await expect(modal.getByRole('button', { name: '确认预发布' })).toBeEnabled()
-  await page.evaluate(() => {
-    fixture.compareOptions = { permissionVersion: '8'.repeat(64) }
-    fixture.repo.targetHead = 'd'.repeat(40)
-    window.dispatchEvent(new Event('focus'))
-  })
-  await expect(modal).toContainText('远端目标提交 ' + 'd'.repeat(40) + '、运行权限')
-  await expect(modal.getByRole('button', { name: '确认预发布' })).toHaveCount(0)
-  assert.deepEqual(await commands(page, 'release.compare'), Array(2).fill({ ...account, id: 'binding-0', revision: 0 }))
+  assert.deepEqual(await readCounts(page), before)
+  assert.equal(await count(page, 'release.compare'), 0)
   assert.equal(await count(page, 'release.prepare'), 1)
   await noResubmit(page)
 }))
@@ -2596,15 +2658,14 @@ test('S03 · 真实后台按原运行重新核验指定提交，只有证据恢�
   await withPanel(async page => {
     const row = page.locator('article[aria-current=true]')
     await expect(row.locator('.ks-summary')).toBeFocused()
-    await row.getByText('完整编号与证据').click()
     await expect(row).toContainText('版本不一致。请核对目标分支是否有其他推送。')
-    await expect(row).toContainText('运行资源 · ' + original.run.runName + ' · UID ' + original.run.uid)
-    await expect(row.locator('.ks-summary .ks-status')).toHaveText('结果待核验')
+    await expect(row.getByRole('link', { name: /查看运行记录/ })).toHaveAttribute('href', new RegExp('/run/' + original.run.runName + '$'))
+    await expect(row.locator('.ks-summary .ks-status')).toHaveText('结果待确认')
     server.commit = expected
     await click(row, '重新核验原运行')
-    await expect(row.locator('.ks-summary .ks-status')).toHaveText('成功')
-    await expect(row).toContainText('实际构建提交 ' + expected)
-    await expect(row).toContainText('运行镜像已核对，实例已就绪')
+    await expect(row.locator('.ks-summary .ks-status')).toHaveText('部署成功')
+    await expect(row).not.toContainText(expected)
+    await expect(row).toContainText('部署后服务运行正常')
     assert.deepEqual(await commands(page, 'recheck'), [{ id: serviceId, batchId,
       expectedSubject: catalog.accountSubject, expectedEpoch: catalog.accountEpoch }])
     await noResubmit(page)
@@ -2619,25 +2680,25 @@ test('S03 · 真实后台按原运行重新核验指定提交，只有证据恢�
 
 for (const switched of [true, false]) {
   test('S06 · ' + (switched ? '切号' : '同号换代') + '后关闭旧确认，只能用新预览提交', () => withPanel(async page => {
-    await click(card(page), '预生产部署')
-    await expect(dialog(page).getByRole('button', { name: '确认部署' })).toBeEnabled()
+    await click(card(page), '运行')
+    await expect(dialog(page).getByRole('button', { name: '确定' })).toBeEnabled()
     await page.evaluate(switched => {
       if (switched) fixture.identity = 'b'.repeat(64)
       fixture.epoch = 'epoch-2'
       fixture.store.services[0].alias = '已核实的目录'
-      window.dispatchEvent(new Event('focus'))
+      fixture.changed({ 'ks.connection': { newValue:{accountSubject:fixture.identity,accountEpoch:fixture.epoch,connection:'online'} } })
     }, switched)
     await expect(card(page)).toContainText('已核实的目录')
     await expect(dialog(page)).toHaveCount(0)
     await noResubmit(page)
-    assert.equal(await count(page, 'preview'), 1)
-    await click(card(page), '预生产部署')
-    await click(dialog(page), '确认部署')
-    assert.deepEqual((await commands(page, 'preview'))[1], {
-      expectedSubject: (switched ? 'b' : 'a').repeat(64), expectedEpoch: 'epoch-2',
-      ids: [serviceId], branch: 'develop', checks: {}, target: 'pre',
-    })
-    assert.deepEqual(await commands(page, 'submit'), [{ token: 'plan-2' }])
+    assert.equal(await count(page, 'preview'), 0)
+    await click(card(page), '运行')
+    await click(dialog(page), '确定')
+    await expect.poll(() => count(page, 'submit')).toBe(1)
+    const [payload] = await commands(page,'preview')
+    assert.equal(payload.expectedSubject, (switched ? 'b' : 'a').repeat(64))
+    assert.equal(payload.expectedEpoch, 'epoch-2')
+    assert.deepEqual(await commands(page, 'submit'), [{ token: 'plan-1' }])
   }))
 }
 
@@ -2646,14 +2707,14 @@ test('U01 · 生产实例加载、确实为空和刷新恢复，始终只读', (
   await page.evaluate(() => { fixture.empty = fixture.holdDeployments = 'prd-cluster' })
   await click(page, '生产')
   const panel = page.locator('#panel-service')
-  await expect(panel).toContainText('正在查生产实例…')
+  await expect(panel).toContainText('正在读取服务…')
   await expect(panel).not.toContainText('当前环境暂无可查看的服务')
   await page.evaluate(() => { fixture.holdDeployments = ''; fixture.resumeDeployments() })
   await expect(panel).toContainText('当前环境暂无可查看的服务，请刷新或检查项目权限。')
-  await expect(panel).not.toContainText('正在查生产实例')
+  await expect(panel).not.toContainText('正在读取服务')
   await page.evaluate(() => { fixture.empty = '' })
   await click(page, '刷新')
-  await expect(card(page)).toContainText('实例就绪 1 / 2')
+  await expect(card(page)).toContainText('正在更新')
   for (const name of ['批量', '生产打包', '预生产部署', '测试部署', '关联项目'])
     await expect(panel.getByRole('button', { name, exact: true })).toHaveCount(0)
   await noResubmit(page)
@@ -2672,18 +2733,19 @@ test('U07 · 仅人工核对的任务保留占用但不轮询，明确结束后�
   await page.clock.fastForward(90000)
   assert.equal(await count(page, 'poll'), 0)
   await click(page, '全部服务')
-  await click(card(page), '预生产部署')
+  await click(card(page), '运行')
   await expect(dialog(page)).toContainText('该服务已在运行中心跟踪')
-  await expect(dialog(page).getByRole('button', { name: '确认部署' })).toBeDisabled()
+  await expect(dialog(page).getByRole('button',{name:'确定'})).toBeDisabled()
+  assert.equal(await count(page, 'submit'), 0)
   await page.keyboard.press('Escape')
   await page.locator('.ks-tabs').getByText('运行中心').click()
   await click(card(page), '结束本地跟踪')
   await click(dialog(page), '确认结束本地跟踪')
-  await expect(card(page).locator('.ks-summary .ks-status')).toHaveText('结果待核验')
+  await expect(card(page).locator('.ks-summary .ks-status')).toHaveText('结果待确认')
   assert.equal(await count(page, 'resolve'), 1)
   await click(page, '全部服务')
-  await click(card(page), '预生产部署')
-  await expect(dialog(page).getByRole('button', { name: '确认部署' })).toBeEnabled()
+  await click(card(page), '运行')
+  await expect(dialog(page).getByRole('button', { name: '确定' })).toBeEnabled()
   await noResubmit(page)
 }, { hash: '#service-runs', clock: true }))
 
@@ -2699,21 +2761,22 @@ test('F04 · 选择原页后才允许提交，按批次定位服务，返回只�
       before: { ...route, status: 503, timestamp, startedAt: timestamp - 25, durationMs: 25,
         source: 'original', evidence: 'browser' } }
   }, id)
-  await click(card(page), '预生产部署')
+  await click(card(page), '运行')
   const modal = dialog(page)
+  await modal.getByText('原页验证提醒').click()
   await modal.getByLabel('完成后提醒我验证').check()
-  const confirm = modal.getByRole('button', { name: '确认部署' })
+  const confirm = modal.getByRole('button', { name: '确定' })
   await expect(confirm).toBeDisabled()
   await modal.getByLabel('原页请求短号').fill(id)
   await click(modal, '核实短号')
   const request = modal.getByLabel('选择原页请求与本批服务')
-  await expect(request.getByRole('option').last()).toContainText('POST api.invalid /lessons/:id · 预生产 · 教学中心 / academy / api')
+  await expect(request.getByRole('option').last()).toContainText('POST api.invalid /lessons/:id 预生产 教学中心 / academy / api')
   await request.selectOption('0')
   await expect(confirm).toBeEnabled()
   await confirm.press('Enter')
   const section = page.getByRole('region', { name: '原页验证' })
   await expect(card(page)).toHaveAttribute('aria-current', 'true')
-  await expect(section.getByRole('paragraph').filter({ hasText: '平台已部署' })).toHaveText(/^平台已部署 · 实例已就绪 ·\s*页面待验证$/)
+  await expect(section.getByRole('paragraph').filter({ hasText: '部署成功' })).toHaveText(/^部署成功，服务运行正常 ·\s*页面待验证$/)
   await expect(section).toContainText('原页 front.invalid')
   const back = section.getByRole('button', { name: '返回原页验证' })
   await expect(back).toBeDisabled()
@@ -2733,7 +2796,7 @@ test('F08 · 320 像素双倍字号按项目分批，保存只读核对，键盘
   await click(page, '批量')
   await page.getByLabel('选择 自动评测').check()
   await page.getByLabel('选择 智能助手').check()
-  await click(page, '保存组合与分批发布')
+  await click(page, '保存为发布组合')
   const modal = dialog(page)
   await click(modal, '用已选 2 项新建组合')
   await modal.getByLabel('组合名称').fill('依赖和调用方')
@@ -2771,7 +2834,7 @@ test('F09 · 指定提交核验候选，复制时逐项拦截端口、运行 UID
   await expect(modal.getByRole('button', { name: '重新预览' })).toBeDisabled()
   await pin.fill(commit)
   await click(modal, '重新预览')
-  await expect(modal).toContainText('本次已指定 ' + commit)
+  await expect(modal).toContainText('将使用指定的代码版本 ' + commit)
   assert.deepEqual((await commands(page, 'preview')).at(-1).expectedCommits, { [serviceId]: commit })
   assert.equal(await count(page, 'packageHistory'), 0)
   const run = await page.evaluate(() => fixture.prior)
@@ -2807,19 +2870,84 @@ test('F09 · 指定提交核验候选，复制时逐项拦截端口、运行 UID
   }
   await noResubmit(page)
 }))
-test('B2 · 其他流水线提交到同一目标后，回焦必须作废原确认', () => withPanel(async page => {
-  await click(card(page), '预生产部署')
-  const confirm = dialog(page).getByRole('button', { name: '确认部署', exact: true })
+test('B2 · 确认时其他窗口已更新，未签发的预览不能提交', () => withPanel(async page => {
+  await click(card(page), '运行')
+  const confirm = dialog(page).getByRole('button', { name: '确定', exact: true })
   await expect(confirm).toBeEnabled()
   await page.evaluate(() => {
-    fixture.previewOverride = { targetRevision: 1 }
+    fixture.noToken = true
+    fixture.previewOverride = { targetRevision:1, error:'其他窗口已提交' }
     window.dispatchEvent(new Event('focus'))
   })
-  await expect.poll(() => count(page, 'preview')).toBe(2)
-  assert.equal((await commands(page, 'preview'))[1].compareOnly, true)
-  await expect(dialog(page)).not.toContainText('只读核对原预览')
-  await expect(dialog(page)).toContainText('academy / api · 其他窗口提交记录已变化')
-  await expect(confirm).toBeDisabled()
-  await expect(dialog(page)).toContainText('原确认已失效，请重新预览。')
+  assert.equal(await count(page, 'preview'), 0)
+  await confirm.click()
+  await expect(dialog(page)).toContainText('其他窗口已提交')
   await noResubmit(page)
+}))
+
+test('手动刷新时保持当前内容可见，切窗不会重启正在同步的请求', () => withPanel(async page => {
+  await expect(card(page)).toContainText('pre-deployed')
+  await page.getByLabel('搜索服务').fill('自动评测')
+  const before = await readCounts(page)
+  await page.evaluate(() => {
+    const send = chrome.runtime.sendMessage
+    chrome.runtime.sendMessage = async message => {
+      if (message.ks === 'sync') await new Promise(resolve => { fixture.finish = resolve })
+      return send(message)
+    }
+  })
+  await click(page, '刷新')
+  await page.waitForFunction(() => fixture.finish)
+  await expect(card(page)).toBeVisible()
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('blur'))
+    window.dispatchEvent(new Event('focus'))
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await expect(page.getByLabel('搜索服务')).toHaveValue('自动评测')
+  await expect(card(page)).toContainText('pre-deployed')
+  await page.evaluate(() => fixture.finish())
+  await expect(page.locator('#panel-service [aria-busy=true]')).toHaveCount(0)
+  const after = await readCounts(page)
+  assert.equal(after.identity - before.identity, 1)
+  assert.equal(after.sync - before.sync, 1)
+}))
+
+test('关联项目按多关键词查找项目和服务，Escape 退出搜索保留原值，失焦不清空', () => withPanel(async page => {
+  await expect(card(page)).toContainText('pre-deployed')
+  await page.evaluate(() => {
+    const first = fixture.store.services[0]
+    for (let i = 0; i < 25; i++) {
+      const projectId = 'project-' + i
+      for (let j = 0; j < 12; j++) {
+        const pipeline = 'web-' + j
+        fixture.store.services.push({ ...first, projectId, project: '教学实验 ' + i, pipeline,
+          alias: '前端 ' + j, id: [first.cluster, projectId, pipeline].join(':') })
+      }
+    }
+    fixture.changed()
+  })
+  await page.getByLabel('搜索服务').fill('project-24 web-11')
+  await expect(card(page)).toContainText('前端 11')
+  await expect(card(page)).toContainText('教学实验 24')
+  await expect(card(page)).not.toContainText('project-24 / web-11')
+  await click(card(page), '关联项目')
+  const modal = dialog(page)
+  const project = modal.getByRole('combobox', { name: 'KubeSphere 项目' })
+  const service = modal.getByRole('combobox', { name: '预生产服务' })
+  await project.fill('教学 PROJECT-18')
+  await expect(modal.getByRole('listbox').getByRole('option')).toHaveCount(1)
+  await project.press('Enter')
+  await expect(service).toHaveValue('')
+  await service.fill('前端 WEB-10')
+  await modal.getByRole('option', { name: '前端 10 / web-10' }).click()
+  await expect(service).toHaveValue('前端 10 / web-10')
+  await service.fill('没有这个服务')
+  await expect(modal.getByText(/没有匹配项/)).toBeVisible()
+  await service.press('Escape')
+  const before = await readCounts(page)
+  await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')) })
+  await expect(service).toHaveValue('前端 10 / web-10')
+  assert.deepEqual(await readCounts(page), before)
+  assert.equal(await count(page, 'release.save'), 0)
 }))

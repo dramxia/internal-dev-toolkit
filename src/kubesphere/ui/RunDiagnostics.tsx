@@ -8,59 +8,55 @@ import { imageName } from '../mate/templateTargets'
 import type { Batch, Task } from '../mate/types'
 import type { ReleaseJob } from './api'
 import { useServices } from './context'
-import { Diagnostics } from './Diagnostics'
 import { Busy, ErrorNote, time, useAction, useExpired, useQuery } from './shared'
 
 type Props = { batch: Batch; task: Task; job?: ReleaseJob }
 type Status = ReturnType<typeof taskStatus>
 export function instanceFact(status: Status) {
   switch (status.instanceStatus) {
-    case 'ready': return status.restarted ? '重启后实例已就绪' : '运行镜像已核对，实例已就绪'
-    case 'rolling': return '正在等待实例就绪'
-    case 'missing': return '实例证据不完整'
-    case 'conflict': return '实例或镜像证据冲突'
-    default: return '实例待核验'
+    case 'ready': return status.restarted ? '重启后服务运行正常' : '部署后服务运行正常'
+    case 'rolling': return '正在检查服务是否正常'
+    case 'conflict': return '服务状态或版本与预期不符'
+    default: return '暂时无法确认服务是否正常'
   }
+}
+
+export function taskLabel(task: Task, status: Status) {
+  if (status.notAccepted) return status.notAccepted === '未发送请求' ? '未提交' : '提交被拒绝'
+  const action = task.mode === 'package' ? '打包' : status.action === 'restart' ? '重启' : '部署'
+  if (status.phase === 'success') return action + '成功'
+  if (status.phase === 'failed') return status.deployed ? '后续步骤失败' : action + '失败'
+  if (status.phase === 'running') return task.readinessUntil ? '正在检查服务' : action + '中'
+  if (status.phase === 'unknown') return '提交结果待确认'
+  if (status.phase === 'unverified') return '结果待确认'
+  return status.label
 }
 
 export function resultGroup(status: Status) {
   if (status.phase === 'success') return '已完成'
-  if (status.notAccepted === '未发送请求') return '未发出'
-  if (status.notAccepted) return '已拒绝'
-  if (status.deployed) return status.action === 'restart' ? '重启待核' : '已部署待核'
-  if (status.phase === 'failed') return status.accepted ? '运行失败' : '受理待核'
+  if (status.notAccepted === '未发送请求') return '未提交'
+  if (status.notAccepted) return '提交被拒绝'
+  if (status.phase === 'failed') return status.deployed ? '后续步骤失败' : '失败'
   if (status.phase === 'skipped') return '已跳过'
-  if (status.phase === 'submitting') return '正在提交'
-  return status.accepted ? '已受理待核' : '受理待核'
+  if (['submitting', 'queued', 'running', 'paused'].includes(status.phase)) return '进行中'
+  return '待确认'
 }
 
 export function TaskFacts({ task, status }: { task: Task; status: Status }) {
+  if (status.notAccepted) return <p>{status.notAccepted === '未发送请求' ? '任务没有发出。' : 'KubeSphere 拒绝了这次提交。'}</p>
+  if (task.mode === 'package') return <p>本次只打包，不部署。</p>
   const restart = status.action === 'restart'
-  const target = confirmedTarget(task)
-  const { active, online } = useServices()
-  const [open, setOpen] = useState(false)
-  const fact = status.notAccepted || (status.accepted ? '平台已受理' : '未确认受理')
-  const failed = status.phase === 'failed' && status.deployed
-  const action = restart ? '重启' : '发布'
-  const stage = status.deployed ? action + '阶段已执行' : task.deployed === false ? action + '阶段已跳过' : action + '阶段待核'
-  return <>
-    <p>{fact}
-      {task.mode === 'deploy' && !status.notAccepted && <> · {stage} · {instanceFact(status)}</>}
-      {restart && ' · 未指定更新镜像'}
-      {failed && ' · 流水线失败，请核对原运行'}
-    </p>
-    {task.mode === 'deploy' && !status.notAccepted && (target ? <>
-      <button className="ks-text" disabled={!active || !online} aria-expanded={open}
-        onClick={() => setOpen(!open)}>{open ? '收起实例诊断' : status.ready || status.restarted ? '查看实例诊断' : '查异常实例'}</button>
-      {open && active && online && <Diagnostics workload={target} initialSection="instances" />}
-    </> : <p className="ks-meta">缺少可核实的原负载标识，请从流水线核对部署目标。</p>)}
-  </>
+  if (status.deployed) return <p>{restart && '本次只重启服务。'}
+    {status.phase === 'failed' && (restart ? '已重启，但后续步骤失败。' : '已部署，但后续步骤失败。')}
+    {instanceFact(status)}</p>
+  if (task.deployed === false) return <p>本次没有{restart ? '重启' : '部署'}服务。</p>
+  return null
 }
 
 function stageName(task: Task, status: Status) {
   const stage = task.stage || task.run?.stage
   if (stage && /^(?:[\u4e00-\u9fa5]{1,24}|Build|Checkout|Deploy|Test|Scan|Sonar|Semgrep)$/i.test(stage)) return stage
-  if (status.instanceCheckedAt) return '实例核验'
+  if (status.instanceCheckedAt) return '检查服务状态'
   if (status.deployed) return status.action === 'restart' ? '重启后核验' : '部署后核验'
   if (!status.accepted) return '提交与受理'
   return '阶段待核实'
@@ -81,7 +77,7 @@ function missing(task: Task, status: Status) {
   if (task.mode === 'deploy') {
     if (!confirmedTarget(task)) gaps.push('确认时的负载身份')
     if (!status.deployed && task.deployed !== false) gaps.push('发布阶段结果')
-    if (!status.ready && !status.restarted) gaps.push('实例就绪证据')
+    if (!status.ready && !status.restarted) gaps.push('服务状态')
   }
   return gaps.join('、') || '请核对原运行和各阶段结果'
 }
@@ -143,7 +139,9 @@ function Draft({ info }: { info: Props }) {
   if (data.expires && expired) return <p role="status">关联请求已过期，请重新展开草稿。</p>
   if (error) return <ErrorNote error={error} />
   return <div className="ks-stack">
-    <code style={{ whiteSpace: 'pre-wrap' }}>{data.text}</code>
+    <p>{info.task.service.alias || info.task.service.pipeline} · {info.task.branch} · {taskLabel(info.task, taskStatus(info.task, info.batch, info.job))}</p>
+    <p className="ks-meta">复制内容包含运行时间、版本编号和排查所需的技术信息{data.expires && '，以及关联的页面请求'}。</p>
+    <details><summary>查看将复制的完整内容</summary><code style={{ whiteSpace: 'pre-wrap' }}>{data.text}</code></details>
     <button className="btn btn-ghost" disabled={!!busy} onClick={() => act('正在核对', async () => {
       setCopied(false)
       const latest = await read()

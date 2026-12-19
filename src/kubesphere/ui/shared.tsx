@@ -4,9 +4,11 @@ import { useServices } from './context'
 import { POLICY } from '../mate/defaults'
 import { phaseText } from '../mate/runstate'
 import { pipelineUrl, runUrl, workloadUrl } from '../mate/catalog'
-import type { RunControl, RunSummary, Service, Task, Workload } from '../mate/types'
+import type { DisplayRun } from '../mate/deployedBranch'
+import type { Service, Task, Workload } from '../mate/types'
 
 const icons = {
+  play: 'M6 4v16l14-8Z',
   search: 'M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0m-2.5 5.5L21 21',
   refresh: 'M21 5v5h-5M3 19v-5h5M4 9a8.4 8.4 0 0 1 16-1l1 2M3 14l1 2a8.4 8.4 0 0 0 16-1',
   star: 'm12 3 2.8 5.9 6.6.9-4.8 4.6 1.2 6.5-5.8-3.1-5.8 3.1 1.2-6.5-4.8-4.6 6.6-.9Z',
@@ -45,7 +47,13 @@ export function Busy({ children }: { children: ReactNode }) {
 }
 
 export function ErrorNote({ error, retry }: { error?: string; retry?: () => void }) {
-  return error ? <div className="ks-note ks-error" role="alert">{error}
+  const message = error
+    ?.replace('负载名称与所选服务不符', '实际要部署的服务和所选服务不一致')
+    .replace('发布目标缺失、重复或已重建，请重新同步并核对工作负载 UID', '找不到原来的服务，请刷新列表后重新选择')
+    .replace('前批目标或版本已变化，或无法确认全部实例就绪', '上一批服务或版本已变化，或暂时无法确认运行是否正常')
+    .replace('无权查看生产实例', '无权查看生产服务状态')
+    .replace('无权查看实例', '无权查看服务状态')
+  return message ? <div className="ks-note ks-error" role="alert">{message}
     {retry && <button className="ks-text" onClick={retry}>重试</button>}</div> : null
 }
 
@@ -71,26 +79,41 @@ export function useAction() {
 }
 
 // 读取结果只属于发起查询时的环境和目标。切换环境时立即隐藏旧数据，丢弃迟到的响应。
-export function useQuery<T>(key: string, read: (display: Display) => Promise<T>, active = true) {
+export function useQuery<T>(key: string, read: (display: Display) => Promise<T>, active = true,
+  pollWhile?: (data: T) => boolean) {
   const { active: foreground, catalog } = useServices()
   const [revision, setRevision] = useState(0)
   const id = JSON.stringify([key, revision, catalog.accountSubject, catalog.accountEpoch])
   const [result, setResult] = useState<{ id: string; data?: T; error?: string; at?: number }>()
   useEffect(() => {
     if (!key || !active || !foreground) return
-    if (result?.id === id && result.at && Date.now() - result.at < POLICY.latestTtl) return
     const controller = new AbortController()
     const signal = controller.signal
-    const deadline = Date.now() + POLICY.evidenceTimeout
-    void Promise.resolve().then(() => {
-      signal.throwIfAborted()
-      return read({ signal, catalog, deadline })
-    }).then(data => {
-      if (!signal.aborted) setResult({ id, data, at: Date.now() })
-    }, error => {
-      if (!signal.aborted) setResult({ id, error: error?.message || '读取失败' })
-    })
-    return () => controller.abort()
+    let timer: number | undefined
+    function schedule(data: T, age = 0) {
+      if (pollWhile?.(data)) timer = window.setTimeout(load, Math.max(0, POLICY.panelPoll - age))
+    }
+    function load() {
+      if (pollWhile && document.hidden) {
+        document.addEventListener('visibilitychange', load, { once: true, signal })
+        return
+      }
+      const deadline = Date.now() + POLICY.evidenceTimeout
+      void Promise.resolve().then(() => {
+        signal.throwIfAborted()
+        return read({ signal, catalog, deadline })
+      }).then(data => {
+        if (signal.aborted) return
+        setResult({ id, data, at: Date.now() })
+        schedule(data)
+      }, error => {
+        if (!signal.aborted) setResult({ id, error: error?.message || '读取失败' })
+      })
+    }
+    const age = result?.id === id && result.at ? Date.now() - result.at : Infinity
+    if (age >= POLICY.latestTtl) load()
+    else if (result?.data !== undefined) schedule(result.data, age)
+    return () => { window.clearTimeout(timer); controller.abort() }
   }, [id, active, foreground])
   const current = result?.id === id && key ? result : undefined
   return { data: current?.data, error: current?.error, loading: !!key && !current,
@@ -129,13 +152,22 @@ export function ConsoleLink({ service, run, workload, children }: {
   return <a className="ks-link" href={url} target="_blank" rel="noopener noreferrer">{children}<Icon name="external" /></a>
 }
 
-export function RunRow({ service, run }: { service: Service; run: RunSummary }) {
-  return <div className="ks-row ks-wrap ks-meta">
-    <ConsoleLink service={service} run={run.runName}>#{run.number || run.runName}</ConsoleLink>
-    <Status value={run.phase} />
-    {run.stage && <span>{run.stage}</span>}
-    <span className="ks-right">{time(run.created)}</span>
-    {run.duration != null && <span>{Math.round(run.duration / 1000)} 秒</span>}
+export function RunRow({ service, run, recent, showInitiator }: {
+  service: Service; run: DisplayRun; recent?: boolean; showInitiator?: boolean
+}) {
+  const phase = run.cancelled ? 'cancelled' : run.activity ?? run.phase
+  return <div className="ks-run ks-meta">
+    <div className="ks-row ks-wrap">
+      {recent && <span>最近运行</span>}
+      <ConsoleLink service={service} run={run.runName}>#{run.number || run.runName}</ConsoleLink>
+      <Status value={phase}>{phase === 'success' ? '运行成功' : phase === 'failed' ? '运行失败' :
+        phase === 'unverified' ? '状态待确认' : null}</Status>
+      {showInitiator && <span className="ks-initiator ks-right">发起人{run.initiator ? <> <bdi>{run.initiator}</bdi></> : '未知'}</span>}
+    </div>
+    {!recent && <div className="ks-row ks-wrap">
+      {run.branch && <span>分支 <bdi className="ks-branch">{run.branch}</bdi></span>}
+      <span className="ks-right">{time(run.created)}</span>
+    </div>}
   </div>
 }
 
@@ -158,18 +190,7 @@ export function Copy({ text, children }: { text: string; children: ReactNode }) 
   </div>
 }
 
-export const controlNames = { sonar: 'Sonar 代码检查', semgrep: 'Semgrep 安全扫描', arm: 'ARM 镜像' }
-export function ChecksSummary({ controls, stages }: { controls?: RunControl[]; stages?: string[] }) {
-  const values = controls?.flatMap(c => c.key === 'pre' || c.key === 'test' ? [] :
-    [controlNames[c.key] + ' · ' + (c.value === undefined ? '未提供' : c.value ? '开' : '关') +
-      (c.choices?.length === 1 ? '（固定）' : '')])
-  return <>
-    <div className="ks-row ks-wrap ks-meta">{values?.length
-      ? values.map(value => <span key={value}>{value}</span>) : '未提供可选检查项'}</div>
-    {!!stages?.length && <p className="ks-meta">检查阶段 · {stages.join(' → ')}</p>}
-  </>
-}
-
+export const controlNames = { sonar: 'Sonar 代码检查', semgrep: 'Semgrep 安全扫描', arm: '同时打包 ARM 版本' }
 export function useExpired(expires?: number) {
   const [, refresh] = useState(0)
   useEffect(() => {

@@ -23,6 +23,10 @@ export function isActive(phase: Phase): boolean {
   return ['submitting', 'unknown', 'queued', 'running', 'paused'].includes(phase)
 }
 
+export function inProgress(run: RunSummary & Pick<RunDetail, 'activity' | 'cancelled'>) {
+  return !run.cancelled && (isActive(run.activity ?? run.phase) || !!run.possiblyActive)
+}
+
 export const following = (t: Task) => isActive(t.phase) || !!t.readinessUntil
 export const canEndTracking = (t: Task) => following(t) && (t.phase === 'unknown' || t.trackingError === true)
 export const canRecheck = (t: Task) => !following(t) && checkedPhase(t) === 'unverified' && !!t.run?.runName
@@ -121,7 +125,7 @@ export function taskStatus(task: ObservedTask, batch?: Batch, job?: JobTarget) {
   const label = task.trackingError && following(task) ? '跟踪异常'
     : action === 'restart' && phase === 'success' ? '已核实重启'
     : action === 'restart' && phase === 'unverified' ? restarted ? '已重启，版本待核验' : '重启待核验'
-    : task.readinessUntil ? '核对实例就绪'
+    : task.readinessUntil ? '正在检查服务'
     : phase === 'unknown' && accepted ? '原运行待核实' : phaseText[phase]
   const reason = noAcceptance(task)
   const notAccepted = reason === 'unsent' ? '未发送请求' : reason === 'refused' ? '平台已拒绝请求' : undefined
@@ -196,6 +200,35 @@ const failed = /^(?:FAILURE|FAILED|ABORTED|ERROR|CANCELED|CANCELLED|UNSTABLE|TIM
 const cancelled = /^(?:ABORTED|CANCELED|CANCELLED)$/i
 const paused = /^(?:PAUSED|PAUSED_PENDING_INPUT|PENDING_INPUT|WAITING_FOR_INPUT|WAITING_FOR_APPROVAL)$/
 const running = /^(?:RUNNING|IN_PROGRESS|INPROGRESS)$/
+const queued = /^(?:QUEUED|PENDING|WAITING|NOT_STARTED)$/
+
+// 控制台「最后消息」只展示第一条触发说明。仅提取明确的发起人，不传出消息原文。
+function runInitiator(tags: Record<string, unknown>, info: Record<string, unknown>) {
+  function name(raw: unknown) {
+    const value = text(raw).trim()
+    if (/^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._@+·'()-]{0,79}$/u.test(value)) return value
+  }
+  const causes = Array.isArray(info.causes) ? info.causes : []
+  const message = text(fields(causes[0]).shortDescription).trim()
+  const initiator = name(/^Started by user[ \t]+(.+)$/i.exec(message)?.[1])
+  if (initiator) return initiator
+  const creator = name(tags['devops.kubesphere.io/creator']) ?? name(tags['kubesphere.io/creator'])
+  if (creator) return creator
+  const users = new Set<string>()
+  for (const cause of causes) {
+    const { userName, userId } = fields(cause)
+    const user = name(userName) ?? name(userId)
+    if (user) users.add(user)
+  }
+  if (users.size === 1) return [...users][0]
+}
+
+// 控制台按 Jenkins state 展示进度。平台 phase 可能滞后，且排队和等待审核时两者的命名不同。
+function activity(value: string): RunDetail['activity'] {
+  if (paused.test(value)) return 'paused'
+  if (running.test(value)) return 'running'
+  if (queued.test(value)) return 'queued'
+}
 
 function readPhase(status: string, state: string, result: string): Phase {
   if ([status, result, state].some((value) => failed.test(value))) {
@@ -245,8 +278,7 @@ export function parseRun(raw: unknown): RunDetail {
   const result = text(info.result).toUpperCase()
   const phaseName = text(status.phase).toUpperCase()
   const phase = readPhase(phaseName, state, result)
-  const activeSignal = [phaseName, state, result].some(value =>
-    running.test(value) || paused.test(value) || /^(QUEUED|PENDING|WAITING|NOT_STARTED)$/.test(value))
+  const activeSignal = [phaseName, state, result].some(activity)
   const creation = instant(meta.creationTimestamp)
   // 列表和回执核对沿用旧时间回退。重试排序另行要求真实创建时间。
   const created =
@@ -258,10 +290,14 @@ export function parseRun(raw: unknown): RunDetail {
   const queuedAt = instant(info.enQueueTime)
   const earliest = queuedAt ?? creation
   const uid = text(meta.uid)
-  const invalidEvidence = invalid || badNumber || (annotationValue != null && !parsed) ||
-    (isActive(phase) && (completedAt !== undefined || state === 'FINISHED')) ||
+  const invalidIdentity = badNumber || (annotationValue != null && !parsed) ||
     (meta.uid != null && !/^[a-zA-Z0-9._-]{1,128}$/.test(uid)) ||
-    (meta.resourceVersion != null && !text(meta.resourceVersion)) ||
+    (meta.resourceVersion != null && !text(meta.resourceVersion))
+  // 开始时间可能尚未同步或精度不同。时间校验仍约束发布、重试和复用，不覆盖明确的执行进度。
+  const progress = state || (!result || result === 'UNKNOWN' ? phaseName : '')
+  const display = activity(progress) ?? (progress && isActive(phase) && progress !== 'FINISHED' ? 'unverified' : undefined)
+  const invalidEvidence = invalid || invalidIdentity ||
+    (isActive(phase) && (completedAt !== undefined || state === 'FINISHED')) ||
     Number.isNaN(creation) || Number.isNaN(queuedAt) ||
     (creation && queuedAt !== undefined && queuedAt < creation) ||
     (earliest && startedAt !== undefined && startedAt < earliest) ||
@@ -292,6 +328,8 @@ export function parseRun(raw: unknown): RunDetail {
   return {
     runName,
     number: badNumber ? '' : id,
+    initiator: runInitiator(tags, info),
+    activity: !invalidIdentity && !Number.isFinite(completedAt) ? display : undefined,
     phase: invalidEvidence ? 'unverified' : phase,
     ...(invalidEvidence && (activeSignal || isActive(phase)) && { possiblyActive: true }),
     created,
@@ -334,7 +372,7 @@ export function parseStages(raw: unknown): Stage[] {
 }
 
 /** 只从运行详情提取可供本地历史记录保存的字段。 */
-export function summary(run: RunDetail): RunSummary {
+export function summary(run: RunSummary): RunSummary {
   const { runName, number, phase, created, duration, stage, uid, startedAt, completedAt, missingCreation, invalidEvidence } = run
   return { runName, number, phase, created, duration, stage, uid, startedAt, completedAt, missingCreation,
     invalidEvidence, possiblyActive: run.possiblyActive, requestKey: run.requestKey }

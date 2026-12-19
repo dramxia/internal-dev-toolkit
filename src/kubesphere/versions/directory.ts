@@ -63,9 +63,17 @@ export function rowsFor(env: Env, services: Service[], deployments: Deployment[]
 
 export const rowTitle = (row: Row) => row.service?.alias || row.service?.pipeline || row.deployment!.name
 
+export function projectLabel(s: Service) {
+  return s.project.replace(/^(预生产|测试|生产)(环境)?[ ·-]*/, '') || s.project
+}
+
+export const rowIdentity = (row: Row) => JSON.stringify([row.cluster, rowTitle(row),
+  row.service ? projectLabel(row.service) : row.deployment?.namespace])
+
 export function directorySearch(rows: Row[]) {
   const names = new Map<string, number>()
   const uniqueOwners = uniqueIndex(rows.filter(r => r.deployment), row => workloadKey(row.deployment!))
+  const identities = uniqueIndex(rows, rowIdentity)
   const fields = new Map<Service, string[]>()
   const ordered = rows.map(row => {
     const title = rowTitle(row)
@@ -81,7 +89,7 @@ export function directorySearch(rows: Row[]) {
     return { row, groups }
   }).sort(({ row: a }, { row: b }) => Number(!!b.favorite?.favorite) - Number(!!a.favorite?.favorite) ||
     (b.service?.lastUsed ?? 0) - (a.service?.lastUsed ?? 0))
-  return { names, uniqueOwners, filter(query: string, favorites = false) {
+  return { names, uniqueOwners, identities, filter(query: string, favorites = false) {
     const terms = searchTerms(query)
     return ordered.filter(({ row, groups }) => (!favorites || row.favorite?.favorite) &&
       (!terms.length || groups.some(group => terms.every(term => group.some(f => f.includes(term))))))

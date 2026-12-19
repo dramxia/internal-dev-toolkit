@@ -5,10 +5,13 @@ import { assertItems, bounded, differences, issueFor, request, reviewError } fro
 import type { waveReview } from '../groups/waves'
 import { fullCommit } from '../mate/resultEvidence'
 import { useVerification } from './LookupVerification'
+import { flags, ParameterFields, useParameters } from './RunSettings'
+import { SearchSelect } from './SearchSelect'
+import { switchValue } from '../mate/template'
 import { PackageHistory } from './PackageHistory'
 import { accountFields, PanelError, send, type Checks, type Plan, type PreviewItem, type Target } from './api'
 import { useServices } from './context'
-import { Busy, ChecksSummary, controlNames as controls, Dialog, ErrorNote, RunRow, serviceName, time, useAction, useExpired } from './shared'
+import { Busy, controlNames as controls, Dialog, ErrorNote, RunRow, serviceName, time, useAction, useExpired } from './shared'
 
 const targets = { test: '测试部署', pre: '预生产部署', package: '生产打包' }
 
@@ -17,24 +20,13 @@ function Item({ service, item, checks, expires, hidden }: {
 }) {
   return <section className="ks-stack ks-divider" style={{ overflowWrap: 'anywhere' }}>
     <div className="ks-row ks-wrap"><strong className="ks-flex">{serviceName(service)}</strong>
-      <span className="ks-tag">{item.error ? '阻断' : item.duplicate ? '跟踪' : '新增'}</span></div>
+      <span className="ks-tag">{item.error ? '需要处理' : item.duplicate ? '沿用原任务' : '新任务'}</span></div>
     {hidden && <p className="ks-note">此服务在列表中已隐藏</p>}
-    <code>{service.repository} · {item.branch}</code>
-    {item.buildStages?.length ? <p className="ks-meta">构建 · {item.buildStages.join(' → ')}</p> : null}
-    {item.deployStages?.length ? <p className="ks-meta">部署 · {item.deployStages.join(' → ')}</p> : null}
-    <ChecksSummary controls={item.controls} stages={item.scanStages} />
-    {item.releaseTarget && <div className="ks-stack ks-meta">
-      <strong>{item.releaseTarget.action === 'restart' ? '仅重启工作负载，未指定更换镜像' :
-        '更新镜像 · 容器 ' + item.releaseTarget.container}</strong>
-      <code>{item.releaseTarget.cluster} / {item.releaseTarget.namespace} / {item.releaseTarget.kind} / {item.releaseTarget.name}</code>
-      <code>对象 UID · {item.releaseTarget.uid}</code>
-    </div>}
-    {item.imageTargets?.map((i, n) => <code key={n}>镜像 · {i.repository}:{i.tagPattern}</code>)}
-    {item.mandatoryScans && <p className="ks-meta">强制检查 · {item.mandatoryScans.join('、') || '无'} · ARM 镜像
-      {item.armRequested ? '已请求，架构待核验' : '未请求'}</p>}
-    {typeof item.supportsPin === 'boolean' && <p className="ks-meta">
-      {item.supportsPin ? '模板支持指定提交' : '旧模板无法锁定提交'} ·
-      {item.expectedCommit && item.versionPinned ? ' 本次已指定 ' + item.expectedCommit : ' 跟随分支'}</p>}
+    <p>分支 <bdi className="ks-branch">{item.branch}</bdi></p>
+    {item.releaseTarget?.action === 'restart' && <p className="ks-note">这次只重启服务，不会更换版本。</p>}
+    {item.expectedCommit && item.versionPinned && <p>将使用指定的代码版本 <code>{item.expectedCommit}</code></p>}
+    {item.supportsPin === false && !item.warnings?.some(w => w.includes('无法锁定')) &&
+      <p className="ks-note">无法固定代码版本，排队时分支可能更新。</p>}
     {item.warnings?.map((warning, i) => <p key={i} className="ks-note">{warning}</p>)}
     {!item.error && item.duplicate && <div className="ks-note ks-stack">已有相同参数的任务，确认后跟踪原运行。
       <RunRow service={service} run={item.duplicate} /></div>}
@@ -73,10 +65,25 @@ export function Preview(props: Props) {
   const [owner] = useState([catalog.accountSubject, catalog.accountEpoch])
   const changed = owner[0] !== catalog.accountSubject || owner[1] !== catalog.accountEpoch
   useLayoutEffect(() => { if (changed) props.close() }, [changed])
-  return changed ? null : <Review key={props.target} {...props} />
+  if (changed) return null
+  return props.wave || props.target === 'package'
+    ? <Review key={props.target} {...props} initialBranch={props.wave?.intent.branch ?? 'release'} />
+    : <BranchReview {...props} />
 }
 
-function Review({ services: all, target, close, hidden: concealed = [], wave }: Props) {
+// 需要共用一个分支的预览，不替不同服务猜一个默认分支。
+function BranchReview(props: Props) {
+  const params = useParameters(props.services)
+  if (params.loading || params.error) return <Dialog title="设置参数" close={props.close}>
+    {params.loading && <Busy>正在读取分支…</Busy>}
+    <ErrorNote error={params.error} retry={params.retry} />
+  </Dialog>
+  const defaults = new Set(params.data?.map(p => p.fields.find(f => f.name === 'BRANCH')?.value))
+  const value = [...defaults][0]
+  return <Review {...props} initialBranch={defaults.size === 1 && typeof value === 'string' ? value : ''} />
+}
+
+function Review({ services: all, target, close, hidden: concealed = [], wave, initialBranch }: Props & { initialBranch: string }) {
   const { showRun, online, active, catalog, current: foreground } = useServices()
   const [removed, setRemoved] = useState<string[]>([])
   const services = all.filter(s => !removed.includes(s.id))
@@ -85,7 +92,7 @@ function Review({ services: all, target, close, hidden: concealed = [], wave }: 
   const packaging = target === 'package'
   const [destination, setDestination] = useState(target)
   const verification = useVerification(services, destination)
-  const [branch, setBranch] = useState(wave?.intent.branch ?? (packaging ? 'release' : 'develop'))
+  const [branch, setBranch] = useState(initialBranch)
   const [checks, setChecks] = useState<Checks>(wave?.intent.checks ?? {})
   const [pins, setPins] = useState<Record<string, string>>(wave?.intent.expectedCommits ?? {})
   const payload = request(ids, destination, { branch, checks, expectedCommits: pins })
@@ -110,6 +117,8 @@ function Review({ services: all, target, close, hidden: concealed = [], wave }: 
   const current = !!plan && reviewed === key && !used && enabled && !reading
   const outdated = current && !!plan.token && expired
   const items = plan?.items ?? []
+  const needsConfirmation = (!!hidden.length && !accepted)
+  const withFields = !!items.length && (packaging || !!wave) && items.every(i => i.fields?.length)
   const choices = [...new Set(items.flatMap(i => i.branches ?? []))]
     .filter(branch => items.every(i => !i.branches?.length || i.branches.includes(branch)))
   const rows = services.map(service => {
@@ -165,7 +174,7 @@ function Review({ services: all, target, close, hidden: concealed = [], wave }: 
     if (!fresh && plan?.token && Date.now() >= plan.expires) return
     const stamp = generation.current
     const live = () => stamp === generation.current && foreground()
-    setReading(fresh ? '正在核对分支、参数和在途任务' : '只读核对原预览')
+    setReading(fresh ? '正在检查分支、参数和进行中的任务' : '只读核对原预览')
     async function read() {
       const result = await bounded(send('preview', { ...payload, ...accountFields(catalog),
         ...(wave && { wave: wave.ref }), ...(!fresh && { compareOnly: true as const }) }))
@@ -194,7 +203,7 @@ function Review({ services: all, target, close, hidden: concealed = [], wave }: 
     }).finally(() => { if (live()) setReading('') })
   }, [enabled, revision, catalog.lastSync])
   function submit() {
-    if (!foreground() || verification.required || busy || !valid || (hidden.length && !accepted) || Date.now() >= plan.expires) return
+    if (!foreground() || verification.required || busy || !valid || needsConfirmation || Date.now() >= plan.expires) return
     const stamp = generation.current
     const live = () => stamp === generation.current && foreground()
     const ticket = plan
@@ -232,29 +241,57 @@ function Review({ services: all, target, close, hidden: concealed = [], wave }: 
   const count = '新建 ' + (ids.length - errors - tracked) + ' 项，跟踪 ' + tracked + ' 项'
   return <Dialog title={(wave ? wave.label + ' · ' : ids.length > 1 ? '批量' : '') + targets[destination] + ' · ' + ids.length + ' 项'}
     close={close} locked={!!sending}>
-    {packaging ? <p className="ks-note">仅通过预生产共享流水线构建 release 镜像，全部部署开关关闭。</p>
+    {packaging ? <p className="ks-note">只用 release 分支打包，不会部署到任何环境。</p>
       : !wave && <div className="workspace-subnav" role="group" aria-label="部署目标">
         {(['test', 'pre'] as const).map(t => <button key={t} aria-pressed={destination === t} disabled={!!busy}
           onClick={() => { setDestination(t); setChecks({}); clear() }}>{targets[t]}</button>)}
       </div>}
     {notice.map((line, i) => <ErrorNote key={i} error={line} />)}
     {current && <div className="ks-stack" role="status">
-      {ids.length > 1 && <strong>新增 {ids.length - errors - tracked} · 跟踪 {tracked} · 阻断 {errors}</strong>}
+      {ids.length > 1 && <strong>新增 {ids.length - errors - tracked} · 跟踪 {tracked} · 需要处理 {errors}</strong>}
       {valid && <p className="ks-meta">预览有效至 {time(plan.expires, true)}</p>}
       {outdated && <p className="ks-note">预览已过期，请重新预览。</p>}
       {blocked.map(r => <ErrorNote key={r.service.id} error={serviceName(r.service) + ' · ' + r.problem} />)}
       {!!errors && errors < ids.length && !wave && <button className="btn btn-ghost" disabled={!!busy}
         onClick={() => { setRemoved([...removed, ...blocked.map(r => r.service.id)]); preview() }}>
-        移除阻断项并重新预览</button>}
+        移除有问题的服务并重新预览</button>}
     </div>}
     {!!hidden.length && <p className="ks-note">含 {hidden.length} 项隐藏服务 · {services.filter(s => hidden.includes(s.id)).map(serviceName).join('、')}</p>}
     {!!removed.length && <p className="ks-meta">本次预览已移除 {removed.length} 项，目录选择保持不变。</p>}
-    {services.some(s => !Object.hasOwn(pins, s.id)) && <p className="ks-note">跟随分支会按分支取代码，排队期间分支可能变化。</p>}
-    {Object.keys(intent.expectedCommits).length > 0 && <p className="ks-meta">仅在分支检出指定提交时构建。若分支已前移将停止。</p>}
-    <label><span className="field-label">构建分支</span>
-      <input className="field-input ks-mono" list="ks-branches" value={branch} disabled={!!busy || packaging || !!wave}
-        spellCheck={false} onChange={e => { setBranch(e.target.value); clear() }} /></label>
-    <datalist id="ks-branches">{choices.map(v => <option key={v} value={v} />)}</datalist>
+    {!withFields && services.some(s => !Object.hasOwn(pins, s.id)) && <p className="ks-note">将使用开始打包时的分支代码，排队期间可能发生变化。</p>}
+    {Object.keys(intent.expectedCommits).length > 0 && <p className="ks-meta">如果分支上的代码和指定的版本不同，任务会停止。</p>}
+    {withFields ? rows.map(({ service, item }) => {
+      if (!item?.fields) return null
+      const canChange = (name: string) => {
+        if (wave || busy || used) return false
+        if (name === 'EXPECTED_COMMIT') return true
+        const key = flags[name as keyof typeof flags]
+        return !!key && items.every(i => i.controls?.some(c => c.key === key && c.choices.length > 1))
+      }
+      const fields = item.fields.map(field => {
+        const key = flags[field.name as keyof typeof flags]
+        if (field.name === 'EXPECTED_COMMIT') return { ...field, value: pins[service.id] ?? '' }
+        if (key && checks[key] !== undefined) return { ...field, value: switchValue(field, checks[key]!) ?? field.value }
+        return field
+      })
+      return <section key={service.id} className="ks-stack ks-params">
+        <h3>{service.pipeline}</h3>
+        <ParameterFields fields={fields} locked={fields.map(f => f.name).filter(name => !canChange(name))}
+          change={(name, value) => {
+            if (!canChange(name)) return
+            if (name === 'EXPECTED_COMMIT') {
+              const next = { ...pins }
+              if (value) next[service.id] = String(value)
+              else delete next[service.id]
+              setPins(next)
+            } else setChecks({ ...checks, [flags[name as keyof typeof flags]]: /^true$/i.test(String(value)) })
+            clear()
+          }} />
+      </section>
+    }) : <>
+    <div><span className="field-label">构建分支</span>
+      <SearchSelect label="构建分支" editable options={choices} value={branch} disabled={!!busy || packaging || !!wave}
+        onChange={value => { setBranch(value); clear() }} /></div>
     <ErrorNote error={issue} />
     {(Object.keys(controls) as (keyof Checks)[]).map(key => {
       const shared = items.map(item => item.controls?.find(c => c.key === key))
@@ -271,7 +308,7 @@ function Review({ services: all, target, close, hidden: concealed = [], wave }: 
             clear()
           }}>
           <option value="">{allowed.length === 1 && shared.every(c => c?.choices.length === 1)
-            ? (allowed[0] ? '固定开启' : '固定关闭') : '沿用流水线定义'}</option>
+            ? (allowed[0] ? '固定开启' : '固定关闭') : '使用默认值'}</option>
           {allowed.map(v => <option key={String(v)} value={String(v)}>{v ? '开启' : '关闭'}</option>)}
         </select>
       </label>
@@ -285,12 +322,13 @@ function Review({ services: all, target, close, hidden: concealed = [], wave }: 
         clear()
       }} />)}
     </fieldset>
+    </>}
     <fieldset className="ks-verification" disabled={!!busy || used}>{verification.field}</fieldset>
     {current && rows.sort((a, b) => Number(b.hidden) - Number(a.hidden)).map(({ service, item, hidden, problem }) =>
       item && <Item key={plan.token + ':' + service.id} service={service} item={problem ? { ...item, error: problem } : item}
         checks={checks} hidden={hidden} expires={packaging && valid ? plan.expires : undefined} />)}
     {current && !valid && !outdated && <p className="ks-note">{errors ?
-      '有阻断项，整批无法提交。请调整参数或返回清单移除对应服务。' : '服务或预览信息不完整，请核对后重新预览。'}</p>}
+      '部分服务有问题，整批无法提交。请调整参数或返回清单移除对应服务。' : '服务或预览信息不完整，请核对后重新预览。'}</p>}
     {valid && !!hidden.length && <label className="ks-row ks-note"><input type="checkbox" checked={accepted}
       onChange={e => setAccepted(e.target.checked)} />已核对并包含 {hidden.length} 项隐藏服务</label>}
     {!current && !busy && !used && <p className="ks-meta">请重新预览后确认。</p>}
@@ -301,7 +339,7 @@ function Review({ services: all, target, close, hidden: concealed = [], wave }: 
       {!busy && (used || (error && wave)) && <button className="ks-text" onClick={() => { close(); showRun('') }}>到运行中心核对原任务</button>}
       <div className="ks-row ks-wrap">
         <button className="btn btn-ghost" onClick={preview} disabled={used || !!busy || !!issue || !enabled}>重新预览</button>
-        <button className="btn btn-primary" onClick={submit} disabled={verification.required || !!busy || !valid || (!!hidden.length && !accepted)}>
+        <button className="btn btn-primary" onClick={submit} disabled={verification.required || !!busy || !valid || needsConfirmation}>
           {current && tracked === ids.length ? '跟踪原任务' : packaging ? '确认新打包' : restartOnly ? '确认重启' : '确认部署'}
           {current && ids.length > 1 && <span> · {count}</span>}
         </button>

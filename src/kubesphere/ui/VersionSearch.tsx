@@ -1,8 +1,9 @@
+import { SearchSelect } from './SearchSelect'
 import { useMemo, useState } from 'react'
 import type { RunSummary, Service } from '../mate/types'
 import { identity } from '../handoff/review'
 import { hash } from '../mate/shared'
-import { sameRun } from '../mate/runstate'
+import { sameRun, summary } from '../mate/runstate'
 import { uniqueIndex } from '../mate/catalog'
 import { isRunnable } from '../mate/writeGuard'
 import { clusters, environments, envs, rowsFor, type Env } from '../versions/directory'
@@ -21,24 +22,22 @@ function LiveMatches({ link, service, query, records }: {
 }) {
   const { current, catalog } = useServices()
   const live = useQuery(JSON.stringify([link, catalog.lastSync]), display => observeVersion(link, current, display))
-  if (live.loading) return <Busy>正在查实例…</Busy>
+  if (live.loading) return <Busy>正在查看服务…</Busy>
   if (!live.data) return <ErrorNote error={live.error} retry={live.retry} />
   const items = versionSummary(link, live.data.images)
   const hex = query.toLowerCase().replace(/^sha256:/, '')
   return <>
-    <p className="ks-meta">{link.namespace} / {link.name} · {link.uid} · {link.container} · {time(live.data.observedAt, true)}</p>
-    {!items.length && <p>未看到业务容器运行，版本待核。</p>}
+    <p className="ks-meta">{link.name} · {time(live.data.observedAt, true)}</p>
+    {!items.length && <p>暂时查不到当前版本。</p>}
     {items.map(({ item, actual }, i) => {
       const matches = searchVersions(relatedBuilds(service, link, item, records), query)
       const exact = actual && (actual.digest === 'sha256:' + hex || matches.some(m => !m.candidate))
       const candidate = matches.length || (/^[a-f0-9]{4,63}$/.test(hex) && actual?.digest.startsWith('sha256:' + hex))
-      return <div key={i}>
-        <p>{item.count} 个实例 · {exact ? '观察到匹配的运行摘要' : candidate ? '仅短号候选' :
-          actual ? '未匹配到该查询的已知证据' : '摘要待核'}</p>
-        <code>{item.conflict ? '摘要冲突 · ' + item.reportedImage + ' / ' + item.runtimeDigest : item.image}</code>
-      </div>
+      return <p key={i}>{item.conflict ? '版本记录不一致' :
+        exact ? '与查询的版本一致' : candidate ? '可能匹配，请输入完整编号' :
+        actual ? '没有匹配的记录' : '暂时无法确认版本'}</p>
     })}
-    <button className="ks-text" onClick={live.retry}>刷新实例</button>
+    <button className="ks-text" onClick={live.retry}>刷新状态</button>
   </>
 }
 
@@ -49,7 +48,7 @@ function Live({ service, query, records }: { service: Service; query: string; re
   if (settings.data.stale) return <p>本服务关联已失效，请在对比环境中重新确认。</p>
   const { links } = settings.data.state
   return envs.map(env => <div key={env} className="ks-stack ks-divider">
-    <strong>{environments[env]} · {clusters[env]}</strong>
+    <strong>{environments[env]}</strong>
     {links[env] ? <LiveMatches link={links[env]} service={service} records={records} query={query} /> :
       <p className="ks-meta">未确认关联，请先对比环境。</p>}
   </div>)
@@ -76,7 +75,7 @@ function Remote({ service, query, records, add }: {
       throw new Error('原任务与运行身份冲突，请到运行中心核对。')
     const result = await send('packageHistory', { ...accountFields(catalog), id: service.id,
       checks: task?.packageChecks ?? {}, expectedSignature: task?.signature, expectedCommit: task?.expectedCommit,
-      runName: run.runName, expectedRun: run })
+      runName: run.runName, expectedRun: summary(run) })
     if (!current()) return
     const observed = result.run && identity(result.run)
     const rows = historicalPackage(service, result, Date.now())
@@ -95,16 +94,16 @@ function Remote({ service, query, records, add }: {
   return <div className="ks-stack">
     <div className="ks-row ks-wrap">
       <button className="ks-text" aria-expanded={history} onClick={() => set(!history)}>查近期运行</button>
-      <button className="ks-text" aria-expanded={live} onClick={() => check(!live)}>查已关联实例</button>
+      <button className="ks-text" aria-expanded={live} onClick={() => check(!live)}>查看关联服务</button>
     </div>
     {live && <Live service={service} query={query} records={records} />}
     {history && <>
-      <p className="ks-meta">仅选中一个成功运行后才核对该包的构建日志。历史列表按运行号、资源名和可核实的请求编号定位。</p>
+      <p className="ks-meta">选择一次成功的运行，可以检查这次打包的结果。</p>
       {runs.loading && <Busy>读取运行历史…</Busy>}
       <ErrorNote error={runs.error} retry={runs.retry} />
-      {!runs.data?.length && runs.data && <p>当前流水线近期没有可见记录。</p>}
+      {!runs.data?.length && runs.data && <p>这个服务暂无近期记录。</p>}
       {runs.data?.map((r, i) => <div key={i} className="ks-row ks-wrap">
-        <ConsoleLink service={service} run={r.runName}>#{r.number} / {r.runName}</ConsoleLink>
+        <ConsoleLink service={service} run={r.runName}>#{r.number || r.runName}</ConsoleLink>
         {query && [r.number, '#' + r.number, r.runName].includes(query) && <strong>命中运行</strong>}
         {request.data && r.requestKey === request.data && <strong>命中请求编号</strong>}
         {isRunnable(service) && r.phase === 'success' && <button className="ks-text" disabled={!!busy}
@@ -124,7 +123,7 @@ function MatchedDetail({ service, env, close }: { service: Service; env: Env; cl
     display => observe({ action: 'deployments', cluster }, display))
   const row = rowsFor(env, catalog.services, query.data ?? [], []).find(r => r.service?.id === service.id)
   return <Detail row={row ?? { service, label: environments[env], cluster }} close={close}
-    linked={query.loading ? <Busy>正在核对当前目录中的实例…</Busy> : <ErrorNote error={query.error} retry={query.retry} />} />
+    linked={query.loading ? <Busy>正在查看服务状态…</Busy> : <ErrorNote error={query.error} retry={query.retry} />} />
 }
 
 function Results({ initial }: { initial?: Service }) {
@@ -143,15 +142,13 @@ function Results({ initial }: { initial?: Service }) {
   const byId = useMemo(() => uniqueIndex(services, s => s.id), [services])
   const selected = byId.get(picked)
   return <div className="ks-stack" style={{ overflowWrap: 'anywhere' }}>
-    <label>提交号、镜像摘要、运行号或请求编号
+    <label>版本号、运行号或请求编号
       <input className="field-input" value={text} maxLength={256} spellCheck={false}
-        onChange={e => edit(e.target.value)} placeholder="完整提交、sha256:…、#128 或请求编号" /></label>
-    <p className="ks-meta">查本账号本机任务、归档和本次核验过的包。短号只列候选。按服务补查近期运行和已确认关联的实跑版本。</p>
+        onChange={e => edit(e.target.value)} placeholder="例如 #128" /></label>
+    <p className="ks-meta">先查本机记录。找不到时，可以选择服务再查近期运行。</p>
     <label>按服务补查
-      <select className="field-input" value={picked} onChange={e => select(e.target.value)}>
-        <option value="">选择项目与流水线</option>
-        {services.map((s, i) => <option key={i} value={s.id}>{serviceName(s)} · {s.cluster}</option>)}
-      </select></label>
+      <SearchSelect label="按服务补查" value={picked} placeholder="选择服务" onChange={select}
+        options={services.map(s => ({ value: s.id, label: (s.alias || s.pipeline) + ' · ' + s.project, keywords: serviceName(s) }))} /></label>
     {selected && <>
       <button className="ks-text" onClick={() => set(selected)}>对比环境</button>
       <Remote key={sourceKey(selected)} service={selected} query={query} records={records}
@@ -181,8 +178,8 @@ export function VersionSearch({ service }: { service?: Service }) {
   const { active, online, catalog } = useServices()
   const [opened, set] = useState(false)
   return <>
-    <button className="ks-text" onClick={() => set(true)}>版本反查</button>
-    {opened && <Dialog title="版本反查" close={() => set(false)}>
+    <button className="ks-text" onClick={() => set(true)}>查版本</button>
+    {opened && <Dialog title="查版本" close={() => set(false)}>
       {active && (online && catalog.accountSubject && catalog.accountEpoch
         ? <Results key={JSON.stringify([catalog.accountSubject, catalog.accountEpoch])} initial={service} />
         : <p>请先同步目录并核实登录账号。</p>)}

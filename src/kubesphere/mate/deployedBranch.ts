@@ -2,17 +2,22 @@ import type { ReadScope } from '../display/budget'
 import { history, nodes, runInfo } from './api'
 import { cardQuery, pipelineKey, type CardAccount } from './cardQuery'
 import { DEFAULT_CLUSTER, POLICY, PRODUCTION_CLUSTER, TEST_CLUSTER } from './defaults'
-import { cancelledStages, completed, consistentStages, sameRun, skipped, summary } from './runstate'
+import { cancelledStages, completed, consistentStages, inProgress, sameRun, skipped, summary } from './runstate'
 import { KsError } from './shared'
 import { branchError, disabledSwitch } from './template'
 import type { RunDetail, RunSummary, Service, Stage } from './types'
 
-/** 最新运行与最近一次发布可能不是同一条，不把历史参数或 Jenkinsfile 返回给面板。 */
-export interface CardRun extends RunSummary {
+export interface DisplayRun extends RunSummary, Pick<RunDetail, 'cancelled' | 'initiator' | 'activity'> {
   branch?: string
-  cancelled?: boolean
+}
+
+/** 进行中的运行、最新运行与最近一次发布可能各不相同。仅返回展示字段。 */
+export interface CardRun extends DisplayRun {
+  activeRuns?: DisplayRun[]
   outcome?: 'image' | 'skipped' | { published: string[] }
   deploymentUnverified?: boolean
+  /** 只记录在所选环境确实执行过、未成功完成的部署步骤。 */
+  attempt?: { cluster: string; at: number; phase: 'failed' | 'cancelled' | 'running' | 'paused' }
   deployment?: Pick<RunSummary, 'runName' | 'number' | 'created'> & {
     branch: string
     cluster: string
@@ -42,6 +47,12 @@ function branchOf(run: RunDetail) {
   if (branch && !run.invalidParameters && !branchError(branch)) return branch
 }
 
+export function historySummary(run: RunDetail): DisplayRun {
+  const progress = run.activity && run.activity !== 'unverified'
+  return { ...summary(run), branch: !run.invalidEvidence || progress ? branchOf(run) : undefined,
+    cancelled: run.cancelled, initiator: run.initiator, activity: run.activity }
+}
+
 function disabled(run: RunDetail, cluster: string) {
   const flag = cluster === DEFAULT_CLUSTER ? 'INSTALLPRE' : cluster === TEST_CLUSTER ? 'INSTALLTEST' : ''
   return !!flag && !run.invalidParameters && disabledSwitch.test(run.values[flag] ?? '')
@@ -54,16 +65,18 @@ function optional(error: unknown) {
 }
 
 async function readLatest(service: Service, first: RunDetail, deadline: number, scope: ReadScope) {
-  if (first.values.BRANCH || first.invalidParameters) return first
+  if (first.values.BRANCH || first.invalidParameters || first.invalidEvidence) return first
   const detail = await runInfo(service, first.runName, deadline, false, scope).catch(optional)
   if (!detail) return first
-  if (first.invalidEvidence || !sameRun(first, detail) ||
+  if (!sameRun(first, detail) ||
       (first.values.IDT_REQUEST_ID && first.values.IDT_REQUEST_ID !== detail.values.IDT_REQUEST_ID) ||
       Object.entries(first.values).some(([key, value]) => value && key in detail.values && detail.values[key] !== value))
-    return { ...first, invalidEvidence: true, phase: 'unverified' as const }
+    return { ...first, invalidEvidence: true, phase: 'unverified' as const, activity: undefined, initiator: undefined }
   // 详情可能只补充部分参数，保留列表里的编号、时间与已知环境开关。
   return {
     ...detail,
+    // 运行记录页展示列表的最后消息，补查分支时沿用同一条记录的发起人。
+    initiator: first.initiator ?? detail.initiator,
     number: first.number || detail.number,
     created: first.created || detail.created,
     values: { ...first.values, ...detail.values },
@@ -132,6 +145,17 @@ async function findDeployment(
     }
     const matches = stages.filter(stage => stageCluster(stage.name) === cluster)
     if (!matches.length || matches.every(skipped)) continue
+    if (!disabled(run, cluster) && !run.possiblyActive && !matches.every(completed)) {
+      const attempted = matches.filter(stage => !completed(stage) && !skipped(stage))
+      const at = attempted.length && attempted.every(s => s.completedAt)
+        ? Math.max(...attempted.map(s => s.completedAt!)) : run.completedAt ?? run.created
+      const phase = run.phase === 'failed' && attempted.length ? cancelledStages(attempted) ? 'cancelled' : 'failed'
+        : run.phase === 'running' && attempted.some(s => /^(?:RUNNING|IN_PROGRESS|INPROGRESS)$/.test(s.state)) ? 'running'
+        : run.phase === 'paused' && attempted.some(s => /^PAUSED/.test(s.state)) ? 'paused' : undefined
+      // 打包、跳过和其他环境的运行不会抹掉最近一次明确失败的部署。
+      if (phase && at && (!latest.attempt || at > latest.attempt.at) && (!unknownUntil || at > unknownUntil))
+        latest.attempt = { cluster, phase, at }
+    }
     if (!matches.every(completed) || disabled(run, cluster)) {
       uncertain(run)
       continue
@@ -167,10 +191,11 @@ async function describeLatest(service: Service, rows: RunDetail[], scope: ReadSc
   const deadline = Math.min(scope.deadline, Date.now() + POLICY.branchLookupTimeout)
   // 最新运行和部署信息共用一次详情回读，分支缺失时不猜测默认值。
   const current = await readLatest(service, first, deadline, scope)
-  const latest: CardRun = { ...summary(current), branch: branchOf(current) }
-  if (current.cancelled) latest.cancelled = true
+  const latest: CardRun = historySummary(current)
   if (cluster) {
     rows[0] = current
+    // 较晚发起的构建可能先结束。取整页的在途记录，不依赖部署步骤或阶段查询权限。
+    latest.activeRuns = rows.filter(inProgress).map(historySummary)
     latest.deployment = await findDeployment(service, rows, cluster, latest, deadline, scope).catch(optional)
   }
   return latest

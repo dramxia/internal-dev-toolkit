@@ -1,6 +1,6 @@
 import { directoryPath, isSegment } from './catalog'
 import { DEFAULT_CLUSTER, POLICY } from './defaults'
-import { object, string } from './shared'
+import { object } from './shared'
 import type { Reply } from './transport'
 import type { Service } from './types'
 import { assertRunnable } from './writeGuard'
@@ -28,21 +28,6 @@ export function isRolePath(path: string) {
       path,
     )
   return !!workspace && isSegment(workspace[1]) && isSegment(workspace[2])
-}
-
-/** 部分 3.x 控制台把 userinfo 路由到应用首页。只解析服务端注入的 JSON，不执行脚本。 */
-export function consoleSubject(html: string) {
-  const matches = html.matchAll(/\bwindow\.globals\s*=\s*JSON\.parse\(\s*`([^`]+)`\s*\)/g)
-  const data = matches.next().value?.[1]
-  if (!data || !matches.next().done) return ''
-  try {
-    const globals = object(JSON.parse(data))
-    // 登录确认页也可能含 username，只有完整控制台才会注入 ksConfig。
-    if (!Object.keys(object(globals.ksConfig)).length || 'oauthServers' in globals) return ''
-    return string(object(globals.user).username)
-  } catch {
-    return ''
-  }
 }
 
 function matches(values: unknown, expected: string) {

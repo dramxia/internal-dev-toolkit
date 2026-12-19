@@ -23,7 +23,7 @@ export type Receipt = {
 }
 
 const mismatch = '历史包的服务、仓库或构建配置与预览不符，请重新预览。'
-const drift = '历史包的版本或制品证据已变化，请重新核验。'
+const drift = '原来的包或代码版本已变化，请重新检查。'
 export function validReview({ service, item, catalog, expires }: Review) {
   if (!Number.isFinite(expires) || Date.now() >= expires) throw new Error('核验已过期，请重新预览。')
   const [host, port] = service.repositoryHost?.split(':') ?? []
@@ -86,7 +86,7 @@ export async function verify(review: Review, original: RunSummary): Promise<Rece
   if (!Array.isArray(item.mandatoryScans) || typeof item.armRequested !== 'boolean' ||
       verifyTemplateEvidence({ mandatoryScans: item.mandatoryScans, armRequested: item.armRequested },
         observed, commit ?? undefined) !== 'notRequired')
-    throw new Error('缺少绑定本次运行和提交的强制检查或 ARM 架构证据，暂不能复用。')
+    throw new Error('无法确认这个包通过了所有必需的检查，暂时无法复用。')
   if (!proof || proof.status !== 'complete' || !commit || !fullCommit.test(commit) ||
       proof.commitKind !== 'full' || proof.pushComplete !== true || proof.missingEvidence?.length !== 0 ||
       !proof.buildStages?.length || !Array.isArray(proof.scanStages) ||
@@ -99,7 +99,7 @@ export async function verify(review: Review, original: RunSummary): Promise<Rece
   if (!refs?.length || !Array.isArray(proof.images) || refs.length !== proof.images.length ||
       new Set(refs).size !== refs.length || refs.some(ref => !imageName(ref) ||
         !proof.images.some(i => i.ref === ref && i.proof === 'digest' && digest.test(i.digest ?? ''))))
-    throw new Error('推送目标与计划不符或缺少不可变的镜像摘要，暂不能复用。')
+    throw new Error('无法确认这个包的版本或上传位置，暂时无法复用。')
   return { run: { ...original, ...observed }, commit, images: proof.images, scans: proof.scanStages }
 }
 

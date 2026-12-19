@@ -1,4 +1,5 @@
 import { pinnedStages } from './policyPipeline'
+import { helmStages, type HelmProfile } from './helmPipeline'
 import { safeRepository, unsafeGit } from './policyRemote'
 import { inspectStages } from './guards'
 import { defaultTargets } from './targets'
@@ -17,7 +18,7 @@ export interface ResolvedTemplate extends StageInspection {
   armRequested: boolean
 }
 
-type TemplateDraft = Pick<Draft, 'expectedCommit' | 'requestId' | 'service'> & {
+type TemplateDraft = Pick<Draft, 'expectedCommit' | 'requestId' | 'service' | 'verifyOnly' | 'buildOnly'> & {
   /** 一键准备阶段明确标注合并后锁定，此时还没有合并提交号。 */
   pinAfterMerge?: boolean
   /** 仅接受指定提交时必须设置。旧版一键路径还会传入一个只用于事后比对的提交号。 */
@@ -64,13 +65,14 @@ export function branchError(branch: string): string | undefined {
   }
 }
 
-function switchValue(param: Param, on: boolean): string | boolean | undefined {
+export function switchValue(param: Param, on: boolean): string | boolean | undefined {
   if (param.kind === 'boolean') {
     return on
   }
   const matches = on ? enabled : disabledSwitch
   if (param.kind === 'choice') {
     const choices = param.choices ?? []
+    if (typeof param.value === 'string' && choices.includes(param.value) && matches.test(param.value)) return param.value
     const canonical = String(on)
     if (choices.includes(canonical)) {
       return canonical
@@ -174,6 +176,7 @@ export function makeTemplate(
   checks: Draft['checks'] = {},
   options?: RunOptions,
   draft?: TemplateDraft,
+  helm?: HelmProfile,
 ): ResolvedTemplate {
   const params: Param[] = []
   const reject = (error: string): ResolvedTemplate => ({
@@ -185,10 +188,14 @@ export function makeTemplate(
   }
   const selected = mode === 'package' && !options ? 'release' : branch
   const targets = options ?? defaultTargets(mode)
-  if (mode === 'package' && (targets.pre || targets.test || selected !== 'release'))
+  if (draft?.buildOnly && (!helm || mode !== 'package'))
+    return reject('当前服务无法单独构建，请在 KubeSphere 查看可用选项')
+  if (mode === 'package' && (targets.pre || targets.test || (!draft?.buildOnly && selected !== 'release')))
     return reject('生产打包只允许 release 分支且必须关闭所有发布开关')
   if (mode === 'deploy' && targets.pre === targets.test)
     return reject('请明确选择唯一的预生产或独立测试发布目标')
+  if (helm && targets.test) return reject('这个服务没有单独的测试部署选项，请切换到预生产运行')
+  if (helm && mandatory.length) return reject('此模板未核实强制扫描门禁，请在原生页面核对')
   if (
     mandatory.some(
       (key) => !['check-code', 'semgrep-check'].includes(key) || !definitions.some((p) => p.name === key),
@@ -255,6 +262,7 @@ export function makeTemplate(
       return reject(unsafeGit)
     // 对旧脚本会展开的命令参数保守处理，禁止默认值夹带第二条发布命令或其他集群选项。
     if (
+      !(helm && (name === 'DOCKERFILE' || name === 'DOCKERFILEARM')) &&
       /^(?:CMD|DOMAIN|PORT|Replicas|URLPATH|DOCKERFILE)/.test(name) &&
       /[;&|\x60\r\n]|\$\(|\b(?:helm|kubectl|kubeconfig)\b|--(?:context|kube|server|cluster|namespace)/i.test(
         String(param.value),
@@ -326,6 +334,8 @@ export function makeTemplate(
     if (!names.has('check-code') || !names.has('GITURL') || names.has('semgrep-check'))
       return reject('锁版模板需要 GITURL 和 check-code 参数，仅支持内置扫描阶段')
     result = pinnedStages(jenkinsfile, draft?.service, switches, targets, requiredScans)
+  } else if (helm && draft) {
+    result = helmStages(helm, draft.service, params, targets.pre)
   } else {
     if (/\bEXPECTED_COMMIT\b/.test(jenkinsfile))
       return reject('脚本引用了 EXPECTED_COMMIT，但流水线未提供可核实的锁版参数')

@@ -130,79 +130,22 @@ test('服务路由 · 320 像素按需读取，从已就绪但零后端追到端
   assert.equal(server.posts.length + f.storage.writes.length, 0)
 })
 
-test('卡片和详情只展示控制器汇总，逐实例和后端核实保留健康与矛盾证据', async t => {
-  const { page, calls, server, f, pod, connect } = await networkPage(t, true)
+test('卡片和详情显示简明状态，不再请求诊断、事件、资源和路由', async t => {
+  const { page, calls, server, f, connect } = await networkPage(t, true)
   connect()
   const card = page.getByRole('article', { name: new RegExp(project) })
   const dialog = page.getByRole('dialog', { name: '预生产 · 服务详情' })
-  const notice = dialog.getByRole('status').filter({ hasText: '实例 app-0 就绪待核' })
-  const inspect = area => area.getByRole('button', { name: '控制器报告实例就绪 1 / 1，查看实例诊断', exact: true })
-  const diagnoses = () => calls.filter(([ks]) => ks === 'diagnose').map(([, section]) => section)
-  async function checkSummary(area) {
-    const summary = area.getByRole('group', { name: '控制器汇总' })
-    await expect(summary.locator('.ks-status')).toHaveText('控制器汇总 · 运行中')
-    await expect(summary.locator('.ks-status')).toHaveAttribute('data-state', 'unverified')
-    await expect(inspect(summary)).toHaveText('实例就绪 1 / 1')
-    await expect(summary).toContainText('已更新 1 · 可用 1')
-    await expect(summary).toContainText('实际就绪看实例诊断，可用后端看服务路由')
-    await expect(summary.locator('+ .ks-meta')).toHaveText(/核对于 \d{4}-\d\d-\d\d \d\d:\d\d:\d\d/)
+  const summary = '运行正常'
+  await expect(card).toContainText(summary)
+  await card.getByRole('button', { name: /^查看详情 / }).press('Enter')
+  await expect(dialog).toContainText(summary)
+  await expect(dialog.locator('summary').filter({hasText:'运行历史'})).toBeVisible()
+  for (const area of [card,dialog]) {
+    await expect(area).not.toContainText(/实例就绪|实例诊断|服务路由|相关事件|配置与资源|扩缩容/)
     assert.equal(await area.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
   }
-  for (const [phase, state, fact, detail] of [
-    ['Running', { running: {} }, '实例报告已就绪', '运行中'],
-    ['Failed', { terminated: { exitCode: 1 } }, '实例运行失败', '退出码 1'],
-    ['Running', { waiting: { reason: 'CrashLoopBackOff' } }, '容器未就绪', 'CrashLoopBackOff'],
-  ]) {
-    const ready = !!state.running
-    pod.status.phase = phase
-    Object.assign(pod.status.containerStatuses[0], { ready, state })
-    if (state.waiting) pod.status.conditions.push({ type: 'ContainersReady', status: 'False' })
-    await checkSummary(card)
-    assert.deepEqual(diagnoses(), [])
-    await card.getByRole('button', { name: /^查看详情 / }).press('Enter')
-    await checkSummary(dialog)
-    assert.deepEqual(diagnoses(), [])
-    await expect(notice).toHaveCount(0)
-    await inspect(dialog).press('Enter')
-    await expect(dialog.getByText('已读取控制器快照')).toBeVisible()
-    await expect(dialog.getByText('就绪 1 / 期望 1 · 可用 1 · 已更新 1')).toBeVisible()
-    const instance = dialog.locator('details').filter({ hasText: fact })
-    await expect(instance.locator('summary')).toContainText(phase)
-    await instance.locator('summary').press('Enter')
-    await expect(instance).toContainText('实例就绪 · ' + (ready ? '是' : '未知'))
-    await expect(instance).toContainText(detail)
-    if (ready) await expect(notice).toHaveCount(0)
-    else {
-      await expect(notice).toContainText(/请点「刷新本项」。\s*实例诊断读取于 \d{4}-/)
-      assert.equal(await notice.evaluate(el => el.getBoundingClientRect().top <
-        el.closest('dialog').querySelector('[aria-label="控制器汇总"]').getBoundingClientRect().top), true)
-    }
-    await checkSummary(dialog)
-    await dialog.getByRole('button', { name: '服务路由', exact: true }).press('Enter')
-    await expect(dialog.getByText(ready ? /报告就绪 1 个.*待核 0 个/ : /报告就绪 0 个.*待核 1 个/)).toBeVisible()
-    await expect(dialog.getByText(ready ? '核实可用 1 个，其中本负载 1 个' : '核实可用 0 个，其中本负载 0 个')).toBeVisible()
-    await dialog.getByText(/查看前 1 个后端/).press('Enter')
-    await expect(dialog.getByText('分片报告就绪 是 · 仍可服务 是 · 正在退出 否')).toBeVisible()
-    await expect(dialog.getByText(ready ? '实例核对 · 就绪' : '实例核对 · 状态矛盾，待核')).toBeVisible()
-    if (ready) await expect(notice).toHaveCount(0)
-    else await expect(notice).toContainText('服务路由读取于')
-    await checkSummary(dialog)
-    assert.deepEqual(calls.filter(([ks, action]) => ks === 'observe' && action !== 'deployments').map(([, action]) => action),
-      ['detail', 'images'])
-    assert.deepEqual(diagnoses(), ['instances', 'network'])
-    if (state.waiting) {
-      pod.status.conditions = [{ type: 'Ready', status: 'True' }]
-      Object.assign(pod.status.containerStatuses[0], { ready: true, state: { running: {} } })
-      await dialog.getByRole('button', { name: '刷新本项' }).press('Enter')
-      await expect(dialog.getByText('核实可用 1 个，其中本负载 1 个')).toBeVisible()
-      await expect(notice).toHaveCount(0)
-      assert.deepEqual(diagnoses(), ['instances', 'network', 'network'])
-    }
-    await dialog.getByRole('button', { name: /收起服务路由$/ }).press('Enter')
-    await expect(notice).toHaveCount(0)
-    await page.keyboard.press('Escape')
-    await expect(dialog).toHaveCount(0)
-    calls.length = 0
-  }
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  assert.deepEqual(calls.filter(([ks]) => ks === 'diagnose'), [])
   assert.equal(server.posts.length + f.storage.writes.length, 0)
 })

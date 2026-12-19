@@ -14,6 +14,8 @@ export interface StageInspection extends Omit<Template, 'params'> {
   queries: Extract<TemplateAction, { action: 'status' }>[]
   /** 仅由可核实的镜像构建与推送命令提供，不能从部署命令反推。 */
   imageRepository?: string
+  /** 已逐字核实的 Buildah 和 Helm 模板，还需复核线上 release 归属。 */
+  helm?: boolean
   supportsArm: boolean
   armRepository?: string
 }

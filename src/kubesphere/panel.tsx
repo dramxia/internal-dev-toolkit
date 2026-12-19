@@ -35,7 +35,7 @@ function runRoute() {
 const identityHints = {
   network: '网络连接失败，请检查网络后重试。',
   timeout: '核对登录账号超时，请稍后重试。',
-  invalid: '身份接口的响应格式异常。请重试，若仍失败请联系管理员。',
+  invalid: '暂时无法确认登录账号，请重试。若仍失败请联系管理员。',
   login: sessions.login,
   denied: '当前账号无权读取登录信息。',
   error: '未能核对登录账号，请重试。',
@@ -68,7 +68,7 @@ type View = {
 
 const consoleHost = new URL(ORIGIN).hostname
 
-function useStores(active: boolean, tab: Tab) {
+function useStores(active: boolean) {
   const [view, setView] = useState<View>({
     readError: '', releaseError: '', identityError: '', identified: false, generation: 0,
   })
@@ -77,7 +77,7 @@ function useStores(active: boolean, tab: Tab) {
   const account = useRef<string | undefined>(undefined)
   const epoch = useRef<string | undefined>(undefined)
   const [progress, setProgress] = useState('')
-  const [snapshot, setSnapshot] = useState<Catalog>()
+  const [masked, setMasked] = useState(true)
   const interaction = useRef(0)
   const suspended = useRef(false)
   const revision = useRef(0)
@@ -85,52 +85,50 @@ function useStores(active: boolean, tab: Tab) {
   const pending = useRef(false)
   const accountChanges = useRef(0)
   const mounted = useRef(false)
-  const verifiedSync = useRef(0)
+  const needsIdentity = useRef(true)
   const dirty = useRef(false)
-  const browsing = useRef(false)
   const [paused, setPaused] = useState(false)
-  useLayoutEffect(() => {
-    browsing.current = tab === 'all' || tab === 'favorites'
-  }, [tab])
 
   const load = useCallback(async (mode: 'read' | 'verify' | 'sync' | 'poll' | 'refreshRuns'): Promise<void> => {
-    if (!mounted.current || document.hidden || suspended.current) return
+    if (!mounted.current || document.hidden || suspended.current) {
+      if (mode === 'verify') needsIdentity.current = true
+      if (mode === 'read') dirty.current = true
+      return
+    }
     if (verifying.current && (mode === 'read' || mode === 'poll')) { pending.current = true; return }
     const current = ++revision.current
     const previous = account.current
-    const verify = previous === undefined || (mode !== 'read' && mode !== 'poll')
-    // 切走时若本地快照尚未读完，回来后补读一次。
-    dirty.current = !verify
+    const verify = previous === undefined || needsIdentity.current || mode === 'verify' || mode === 'sync' || mode === 'refreshRuns'
+    dirty.current = false
     if (verify) {
-      verifiedSync.current = 0
+      needsIdentity.current = false
       ++interaction.current
-      setProgress('核对当前登录账号…')
-      setSnapshot(undefined)
+      setProgress('正在读取服务…')
       verifying.current = true
       setChecking(true)
     }
     try {
       // 身份核验会更新后台的可见分区。核验前读到的两个快照都不能用于本轮展示。
-      const { digest, error } = verify ? await identify() : { digest: previous, error: '' as const }
+      const beforeIdentity = accountChanges.current
+      const { digest, error } = verify ? await identify() : { digest: previous!, error: '' as const }
       if (current !== revision.current) return
+      const accountChangedDuringCheck = beforeIdentity !== accountChanges.current
       pending.current = false
       const expectedEpoch = epoch.current
       const scope = { expectedSubject: digest, includeAccount: true as const,
         ...(!verify && expectedEpoch ? { expectedEpoch } : {}) }
       const changed = digest !== previous || (verify && !digest)
+      if (changed || error) setMasked(true)
       async function directory() {
         if (error) return
-        if (verify) setProgress('读取服务目录和任务…')
         const poll = mode === 'poll' || (mode === 'refreshRuns' && !changed)
         const state = await send(poll ? 'poll' : 'read', scope)
         if (current !== revision.current) return
-        // 已重新核对同一网页账号的只读目录也遵循缓存时限，重开侧栏无需重查所有项目。
+        // 当前账号已有完整目录时始终复用，只有手动刷新才重查全部项目。
         const needsAccount = digest && changed && !state.accountEpoch && !state.pageReadOnly
         if (mode === 'sync' || (!poll && mode !== 'read' && (state.connection === 'pending' ||
           (state.connection === 'online' && !state.subjectChanged && !state.catalogCleared &&
-            (!state.lastSync || needsAccount || Date.now() - state.lastSync > POLICY.catalogTtl))))) {
-          if (digest && state.accountSubject === digest && state.accountEpoch && !state.subjectChanged && state.lastSync)
-            setSnapshot(state)
+            (!state.lastSync || needsAccount))))) {
           setProgress('正在同步服务目录…')
           return send('sync', scope)
         }
@@ -142,7 +140,6 @@ function useStores(active: boolean, tab: Tab) {
         ...(digest && state?.accountEpoch ? { expectedEpoch: state.accountEpoch } : {}) })
       let [catalogReply] = await Promise.allSettled([directory()])
       if (current !== revision.current) return
-      setSnapshot(undefined)
       let [releaseReply] = await Promise.allSettled([release(catalogReply.status === 'fulfilled' ? catalogReply.value : undefined)])
       if (current !== revision.current) return
       if (verify && pending.current && !error && catalogReply.status === 'fulfilled') {
@@ -166,7 +163,7 @@ function useStores(active: boolean, tab: Tab) {
       if (conflict && catalog) {
         if (catalog.connection === 'online') {
           // 其他窗口在两次读取之间换号。旧窗口收到通知后最多主动复核一次。
-          if (!verify) return load('verify')
+          if (!verify || accountChangedDuringCheck) return load('verify')
           readError = '登录账号已变化，请刷新后重新查看。'
           catalog = undefined
         } else catalog = { ...blank, connection: catalog.connection }
@@ -182,17 +179,12 @@ function useStores(active: boolean, tab: Tab) {
       const reset = (changed && (mode !== 'read' || !!digest)) || nextEpoch !== epoch.current
       if (reset) ++interaction.current
       epoch.current = nextEpoch
-      // 只能复用本面板已核实过的目录。普通存储通知不能恢复失效的身份。
-      if (verify || verifiedSync.current) {
-        verifiedSync.current = account.current && catalog && !releaseError && (nextEpoch || catalog.pageReadOnly)
-          ? catalog.lastSync : 0
-      }
       setView(old => ({ catalog, releases, readError, syncTimedOut, releaseError, identityError: error, identified,
         generation: old.generation + Number(reset || old.identified !== identified) }))
     } finally {
-      if (current === revision.current) dirty.current = false
       if (verify && current === revision.current) {
         verifying.current = false
+        setMasked(false)
         setChecking(false)
         if (pending.current) {
           pending.current = false
@@ -206,54 +198,36 @@ function useStores(active: boolean, tab: Tab) {
     mounted.current = active
     const cookies = chrome.cookies?.onChanged
     let timer: number | undefined
-    function canResume() {
-      const age = Date.now() - verifiedSync.current
-      return !!cookies && verifiedSync.current > 0 && age >= 0 && age < POLICY.catalogTtl &&
-        browsing.current && !location.hash && !document.querySelector('#panel-service dialog[open]')
-    }
-    function invalidate() {
-      ++revision.current
-      ++interaction.current
-      verifying.current = pending.current = false
-      if (timer !== undefined) dirty.current = true
-      window.clearTimeout(timer)
-      timer = undefined
-    }
+    let away = false
+    // 焦点来回移动、选目录或切走标签页都不改变账号，也不打断正在进行的首次读取。
+    // 只有真实的登录变化需要隔离旧内容。普通存储通知只补读本地快照。
     function mask() {
-      verifiedSync.current = 0
-      setSnapshot(undefined)
-      setProgress('返回后将重新核对账号…')
+      needsIdentity.current = true
+      ++interaction.current
+      ++revision.current
+      setMasked(true)
       setChecking(true)
+      setProgress('正在读取服务…')
     }
-    function suspend() {
-      if (suspended.current) return
-      suspended.current = true
-      invalidate()
-      setPaused(true)
-      if (!canResume()) mask()
+    function blur() { away = true }
+    function focus() {
+      away = false
+      if (needsIdentity.current) check()
     }
     function check() {
-      if (!active || document.hidden) return suspend()
-      const returning = suspended.current
-      suspended.current = false
-      setPaused(false)
-      if (verifying.current) return
-      if (canResume()) {
-        // 同一轮事件中失焦又聚焦也要更新交互代次，旧回调仍然失效。
-        if (returning) {
-          setView(old => ({ ...old }))
-          if (dirty.current) reload()
-        }
-        return
-      }
-      void load('verify')
+      suspended.current = !active || document.hidden
+      setPaused(suspended.current)
+      if (suspended.current || verifying.current || (away && needsIdentity.current)) return
+      if (needsIdentity.current) void load('verify')
+      else if (dirty.current) reload()
     }
-    // 切换底栏时继续监听登录变化。只比较域名，不保存或转发 Cookie 内容。
     function loginChanged({ cookie }: chrome.cookies.CookieChangeInfo) {
       const domain = cookie.domain.replace(/^\./, '').toLowerCase()
       if (domain !== consoleHost && (cookie.hostOnly || !consoleHost.endsWith('.' + domain))) return
-      verifiedSync.current = 0
-      if (suspended.current) mask()
+      if (verifying.current) { pending.current = true; return }
+      mask()
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => { timer = undefined; check() }, 100)
     }
     function changed(changes: Record<string, chrome.storage.StorageChange>, area: string) {
       if (area !== 'local' || !Object.keys(changes).some(k => k === 'mate' || k === 'ksRelease' || (k.startsWith('ks.') && k !== WATCH_KEY))) return
@@ -269,10 +243,12 @@ function useStores(active: boolean, tab: Tab) {
         (connection.connection !== 'online' || (connection.accountSubject || connection.accountPageSubject || '') !== account.current ||
           (!samePage && connection.accountEpoch !== epoch.current))) {
         ++accountChanges.current
-        verifiedSync.current = 0
-        if (suspended.current) return mask()
-        setSnapshot(undefined)
-        if (verifying.current) { pending.current = true; return }
+        if (verifying.current) {
+          setMasked(true)
+          pending.current = true
+          return
+        }
+        mask()
         check()
         return
       }
@@ -283,29 +259,25 @@ function useStores(active: boolean, tab: Tab) {
     cookies?.addListener(loginChanged)
     chrome.storage.onChanged.addListener(changed)
     if (active) {
-      window.addEventListener('blur', suspend)
-      window.addEventListener('focus', check)
       document.addEventListener('visibilitychange', check)
+      window.addEventListener('blur', blur)
+      window.addEventListener('focus', focus)
     }
     check()
     return () => {
       mounted.current = false
-      invalidate()
+      if (timer !== undefined) dirty.current = true
+      window.clearTimeout(timer)
       cookies?.removeListener(loginChanged)
       chrome.storage.onChanged.removeListener(changed)
-      window.removeEventListener('blur', suspend)
-      window.removeEventListener('focus', check)
       document.removeEventListener('visibilitychange', check)
+      window.removeEventListener('blur', blur)
+      window.removeEventListener('focus', focus)
     }
   }, [active, load, reload])
-  const resume = useCallback(() => {
-    suspended.current = false
-    setPaused(false)
-    void load('verify')
-  }, [load])
   const stamp = interaction.current
-  const current = () => mounted.current && !suspended.current && !verifying.current && !document.hidden && stamp === interaction.current
-  return { ...view, current, reload, refresh: load, resume, snapshot, progress, paused, checking }
+  const current = () => mounted.current && !suspended.current && !needsIdentity.current && !verifying.current && !document.hidden && stamp === interaction.current
+  return { ...view, current, reload, refresh: load, masked, progress, paused, checking }
 }
 
 // 弹窗在顶层自行滚动，工作区底栏只遮挡正文。按实际边界露出整个控件及焦点框。
@@ -373,7 +345,7 @@ function Panel({ active }: { active: boolean }) {
   const [notice, setNotice] = useState('')
   const opened = useRef<number | undefined>(undefined)
   const [localRevision, setLocalRevision] = useState(0)
-  const state = useStores(active, tab)
+  const state = useStores(active)
   const { releases, reload, readError, releaseError } = state
   const catalog = state.catalog ?? blank
   const { warning, lastSync } = catalog
@@ -382,7 +354,7 @@ function Panel({ active }: { active: boolean }) {
   const connection = session === 'network' || session === 'timeout' || session === 'invalid' ? 'error' : session
   const online = connection === 'online' && identified && typeof catalog.accountEpoch === 'string' &&
     !!catalog.accountEpoch.trim() && !!catalog.accountSubject
-  const foreground = active && !checking && !state.paused
+  const foreground = active && !state.masked
   const requests = useLookupSources(route, online && foreground, state.generation)
   function clearRequest() {
     setRoute('')
@@ -394,14 +366,14 @@ function Panel({ active }: { active: boolean }) {
   const { act, busy, error } = useAction()
   function refresh(command: 'sync' | 'poll' | 'refreshRuns') {
     return act(command === 'sync' ? '正在同步服务目录' : '正在核对运行结果', async () => {
-      if (command === 'sync') setLocalRevision(n => n + 1)
       await state.refresh(command)
+      if (command === 'sync') setLocalRevision(n => n + 1)
     })
   }
 
   // 人工核对仍占用目标。只有可自动读取的任务才设置下一次唤醒。
   useEffect(() => {
-    if (!foreground || !running || !online || busy) return
+    if (!foreground || state.paused || !running || !online || busy) return
     let due = Infinity
     for (const batch of catalog.batches) for (const t of batch.tasks) {
       if (following(t) && !t.manualOnly && t.phase !== 'submitting') due = Math.min(due, t.nextCheckAt || 0)
@@ -411,7 +383,7 @@ function Panel({ active }: { active: boolean }) {
       if (!document.hidden) refresh('poll')
     }, Math.min(2_147_483_647, Math.max(POLICY.panelPoll, due - Date.now())))
     return () => clearTimeout(timer)
-  }, [foreground, running, busy, online, catalog.batches])
+  }, [foreground, state.paused, running, busy, online, catalog.batches])
 
   function navigate(next: Tab, id = '', lookup = '') {
     if (!lookup) clearRequest()
@@ -451,10 +423,10 @@ function Panel({ active }: { active: boolean }) {
       return true
     }
     applyRoute()
-    const onHash = () => { if (applyRoute()) state.resume() }
+    const onHash = () => { if (applyRoute()) reload() }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
-  }, [active, state.resume])
+  }, [active, reload])
   useLayoutEffect(() => {
     if (checking) return
     if (opened.current !== undefined && opened.current !== state.generation) {
@@ -480,14 +452,9 @@ function Panel({ active }: { active: boolean }) {
         {(Object.keys(tabs) as Tab[]).map(id => <button key={id} aria-pressed={tab === id}
           onClick={() => navigate(id)}>{tabs[id]}{id === 'runs' && running && <i aria-label="有进行中任务" />}</button>)}
       </nav>
-      {active && checking && <Busy>{state.progress || '核对当前登录账号…'}</Busy>}
+      {active && checking && state.masked && <Busy>{state.progress || '正在读取服务…'}</Busy>}
       {active && checking && !state.paused && <SyncProgress />}
-      {checking && active && state.snapshot && <div className="ks-card ks-stack" role="status">
-        <strong>上次同步 · {time(state.snapshot.lastSync, true)}</strong>
-        <p>正在复核，暂时只读。上次共 {state.snapshot.services.length} 个服务。</p>
-        {state.snapshot.services.slice(0, 5).map(service => <p key={service.id}>{service.project} / {service.pipeline}</p>)}
-      </div>}
-      <div className="ks-stack ks-session-content" inert={!active || checking}>
+      <div className="ks-stack ks-session-content" inert={!active || state.masked}>
         <div className="ks-row ks-wrap ks-session">
           <span className="ks-status" data-state={online ? 'success' : 'unverified'}>{connection === 'online' && !online ? '已连接 · 仅可查看' : sessions[session]}</span>
           {(online || catalog.pageReadOnly) && !!lastSync && <span className="ks-meta">{time(lastSync)} 同步</span>}
@@ -500,13 +467,12 @@ function Panel({ active }: { active: boolean }) {
           </div>
         </div>
         {busy && <Busy>{busy}…</Busy>}
-        {!state.catalog && !readError && !identityError && <Busy>读取服务和任务…</Busy>}
         <ErrorNote error={readError || (identityError && identityHints[identityError]) || releaseError}
           retry={() => state.refresh(state.syncTimedOut ? 'sync' : 'verify')} />
         {connection === 'online' && !online && <p className="ks-note">{catalog.pageReadOnly
           ? '工具箱只能从网页确认账号。可在这里查看服务，部署和打包请前往 KubeSphere 控制台。'
           : '账号或会话信息不完整，仅可查看。请刷新同步后再操作。'}</p>}
-        {connection === 'recovering' && <p className="ks-note">后台正在复核登录状态，完成后将更新目录。</p>}
+        {connection === 'recovering' && <p className="ks-note">正在检查登录状态，完成后会自动更新列表。</p>}
         {connection === 'pending' && <p className="ks-note">尚无当前账号的目录，请刷新同步。</p>}
         {connection === 'error' && <p className="ks-note">连接异常期间仍可查看本机服务设置。</p>}
         {!online && <a className="ks-link" href={ORIGIN} target="_blank" rel="noopener noreferrer">打开 KubeSphere 控制台<Icon name="external" /></a>}

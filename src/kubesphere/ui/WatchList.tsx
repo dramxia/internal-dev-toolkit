@@ -1,8 +1,11 @@
+import { ServiceStatus } from './ServiceStatus'
+import { unknown, type Indicator } from './serviceState'
+import { SearchSelect } from './SearchSelect'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { workloadKey } from '../mate/catalog'
 import { PRODUCTION_CLUSTER, TEST_CLUSTER } from '../mate/defaults'
 import { durations, issues, labels, sameSource, sourceOf, uuid, validView, WATCH_KEY,
-  type Action, type Fact, type Target, type Watch } from '../watch/contract'
+  type Action, type Target, type Watch } from '../watch/contract'
 import { accountFields, send } from './api'
 import { useServices } from './context'
 import { Busy, ConsoleLink, Dialog, ErrorNote, time, useAction } from './shared'
@@ -15,24 +18,22 @@ export function watchRoute() {
 
 function context(target: Target) {
   const env = target.cluster === PRODUCTION_CLUSTER ? '生产（只读）' : target.cluster === TEST_CLUSTER ? '测试' : '预生产'
-  return [env, target.cluster, target.namespace, target.name, target.container].filter(Boolean).join(' / ')
+  return env
 }
 
-function status(row: Watch) {
-  return row.issue ? '未知 · ' + issues[row.issue] : row.short ? labels.short : row.lowSince ? '实例不足，待复查'
-    : row.last ? '实例正常' : '待核实'
-}
-
-function summary(fact: Fact) {
-  return time(fact.at, true) + ' · 就绪 ' + fact.ready + '/' + fact.desired + ' · 可用 ' + fact.available +
-    ' · ' + fact.digest.slice(0, 19)
+function status(row: Watch): Indicator {
+  if (row.issue || !row.last) return { value: 'unverified', text: unknown }
+  if (row.short || row.lowSince || row.last.available < row.last.desired || row.last.ready < row.last.desired)
+    return { value: 'failed', text: '运行异常' }
+  return { value: 'success', text: '运行正常' }
 }
 
 type Execute = (p: Action) => Promise<void>
 function Options({ row, start, execute }: { row?: Watch; start?: WatchTarget; execute: Execute }) {
   const [desktop, notify] = useState(!!row?.desktop)
   const [minutes, duration] = useState(60)
-  const [container, select] = useState('')
+  const images = start?.deployment.images ?? []
+  const [container, select] = useState(images.length === 1 ? images[0]!.container : '')
   const [confirmed, confirm] = useState(false)
   const { error, act, busy } = useAction()
   const d = start?.deployment
@@ -40,19 +41,15 @@ function Options({ row, start, execute }: { row?: Watch; start?: WatchTarget; ex
   const target: Target | undefined = d && { cluster: d.cluster, namespace: d.namespace, kind: d.kind, name: d.name, uid: d.uid, container }
   return <div className="ks-stack" style={{ overflowWrap: 'anywhere' }}>
     {target && s && d && <>
-      <strong>{s.project} / {s.projectId} / {s.pipeline}</strong>
-      <p className="ks-meta">{s.repositoryHost}/{s.repository} · 流水线标识 {s.pipelineUid}</p>
-      <p>{context(target)}</p>
-      <p className="ks-meta">负载标识 {target.uid}</p>
-      <label>选择要核对的容器
-        <select className="field-input" value={container} onChange={e => { select(e.target.value); confirm(false) }}>
-          <option value="">请选择容器</option>
-          {d.images.map(c => <option key={c.container} value={c.container}>{c.container} · {c.image}</option>)}
-        </select>
-      </label>
-      <p className="ks-note">这里只记录你确认的对应关系，不修改发布目标。无法根据版本变化判断操作人。</p>
+      <strong>{s.alias || s.pipeline} · {context(target)}</strong>
+      <p className="ks-meta">{s.project} · {target.name}</p>
+      {images.length !== 1 && <label>要关注的程序
+        <SearchSelect label="要关注的程序" value={container} placeholder="请选择程序"
+          options={images.map(c => ({ value: c.container, label: c.container, keywords: c.image }))}
+          onChange={value => { select(value); confirm(false) }} /></label>}
+      <p>服务运行异常或更换版本时提醒我。</p>
       <label><input type="checkbox" checked={confirmed} disabled={!container}
-        onChange={e => confirm(e.target.checked)} /> 我确认以上项目、负载和容器对应本次关注</label>
+        onChange={e => confirm(e.target.checked)} /> 确认关注这个服务</label>
     </>}
     <label>从现在起关注
       <select className="field-input" value={minutes} onChange={e => duration(Number(e.target.value))}>
@@ -73,6 +70,9 @@ function Options({ row, start, execute }: { row?: Watch; start?: WatchTarget; ex
 }
 
 function Item({ row, execute, selected }: { row: Watch; execute: Execute; selected: boolean }) {
+  const { catalog } = useServices()
+  const matches = catalog.services.filter(s => sameSource(row.source, s))
+  const service = !row.issue && matches.length === 1 ? matches[0] : undefined
   const [editing, setEditing] = useState(false)
   const { act, busy, error } = useAction()
   const ref = useRef<HTMLElement>(null)
@@ -80,26 +80,19 @@ function Item({ row, execute, selected }: { row: Watch; execute: Execute; select
     if (selected) ref.current?.focus()
   }, [selected])
   return <article ref={ref} tabIndex={-1} style={{ overflowWrap: 'anywhere' }} className={'ks-card ks-stack' + (selected ? ' ks-picked' : '')}>
-    <strong>{row.source.projectId} / {row.source.pipeline}</strong>
-    <p>{context(row.target)}</p>
-    <p role="status">{status(row)} · {time(row.checked, true)} 复查</p>
-    {row.last && <p className="ks-meta">最近核实 · {summary(row.last)}</p>}
-    {row.events[0] && <strong>{labels[row.events[0].event]} · {time(row.events[0].at)}</strong>}
-    <details>
-      <summary>来源与变化记录</summary>
-      <div className="ks-stack" style={{ overflowWrap: 'anywhere' }}>
-        <p>{row.source.repositoryHost}/{row.source.repository} · 流水线标识 {row.source.pipelineUid}</p>
-        <p>负载标识 {row.target.uid}</p>
-        {row.first && <p>首次核实 · {summary(row.first)}<br />{row.first.digest}</p>}
-        {row.last && <p>最近核实的完整摘要<br />{row.last.digest}</p>}
-        {row.events.map(e => <p key={e.event + e.digest}>{labels[e.event]} · {summary(e)}<br />{e.digest}</p>)}
-        <p className="ks-meta">同一版本的同类变化只提醒一次。连续两次有效观测间隔至少一分钟，才标记持续不足。</p>
-      </div>
-    </details>
+    <strong>{service?.alias || row.source.pipeline} · {context(row.target)}</strong>
+    <ServiceStatus row={{ service, cluster: row.target.cluster, label: context(row.target) }}
+      state={status(row)} stamp={row.checked} />
+    {row.issue && <p className="ks-note">{issues[row.issue]}</p>}
+    <p className="ks-meta">{time(row.checked)} 更新</p>
+    {row.events.length > 0 && <details>
+      <summary>变化记录 · {labels[row.events[0]!.event]}</summary>
+      {row.events.map(e => <p key={e.event + e.digest}>{labels[e.event]} · {time(e.at)}</p>)}
+    </details>}
     <p className="ks-meta">{time(row.expires)} 到期 · {row.desktop && !row.notificationFailed ? '侧栏和桌面' : '仅侧栏'}</p>
     {row.notificationFailed && <p className="ks-note">桌面提醒不可用，请检查浏览器权限。变化已保留在侧栏。</p>}
     <div className="ks-row ks-wrap">
-      {!row.issue && <ConsoleLink workload={row.target}>打开负载</ConsoleLink>}
+      {!row.issue && <ConsoleLink workload={row.target}>在 KubeSphere 查看</ConsoleLink>}
       <button className="ks-text" disabled={!!busy} onClick={() => act('正在复查',
         () => execute({ action: 'refresh', id: row.id }))}>立即复查</button>
       <button className="ks-text" aria-expanded={editing} onClick={() => setEditing(!editing)}>调整关注</button>
@@ -174,17 +167,16 @@ export function WatchList({ favorites, selected, visible, children }: {
     open,
     status: target => {
       const row = matches(target)[0]
-      return row ? '关注中 · ' + (row.issue ? '未知' : row.events[0] ? labels[row.events[0].event] : status(row)) : ''
+      return row ? '关注中 · ' + (status(row).text) : ''
     },
   }}>
-    {favorites && enabled && <section className="ks-stack" aria-label="限时关注">
+    {favorites && enabled && (rows.length > 0 || error) && <section className="ks-stack" aria-label="限时关注">
       <strong>限时关注 · {rows.length}</strong>
       <ErrorNote error={error} retry={() => bump(n => n + 1)} />
-      {!rows.length && !error && <p className="ks-meta">可在服务卡片开启「本次联调期间关注」，无需先收藏。</p>}
       {rows.map(row => <Item key={row.id} row={row} selected={row.id === selected} execute={execute} />)}
     </section>}
     {children}
-    {enabled && start && <Dialog title="本次联调期间关注" close={() => open(undefined)}>
+    {enabled && start && <Dialog title="限时关注" close={() => open(undefined)}>
       {existing?.map(row => <Item key={row.id} row={row} selected={false} execute={async p => {
         await execute(p)
         if (p.action === 'stop' && current()) open(undefined)

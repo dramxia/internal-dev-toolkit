@@ -1,3 +1,4 @@
+import { SearchSelect } from './SearchSelect'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { bindingKey, isCommit, serviceKey } from '../release/model'
 import { checkedPhase } from '../mate/runstate'
@@ -11,7 +12,7 @@ import { Impact } from './Impact'
 import { accountFields, send, type Binding, type Prepared, type Repo } from './api'
 import { useServices } from './context'
 import { BranchStatus, matchesRepo } from './BranchStatus'
-import { Busy, ChecksSummary, Dialog, ErrorNote, Icon, serviceName, time, unpinnedWarning, useAction, useExpired } from './shared'
+import { Busy, Dialog, ErrorNote, Icon, serviceName, time, unpinnedWarning, useAction, useExpired } from './shared'
 
 const modes = { inherit: '跟随全局', always: '每次确认', never: '正常时跳过' }
 
@@ -19,14 +20,16 @@ function Changes({ info }: { info: Repo }) {
   const total = info.stagedTotal ?? info.staged
   const files = total ? info.stagedFiles?.slice(0, Math.min(total, 20)) ?? [] : []
   return <div className="ks-stack">
-    <p className="ks-meta">已暂存 {total} · 未暂存 {info.unstaged} · 未跟踪 {info.untracked} · 本地超前 {info.ahead} 个提交</p>
+    {info.ahead > 0 && <p>包含本地还没推送的 {info.ahead} 次提交。</p>}
+    {total > 0 && <p>已暂存 {total} 个文件，将一起提交。</p>}
+    {(info.unstaged > 0 || info.untracked > 0) && <p className="ks-meta">留在本机的改动 · 未暂存 {info.unstaged} · 新文件 {info.untracked}</p>}
     {!!total && <div className="ks-files">
       {files.map((file, i) => <code key={i}>{file.slice(0, 200)}</code>)}
       {total > files.length && <p>另有 {total - files.length} 个文件未列出，请在本机核对。</p>}
     </div>}
     {info.staged > 0 ? <p className="ks-note">
-      本机 DSH 将运行 staged-git-sync-commit，仅提交暂存内容并推送功能分支。未暂存和未跟踪的内容保留在本机。
-    </p> : <p className="ks-meta">没有暂存内容。直接使用当前本地提交，含未推送的提交。跳过 DSH 和功能分支推送。</p>}
+      将提交已暂存的改动，并推送功能分支。其他改动留在本机。
+    </p> : <p className="ks-meta">没有暂存文件，将使用本地已提交的代码。</p>}
   </div>
 }
 
@@ -82,7 +85,7 @@ export function BindingEditor({ service, binding, close }: {
     const { repoId, path, host, repository, remote } = repo
     const draft = { id: binding?.id ?? '', ...(binding && { revision: binding.revision ?? 0 }), name: name.trim(), repoId, path, host, repository, remote,
       target: target.trim(), serviceId, confirm }
-    act(test ? '检查仓库、目标分支、流水线和运行权限' : '保存项目关联', async () => {
+    act(test ? '正在测试关联' : '保存项目关联', async () => {
       setTested(undefined)
       if (test) {
         try {
@@ -104,7 +107,7 @@ export function BindingEditor({ service, binding, close }: {
     })
   }
   return <Dialog title={binding ? '编辑项目关联' : '新增项目关联'} close={close} locked={!!busy}>
-    <p className="ks-meta">项目关联在此设备共享。新目录仅临时授权，测试不会转为正式授权。保存关联后保留授权，可在设置中查看和撤销。</p>
+    <p className="ks-meta">选择本机代码目录和目标分支。保存后，本机其他账号也能使用这条关联。可在服务设置撤销目录授权。</p>
     {stale && <p className="ks-note" role="alert">项目关联已变更，已保留草稿。{latest ?
       '最新设置为 ' + latest.name + ' · ' + latest.path + ' · ' + latest.remote + '/' + latest.target + ' · ' + latest.serviceId +
       ' · ' + modes[latest.confirm] : '原关联已删除。'} 请核对后重新打开。</p>}
@@ -120,37 +123,34 @@ export function BindingEditor({ service, binding, close }: {
         '通过本机辅助程序读取 Git 仓库，无需启动开发服务器。安装与修复入口在「定位」的辅助程序设置里。'}</p>
       {repo && <>
         <label><span className="field-label">远程仓库</span>
-          <select className="field-input" value={repo.remote} onChange={e => readRepo(false, e.target.value)}>
-            {repo.remotes.map(remote => <option key={remote}>{remote}</option>)}
-          </select></label>
+          <SearchSelect label="远程仓库" value={repo.remote} options={repo.remotes} onChange={remote => readRepo(false, remote)} /></label>
         <code>{repo.host}/{repo.repository}</code>
         <p className="ks-meta">运行时使用当前分支 · 现在是 <code>{repo.branch}</code></p>
-        <Changes info={repo} />
+        <details><summary>本地改动</summary><Changes info={repo} /></details>
       </>}
-      <label><span className="field-label">合并到的目标分支</span>
-        <input className="field-input ks-mono" list="ks-targets" value={target} spellCheck={false}
-          placeholder="选择已有分支，或输入分支名" onChange={e => { change(); setTarget(e.target.value) }} /></label>
-      <datalist id="ks-targets">{repo?.branches.map(b => <option key={b} value={b} />)}</datalist>
+      <div><span className="field-label">合并到的目标分支</span>
+        <SearchSelect label="合并到的目标分支" value={target} editable options={repo?.branches ?? []}
+          placeholder="搜索或输入远程分支" onChange={value => { change(); setTarget(value) }} /></div>
       {repo && target.trim() === repo.branch && <ErrorNote error="请选择与当前分支不同的目标分支" />}
       {repo && <div className="ks-stack ks-snapshot">
-        <h3>按仓库主机、端口和路径推荐</h3>
-        {candidates.length === 0 && <p className="ks-meta">没有匹配项，请同步目录并核对仓库地址。</p>}
-        {candidates.map(s => <button key={s.id} className="ks-text" aria-pressed={serviceId === s.id}
-          onClick={() => chooseService(s)}>{serviceName(s)}</button>)}
+        <h3>匹配这个仓库的服务</h3>
+        {candidates.length === 0 && <p className="ks-meta">没有匹配项，请刷新服务列表或检查仓库地址。</p>}
+        {candidates.length <= 3 ? candidates.map(s => <button key={s.id} className="ks-text" aria-pressed={serviceId === s.id}
+          onClick={() => chooseService(s)}>{serviceName(s)}</button>) :
+          <SearchSelect label="匹配服务" value={mismatch ? '' : serviceId} searchable
+            options={candidates.map(s => ({ value: s.id, label: s.project + ' / ' + s.pipeline, keywords: s.alias + ' ' + s.projectId }))}
+            onChange={id => chooseService(candidates.find(s => s.id === id)!)} />}
       </div>}
-      <label><span className="field-label">KubeSphere 项目</span>
-        <select className="field-input" value={project} onChange={e => { change(); setProject(e.target.value); setId('') }}>
-          <option value="">请选择项目</option>
-          {projects.map(([id, name]) => <option key={id} value={id}>{name} / {id}</option>)}
-        </select></label>
-      <label><span className="field-label">预生产服务</span>
-        <select className="field-input" disabled={!project} value={current?.id || ''} onChange={e => { change(); setId(e.target.value) }}>
-          <option value="">请选择服务</option>
-          {services.filter(s => s.projectId === project).map(s =>
-            <option key={s.id} value={s.id}>{s.alias} / {s.pipeline}</option>)}
-        </select></label>
-      {current && <p className="ks-meta">{serviceName(current)} · {current.repositoryHost || '主机待同步'}/{current.repository}</p>}
-      {mismatch && <ErrorNote error="仓库主机、端口或路径不一致，请同步服务目录并重新选择。" />}
+      <div><span className="field-label">KubeSphere 项目</span>
+        <SearchSelect label="KubeSphere 项目" value={project} placeholder="请选择项目"
+          options={projects.map(([id, name]) => ({ value: id, label: name + ' / ' + id }))}
+          onChange={id => { change(); setProject(id); setId('') }} /></div>
+      <div><span className="field-label">预生产服务</span>
+        <SearchSelect label="预生产服务" value={current?.id ?? ''} disabled={!project} placeholder="请选择服务"
+          options={services.filter(s => s.projectId === project).map(s => ({
+            value: s.id, label: s.alias === s.pipeline ? s.pipeline : s.alias + ' / ' + s.pipeline, keywords: s.repository,
+          }))} onChange={id => { change(); setId(id) }} /></div>
+      {mismatch && <ErrorNote error="所选服务和本机目录使用了不同的仓库，请重新选择。" />}
       {!online && <p className="ks-note">服务目录暂不可用，请恢复连接后刷新。</p>}
       <label><span className="field-label">一键预发布二次确认</span>
         <select className="field-input" value={confirm} onChange={e => { change(); setConfirm(e.target.value as Binding['confirm']) }}>
@@ -192,7 +192,7 @@ function changes(previous: Review, current: Review) {
   if (previous.supportsPin !== current.supportsPin || previous.versionMode !== current.versionMode) items.push('锁定版本的方式')
   for (const key of ['releaseTarget', 'imageTargets', 'controls'] as const)
     if (JSON.stringify(previous[key]) !== JSON.stringify(current[key]))
-      items.push({ releaseTarget: '发布目标', imageTargets: '镜像', controls: '流水线参数' }[key])
+      items.push({ releaseTarget: '发布目标', imageTargets: '打包设置', controls: '运行参数' }[key])
   return items
 }
 
@@ -225,10 +225,10 @@ export function Start({ opening, close }: { opening: Opening; close: () => void 
     }
   }, [active, changed])
   useLayoutEffect(() => {
+    // 离开窗口时停止免确认发布。手动确认仍使用原有效期，后台会在写入前复查。
     const interrupt = () => {
-      ++sequence.current
       interrupted.current = true
-      setReview(true)
+      if (automatic) ++sequence.current
     }
     window.addEventListener('blur', interrupt)
     document.addEventListener('visibilitychange', interrupt)
@@ -247,7 +247,7 @@ export function Start({ opening, close }: { opening: Opening; close: () => void 
     showRun(jobId)
   }
   function check(first = false) {
-    act('检查本机仓库、预生产权限与在途任务', async () => {
+    act('正在检查项目、权限和正在进行的任务', async () => {
       const current = sequence.current
       setNote('')
       setOutdated(false)
@@ -282,7 +282,7 @@ export function Start({ opening, close }: { opening: Opening; close: () => void 
     }
     const current = sequence.current
     setOutdated(true)
-    act('只读复核分支、版本与权限', async () => {
+    act('正在检查分支、版本和权限', async () => {
       const next = await send('release.compare', { ...accountFields(catalog), id: binding.id, revision: binding.revision ?? 0 })
       if (invalid.current || current !== sequence.current) return
       const differences = changes(prepared, next)
@@ -296,6 +296,8 @@ export function Start({ opening, close }: { opening: Opening; close: () => void 
   const info = prepared?.info
   const lockAfterMerge = prepared?.supportsPin && prepared.versionMode === 'afterMerge'
   const target = prepared?.releaseTarget
+  const warnings = prepared?.warnings?.filter(w =>
+    !/^(?:将只提交暂存内容|该版本已经成功部署|合并后锁定完整提交号|合并会包含本地超前的提交)/.test(w))
   return <Dialog title="确认一键预发布" close={close} locked={busy === '提交预发布任务'}>
     {busy && <Busy>{busy}…</Busy>}
     <ErrorNote error={error} />
@@ -303,27 +305,27 @@ export function Start({ opening, close }: { opening: Opening; close: () => void 
     {!active ? <p className="ks-meta">返回后将核对账号和当前版本。</p> : changed || invalid.current ? <p className="ks-note">账号、设置、服务或项目关联已变化，请关闭并重新核对。</p> : <>
       {prepared && info && <>
         <h3>{binding.name} · 预生产</h3>
-        <p>{service && serviceName(service)}</p>
+        <p>{service && (service.project + ' · ' + service.pipeline)}</p>
         {prepared.alreadyDeployed && <p className="ks-note">同一版本已成功部署。继续将重新部署到预生产。</p>}
         {automatic && !sameLocal(local, info) && <p className="ks-note">本机状态已变化或先前未能读取，请核对后确认。</p>}
         <div className="ks-note ks-stack">
           {!lockAfterMerge && !prepared.warnings?.some(w => w.includes('无法锁定')) && <p>{unpinnedWarning}</p>}
-          {(prepared.warnings ?? []).map((warning, index) => <p key={index}>{warning}</p>)}
+          {warnings?.map((warning, index) => <p key={index}>{warning}</p>)}
           {!prepared.warnings?.some(w => w.includes('不会撤销')) &&
             <p>将合并并推送到远端目标分支。后续部署失败不会撤销已完成的推送。</p>}
         </div>
-        <ChecksSummary controls={prepared.controls} />
+
         <div className="ks-stack ks-snapshot">
           <div className="ks-row"><Icon name="branch" /><code>{info.branch} → {binding.remote}/{binding.target}</code></div>
-          <p>本地当前提交 <code>{info.head}</code></p>
-          <p>远端目标提交 <code>{info.targetHead}</code></p>
-          <p className="ks-meta">{info.path} · {binding.host}/{binding.repository}</p>
+          <p className="ks-meta">{info.path}</p>
         </div>
         <Changes info={info} />
-        <p>{lockAfterMerge ? '合并后锁定完整提交号，构建前核对版本。' : '按分支构建，排队期间可能变化。'}</p>
-        {target && <p>发布目标 <code>{target.cluster}/{target.namespace}/{target.kind}/{target.name}</code>
-          {target.container ? ' · 容器 ' + target.container : ' · 重启工作负载'}</p>}
-        {prepared.imageTargets?.map((image, i) => <code key={i}>{image.repository}:{image.tagPattern}</code>)}
+        {target?.action === 'restart' && <p className="ks-note">这次只重启服务。</p>}
+        <details><summary>核对代码版本</summary>
+          <p>{lockAfterMerge ? '将使用合并后的版本。' : '按分支打包，排队期间代码可能变化。'}</p>
+          <p>本地当前提交 <code>{info.head}</code></p>
+          <p>远端目标提交 <code>{info.targetHead}</code></p>
+        </details>
         <p role="status" className={expired ? 'ks-note' : 'ks-meta'}>
           {expired ? '确认已过期，请重新检查。' : '确认有效至 ' + time(prepared.expires, true)}</p>
       </>}
@@ -350,8 +352,8 @@ export function QuickRelease({ binding, visible, launch }: {
   const running = releases?.jobs.some(job => job.serviceId === binding.serviceId && job.status === 'running')
   const automatic = binding.confirm === 'never' || (binding.confirm === 'inherit' && releases?.confirm === false)
   return <div className="ks-row ks-divider ks-quick" role="group" aria-label={binding.name + ' · ' + binding.remote + '/' + binding.target}>
-    <button className="ks-identity" aria-label={'编辑关联 ' + binding.name} onClick={() => setEditing(binding)}>
-      <span>{binding.name}</span>
+    <button className="ks-identity ks-edit" aria-label={'编辑关联 ' + binding.name} onClick={() => setEditing(binding)}>
+      <span>{binding.name} · 编辑</span>
       {visible && !editing && !impact && !running
         ? <BranchStatus key={localRevision} binding={binding} snapshot={snapshot} />
         : <span className="ks-meta">{binding.remote}/{binding.target}</span>}
@@ -376,6 +378,25 @@ export function Settings() {
   if (!releases) return <><p className="ks-meta">暂未读取到项目关联</p><StorageUsage /></>
   return <div className="ks-stack">
     {!online && <p className="ks-note">可查看本机设置或删除项目关联。其他修改需恢复连接并核实账号。</p>}
+    <div className="ks-row ks-wrap">
+      <h2>项目关联 · {releases.bindings.length}</h2>
+      <button className="btn btn-ghost ks-right" disabled={!online} onClick={() => setEditing('new')}><Icon name="plus" />新增关联</button>
+    </div>
+    {!releases.bindings.length && <p className="list-empty">选择本机代码目录，关联需要预发布的服务。</p>}
+    {!removing && <ErrorNote error={error} retry={() => { clear(); reload() }} />}
+    {releases.bindings.map(binding => {
+      const service = catalog.services.find(s => s.id === binding.serviceId)
+      return <section key={binding.id} className="ks-card ks-stack">
+        <h3>{binding.name}</h3>
+        <p>{service ? (service.alias || service.pipeline) + ' · ' + service.project : '服务暂不可用'}</p>
+        <code>{binding.path}</code>
+        <p className="ks-meta">部署分支 {binding.target} · 二次确认{modes[binding.confirm]}</p>
+        <div className="ks-row">
+          <button className="ks-text ks-danger" onClick={() => { clear(); setRemoving(binding) }}>删除</button>
+          <button className="btn btn-ghost ks-right" disabled={!online} onClick={() => setEditing(binding)}>编辑与测试</button>
+        </div>
+      </section>
+    })}
     <section className="ks-card ks-stack">
       <div className="ks-row ks-wrap">
         <h2>一键预发布二次确认</h2>
@@ -388,7 +409,7 @@ export function Settings() {
           })} />
       </div>
       {busy === '保存设置' && <Busy>正在保存设置…</Busy>}
-      <p className="ks-meta">此设置在本设备共享。关闭后，检查通过即开始合并、推送并部署。每个关联可单独设置。关键分支、异常、同版、无法锁定提交时仍需确认。</p>
+      <p className="ks-meta">本机共用此设置。关闭后，检查通过就会合并、推送并部署。遇到重要分支、相同版本或版本不确定时仍会提醒你确认。</p>
     </section>
     <StorageUsage />
     <section className="ks-card ks-stack">
@@ -397,25 +418,6 @@ export function Settings() {
       <button className="btn btn-ghost" onClick={() => setManaging(true)}>查看授权与清理残留</button>
       {managing && <GrantManager close={() => setManaging(false)} />}
     </section>
-    <div className="ks-row ks-wrap">
-      <h2>项目关联 · {releases.bindings.length}</h2>
-      <button className="btn btn-ghost ks-right" disabled={!online} onClick={() => setEditing('new')}><Icon name="plus" />新增关联</button>
-    </div>
-    {!releases.bindings.length && <p className="list-empty">选择本机 Git 目录，关联需要预发布的服务。</p>}
-    {!removing && <ErrorNote error={error} retry={() => { clear(); reload() }} />}
-    {releases.bindings.map(binding => {
-      const service = catalog.services.find(s => s.id === binding.serviceId)
-      return <section key={binding.id} className="ks-card ks-stack">
-        <h3>{binding.name}</h3>
-        <p>{service ? serviceName(service) : binding.serviceId + ' · 服务暂不可用'}</p>
-        <code>{binding.path} · {binding.host}/{binding.repository}</code>
-        <p className="ks-meta">{binding.remote}/{binding.target} · 二次确认{modes[binding.confirm]}</p>
-        <div className="ks-row">
-          <button className="ks-text ks-danger" onClick={() => { clear(); setRemoving(binding) }}>删除</button>
-          <button className="btn btn-ghost ks-right" disabled={!online} onClick={() => setEditing(binding)}>编辑与测试</button>
-        </div>
-      </section>
-    })}
     {editing && <BindingEditor binding={editing === 'new' ? undefined : editing} close={() => setEditing(undefined)} />}
     {removing && <Dialog title="删除项目关联" close={() => setRemoving(undefined)} locked={!!busy}>
       <p>删除「{removing.name}」的关联？本机目录、授权和运行记录会保留。可在「本机目录授权」中单独撤销。</p>

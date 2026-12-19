@@ -95,6 +95,9 @@ export interface RunSummary {
   stage?: string
 }
 export interface RunDetail extends RunSummary {
+  /** 仅供服务卡片和历史展示，不随本机任务保存，也不参与发布判定。 */
+  initiator?: string
+  activity?: 'queued' | 'running' | 'paused' | 'unverified'
   /** 仅供后台核对终态版本，和脚本、参数一样不随运行摘要保存。 */
   terminalVersion?: string
   queuedAt?: number
@@ -223,6 +226,10 @@ export interface Draft {
   options?: RunOptions
   verifyOnly?: boolean
   pinAfterMerge?: boolean
+  /** 运行表单明确关闭了唯一的发布开关，只构建所选分支。 */
+  buildOnly?: true
+  /** 只允许经过校验的普通表单字段。仓库和脚本始终由后台从平台读取。 */
+  settings?: Record<string, string>
   requirePin?: boolean
   expectedCommit?: string
   requestId?: string

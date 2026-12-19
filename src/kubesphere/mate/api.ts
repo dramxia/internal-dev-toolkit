@@ -18,7 +18,7 @@ const pipelines = (p: Project) => api(p.cluster) + 'devops/' + p.projectId + '/p
 const namespace = (s: Service) => api(s.cluster) + 'namespaces/' + s.projectId
 const runs = (s: Service) => namespace(s) + '/pipelines/' + s.pipeline + '/pipelineruns'
 export class InvalidPlatformData extends KsError {}
-const badData = () => new InvalidPlatformData('控制台返回的资源格式不兼容，请在原页面核对', 502)
+const badData = (message = '控制台返回的资源格式不兼容，请在原页面核对') => new InvalidPlatformData(message, 502)
 const maxPages = 500
 
 async function readPage(base: string, page: number, size: number, directDeadline?: number, scope?: ReadScope) {
@@ -96,7 +96,8 @@ export function definition(raw: unknown) {
     meta = object(record.metadata),
     spec = object(record.spec),
     pipe = object(spec.pipeline)
-  const stored = annotation(raw, 'pipeline.devops.kubesphere.io/jenkins-metadata').parameters
+  const jenkins = annotation(raw, 'pipeline.devops.kubesphere.io/jenkins-metadata')
+  const stored = jenkins.parameters
   const list = Array.isArray(pipe.parameters) ? pipe.parameters : []
   const params: Param[] = list.map((v) => {
     const p = object(v)
@@ -135,6 +136,7 @@ export function definition(raw: unknown) {
     projectId: string(meta.namespace),
     cluster: string(meta.clusterName),
     params,
+    jenkins: { name: jenkins.name, parameters: stored },
     mandatory,
     file: string(pipe.jenkinsfile),
     repository: repository?.path ?? '',
@@ -311,7 +313,7 @@ function checkRun(raw: unknown, s: Service) {
     meta.namespace !== s.projectId ||
     (meta.clusterName && meta.clusterName !== s.cluster)
   )
-    throw badData()
+    throw badData('运行记录与当前项目或流水线不一致，请刷新服务列表后核对')
   return parseRun(raw)
 }
 
@@ -325,6 +327,16 @@ export function history(s: Service, limit = POLICY.branchHistoryLimit, cluster =
   signal?: AbortSignal, deadline?: number) {
   return cardQuery(['history', ...pipelineKey(s, cluster), limit], ({ scope }) =>
     pages(runs(s) + '?backward=false', (item) => checkRun(item, s), limit, scope), account, signal, deadline)
+}
+
+// 列表与 Jenkins 的终态可能有同步延迟。只用同一资源的直连详情消除在途疑问。
+async function refreshUncertainRuns(s: Service, records: RunDetail[], deadline: number) {
+  for (const [i, row] of records.entries()) {
+    if (!row.possiblyActive) continue
+    const detail = await runInfo(s, row.runName, deadline, true)
+    if (!detail.invalidEvidence && sameRun(row, detail) && !row.invalidParameters && !detail.invalidParameters)
+      records[i] = detail
+  }
 }
 
 /** 逐页查重。打包候选遍历所有页，只保留时间最新的同配置成功记录。 */
@@ -347,15 +359,7 @@ export async function submissionHistory(
   // 受理不明时只读回查，可以使用已登录页面。新提交的在途检查使用直连结果。
   let first = true
   for await (const result of runPages(s, deadline, reconcileSince === undefined, options.scope)) {
-    // 运行列表与 Jenkins 的终态可能有同步延迟。只用同一资源的直连详情消除在途疑问。
-    if (reconcileSince === undefined) {
-      for (const [i, row] of result.records.entries()) {
-        if (!row.possiblyActive) continue
-        const detail = await runInfo(s, row.runName, deadline, true)
-        if (!detail.invalidEvidence && sameRun(row, detail) && !row.invalidParameters && !detail.invalidParameters)
-          result.records[i] = detail
-      }
-    }
+    if (reconcileSince === undefined) await refreshUncertainRuns(s, result.records, deadline)
     if (options.observe) await Promise.all(result.records.map(options.observe))
     for (const row of result.records) {
       if (row.number && numbers.has(row.number)) collisions.add(row.number)
@@ -380,21 +384,22 @@ export async function* runPages(s: Service, deadline: number, submitting: boolea
   let size = 0
   let short = false
   for (let page = 1; page <= maxPages; page++) {
-    const result = await readRunPage(s, page, deadline, submitting, scope)
+    const result = await readRunPage(s, page, deadline, { submitting, scope })
     const count = result.records.length
     if (page === 1) {
       total = result.total
       size = count
     }
-    if (total !== result.total || count > size || (short && count) ||
-        (total !== null && count !== Math.min(size, total - seen.size))) throw badData()
-    if (!count) {
-      if (total !== null && total !== seen.size) throw badData()
-      return
-    }
+    if (total !== result.total)
+      throw badData(`读取运行历史第 ${page} 页时记录总数发生变化，请稍后重试`)
+    if (count > size || (short && count) ||
+        (total !== null && count !== Math.min(size, total - seen.size)))
+      throw badData(`运行历史第 ${page} 页的条数与分页信息不符，请刷新后重试`)
+    if (!count) return
     short = count < size
     for (const row of result.records) {
-      if (seen.has(row.runName) || (row.uid && uids.has(row.uid))) throw badData()
+      if (seen.has(row.runName) || (row.uid && uids.has(row.uid)))
+        throw badData(`运行历史第 ${page} 页出现重复记录，请刷新后重试`)
       seen.add(row.runName)
       if (row.uid) uids.add(row.uid)
     }
@@ -404,15 +409,18 @@ export async function* runPages(s: Service, deadline: number, submitting: boolea
   throw new KsError('运行记录过多，未能完整核对，请在控制台确认', 409)
 }
 
-async function readRunPage(s: Service, page: number, deadline: number, submitting = false, scope?: ReadScope) {
-  const path = runs(s) + '?backward=false&page=' + page + '&limit=' + POLICY.pageSize
+async function readRunPage(s: Service, page: number, deadline: number,
+  { submitting, scope, limit = POLICY.pageSize }: { submitting: boolean; scope?: ReadScope; limit?: number }) {
+  const path = runs(s) + '?backward=false&page=' + page + '&limit=' + limit
   const { items, totalItems } = object(
     submitting ? await readForRun(path, deadline) : await call({ path, deadline }, undefined, scope),
   )
-  if (!Array.isArray(items) || items.length > POLICY.pageSize) throw badData()
+  if (!Array.isArray(items) || items.length > limit)
+    throw badData(`运行历史第 ${page} 页的列表格式异常，请在 KubeSphere 核对`)
   const total = typeof totalItems === 'string' && /^\d+$/.test(totalItems) ? Number(totalItems) : totalItems
   if (total != null && (typeof total !== 'number' || !Number.isSafeInteger(total) || total < items.length))
-    throw badData()
+    throw badData(`运行历史第 ${page} 页的记录总数无效，请在 KubeSphere 核对`)
+  if (page === 1 && !items.length && total) throw badData('运行历史缺少最新记录，请刷新后重试')
   const records = items.map((item) => checkRun(item, s))
   if (new Set(records.map((r) => r.runName)).size !== records.length)
     throw new InvalidPlatformData('运行记录存在重复项，请从第一页重新查询', 502)
@@ -420,15 +428,22 @@ async function readRunPage(s: Service, page: number, deadline: number, submittin
   return { records, total: total ?? null }
 }
 
+/** 关联只需要最近一次 Helm 运行的实际配置，不能用这条记录代替提交前的完整查重。 */
+export async function bindingHistory(s: Service, deadline: number) {
+  const { records } = await readRunPage(s, 1, deadline, { submitting: true, limit: 1 })
+  await refreshUncertainRuns(s, records, deadline)
+  return records
+}
+
 /** 只按原始记录计算下一页，平台可能限制每页数量；缺少总数时读到空页才算查完。 */
 export async function historyPage(s: Service, page: number, deadline: number, submitting = false, scope?: ReadScope) {
   assertRunnable(s)
   if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(page * POLICY.pageSize))
     throw new KsError('请提供有效的运行记录页码', 400)
-  const start = readRunPage(s, 1, deadline, submitting, scope)
+  const start = readRunPage(s, 1, deadline, { submitting, scope })
   const [first, current] = await Promise.all([
     start,
-    page === 1 ? start : readRunPage(s, page, deadline, submitting, scope),
+    page === 1 ? start : readRunPage(s, page, deadline, { submitting, scope }),
   ])
   const { records, total } = current
   const size = first.records.length
@@ -448,7 +463,7 @@ export async function historyPage(s: Service, page: number, deadline: number, su
 export async function runInfo(s: Service, name: string, deadline?: number, submitting = false, scope?: ReadScope) {
   const path = namespace(s) + '/pipelineruns/' + name
   const r = checkRun(submitting ? await readForRun(path, deadline) : await call({ path, deadline }, undefined, scope), s)
-  if (r.runName !== name) throw badData()
+  if (r.runName !== name) throw badData('运行详情与请求的运行记录不一致，请刷新后核对')
   return bindRequest(r)
 }
 export async function nodes(s: Service, name: string, deadline?: number, submitting = false, scope?: ReadScope) {

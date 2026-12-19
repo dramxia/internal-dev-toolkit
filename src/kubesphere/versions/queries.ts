@@ -36,12 +36,12 @@ export function useMappings(service: Service) {
 export async function observeVersion(link: Mapping, current: () => boolean, display?: Display) {
   const list = await observe({ action: 'deployments', cluster: link.cluster }, display)
   const d = uniqueDeployment(list, link)
-  if (!d || !current()) throw new Error('关联已失效，负载不唯一、同名重建或容器已变化。请重新确认。')
+  if (!d || !current()) throw new Error('关联已失效，请重新选择服务。')
   const deployment = await observe({ action: 'detail', deployment: d }, display)
-  if (!current() || !matchesLink(link, deployment)) throw new Error('负载或容器已变化，请重新确认。')
+  if (!current() || !matchesLink(link, deployment)) throw new Error('服务已变化，请重新选择。')
   const images = await observe({ action: 'images', deployment }, display)
   if (!current()) throw new Error('账号已变化，请重新读取。')
-  return { deployment, images, observedAt: Date.now() }
+  return { deployment, images, list, observedAt: Date.now() }
 }
 
 export function useSection(link: Mapping | undefined, section: 'resources' | 'network') {

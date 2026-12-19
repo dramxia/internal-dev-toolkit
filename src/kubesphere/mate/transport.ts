@@ -2,7 +2,8 @@ import { checkTime, networkRead, type ReadScope } from '../display/budget'
 import type { EvidenceScope } from './evidenceScope'
 import { DEFAULT_CLUSTER, ORIGIN, POLICY } from './defaults'
 import { safeRepository, unsafeGit } from './policyRemote'
-import { consoleSubject, isRolePath, probeRunPermission } from './runPermission'
+import { consoleIdentity } from './consoleIdentity'
+import { isRolePath, probeRunPermission } from './runPermission'
 import type { Service } from './types'
 import { hash, KsError, object, string } from './shared'
 import { pageRequest } from './page'
@@ -141,11 +142,9 @@ async function fetchJSON({ path, body, deadline }: RequestSpec, forPermission = 
     })
     if (response.type === 'opaqueredirect') return { status: 401, issue: 'redirect' }
     if (!response.ok) return await rejectedReply(response)
-    if (response.headers.get('content-type')?.includes('text/html')) {
-      if (identity && forPermission && response.status === 200) {
-        const sub = consoleSubject(await response.text())
-        if (sub) return { status: 200, issue: 'html', data: { sub } }
-      }
+    if (/^text\/html\b/i.test(response.headers.get('content-type') ?? '')) {
+      if (identity && response.status === 200)
+        return await consoleIdentity(await response.text(), forPermission, signal)
       return { status: 401, issue: 'html' }
     }
     if (identity && !/^application\/(?:[\w.+-]+\+)?json\b/i.test(response.headers.get('content-type') ?? ''))
@@ -292,7 +291,7 @@ export async function readReply(path: string, deadline?: number, deferRedirect =
   return readWithFallback(spec, deferRedirect)
 }
 
-/** 只为目录隔离识别已登录控制台的身份，普通保活仍将 HTML 视作异常。 */
+/** 只有网页账号时仅隔离目录，不能用于运行。 */
 export async function observerIdentity() {
   const reply = await readWithFallback({ path: '/oauth/userinfo' }, false, true)
   const digest = await subjectDigest(unwrap(reply.authFailure ? { status: 401 } : reply))
@@ -305,8 +304,10 @@ export async function readForRun(path: string, deadline?: number) {
 }
 
 export async function subjectDigest(data: unknown) {
-  const subject = string(object(data).sub)
-  return subject && subject.trim() === subject && !/[\x00-\x1f\x7f]/.test(subject) ? hash(subject) : ''
+  const { sub, consoleUid } = object(data)
+  if (typeof sub !== 'string' || !sub || sub.trim() !== sub || /[\x00-\x1f\x7f]/.test(sub)) return ''
+  // 用户名仍用于项目角色查询。旧版控制台按用户 UID 隔离，避免同名重建继承旧确认。
+  return consoleUid ? hash(['ks-v3', sub, consoleUid]) : hash(sub)
 }
 
 /** 目录同步前后分别比对账号及其来源。网页标识只能隔离本轮只读目录。 */
@@ -317,7 +318,7 @@ export async function catalogIdentity() {
   return { subject: await subjectDigest(unwrap(reply)), pageSubject: '' }
 }
 
-/** 直连写入只信任身份接口的 JSON。页面与 HTML 主体仅供旧版只读目录隔离。 */
+/** 只接受直连核实的身份，单独的网页账号不参与写入。 */
 export async function runIdentity(deadline?: number, scope?: ReadScope) {
   const spec = { path: '/oauth/userinfo', deadline }
   const reply = await scheduled(spec, false, scope ? 'display' : 'authority', scope?.signal, scope?.verify)

@@ -1,7 +1,8 @@
 import { targetRevision } from './targetRevision'
-import { details, nodes, submissionHistory } from './api'
+import { bindingHistory, details, nodes, submissionHistory } from './api'
 import { defaultTargets } from './targets'
-import { isActive, sameRun, summary } from './runstate'
+import { isActive, sameRun, skipped, summary } from './runstate'
+import { testStage } from './helmPipeline'
 import { retryHistory, type RetrySource } from './retryHistory'
 import { KsError } from './shared'
 import { runControls, type CheckIntent } from './template'
@@ -12,6 +13,7 @@ import { expireRunAccount, revokeRunPermission, runAccount, runAccountKey, type 
 import { readConnection, readPanelCatalog, submissionVersion } from './store'
 import { sameService } from './mateRequests'
 import { canonical, resolveTemplate, fingerprint } from './planDefinition'
+import { parameterSet, parameterVersion } from './parameters'
 import { permission, type RunChannel } from './transport'
 
 export { resolveTemplate, fingerprint } from './planDefinition'
@@ -29,6 +31,8 @@ async function accountForWrite(deadline: number, expected?: AccountScope) {
 
 interface PlanOptions {
   recheck?: boolean
+  bindingOnly?: boolean
+  version?: string
   retry?: RetrySource
   expected?: AccountScope
   catalog?: Store
@@ -37,7 +41,7 @@ interface PlanOptions {
 
 /** 校验快照与确认时保持一致；原始参数仅存在于本次请求内存。 */
 export async function plan(draft: Draft, intent?: CheckIntent,
-  { recheck = false, retry, expected: scope, catalog, deadline: until }: PlanOptions = {}) {
+  { recheck = false, bindingOnly, version, retry, expected: scope, catalog, deadline: until }: PlanOptions = {}) {
   const { service: s } = draft
   assertRunnable(s)
   const deadline = Math.min(Date.now() + POLICY.prepareTimeout, retry?.deadline ?? Infinity, until ?? Infinity)
@@ -56,13 +60,15 @@ export async function plan(draft: Draft, intent?: CheckIntent,
     }
     throw error
   }
-  // 只有一键发送和两次重试核对需要先取得模板，才能从完整历史中排除明确的其他环境。
+  // 关联、打包、一键发送和重试需先取得模板，再决定要核对哪些记录。
   const checkHistory = !!retry || !!(draft.requestId && draft.expectedCommit && draft.options?.pre)
+  const prefetch = draft.mode !== 'package' && !checkHistory && !bindingOnly && !recheck
   const [d, history] = await Promise.all([
     details(s, deadline, true),
-    // 一键流程在已有预览和实际发送之间只需重核身份、配置和权限。提交方始终走完整查重。
-    draft.mode === 'package' || checkHistory ? undefined : recheck ? [] : submissionHistory(s, deadline),
+    prefetch ? submissionHistory(s, deadline) : undefined,
   ]).catch(onRefusal)
+  if (version !== undefined && version !== await parameterVersion(s, d))
+    throw new KsError('服务参数已更新，请关闭后重新点「运行」', 409)
   const { branch, checks, template, values, configuration, signature, execution } =
     await resolveTemplate(draft, d, intent, state, deadline).catch(onRefusal)
   const params = d.params
@@ -72,9 +78,32 @@ export async function plan(draft: Draft, intent?: CheckIntent,
   if (retry && (template.error || signature !== retry.task.signature || configuration !== retry.task.configuration))
     throw new KsError(template.error || '原部署配置或参数已变化，请重新确认', 409)
   const guard = checkHistory && retryHistory(retry, draft, d.file, values, matches)
-  const records = history ?? (await submissionHistory(s, deadline,
-    guard ? { observe: guard.observe } : { packageMatch: matches }).catch(onRefusal))
+  async function loadHistory() {
+    if (guard) return submissionHistory(s, deadline, { observe: guard.observe })
+    // 只读关联按已核实的 Helm 模板检查最新运行。一键预发布在合并前和推送后仍完整查重。
+    if (bindingOnly && template.helm) return bindingHistory(s, deadline)
+    if (draft.mode === 'package') return submissionHistory(s, deadline, { packageMatch: matches })
+    if (recheck && !template.helm) return []
+    return submissionHistory(s, deadline)
+  }
+  const records = history ?? await loadHistory().catch(onRefusal)
   const preHistory = guard ? await guard.verify(name => nodes(s, name, deadline, true)).catch(onRefusal) : undefined
+  if (template.helm) {
+    // 仅适用于已核实的固定脚本，额外拦截平台实际注入的开关和意外执行的测试阶段。
+    const last = records[0]
+    if (!last) throw new KsError('没有运行历史，无法确认测试发布阶段是否跳过，请在 KubeSphere 核对', 409)
+    if (draft.pinAfterMerge && (last.possiblyActive || isActive(last.phase))) {
+      const number = last.number ? ' #' + last.number : ''
+      throw new KsError(`流水线${number} 尚未确认结束，请等运行结束后重试`, 409)
+    }
+    if (!last.uid || !last.number || last.invalidParameters || last.jenkinsfile !== d.file ||
+        Object.hasOwn(last.values, 'INSTALLTEST'))
+      throw new KsError('服务的部署配置已变化，请到 KubeSphere 核对最近一次运行', 409)
+    const stages = await nodes(s, last.runName, deadline, true).catch(onRefusal)
+    const test = stages.filter(stage => stage.name === testStage)
+    if (test.length !== 1 || !skipped(test[0]!))
+      throw new KsError(`无法确认运行 #${last.number} 已跳过「发布到测试环境」，请在 KubeSphere 核对`, 409)
+  }
   const active = records.filter((r) => r.possiblyActive || isActive(r.phase))
   const duplicate = !draft.expectedCommit && active.length === 1 && matches(active[0]!) ? active[0] : undefined
   const conflict =
@@ -128,6 +157,7 @@ export async function plan(draft: Draft, intent?: CheckIntent,
     send?: (channel: RunChannel, verify: () => Promise<void>) => Promise<void>,
     until = deadline,
   ) => {
+    if (bindingOnly && send) throw new KsError('项目关联检查不能提交运行', 409)
     const end = Math.min(deadline, until)
     const check = async () => {
       await accountForWrite(end, account)
@@ -165,6 +195,16 @@ export async function plan(draft: Draft, intent?: CheckIntent,
     previous: records.map((r) => r.runName),
     candidate: candidate?.runName,
     candidateRun: candidate && summary(candidate),
+    // 打包和已保存的组合展示实际生效的参数，和手动表单共用显示范围。
+    async formFields() {
+      const { fields } = await parameterSet(s, d)
+      return fields.map((field, index) => {
+        const effective = template.params[index]
+        if (!effective || field.name !== effective.name) throw new KsError('参数已更新，请重新打开', 409)
+        return /^(?:BRANCH|EXPECTED_COMMIT|INSTALLPRE|INSTALLTEST|DOCKERARM|check-code|semgrep-check)$/.test(field.name)
+          ? { ...field, value: effective.value } : field
+      })
+    },
     host: d.repositoryHost,
     authorize,
   }
